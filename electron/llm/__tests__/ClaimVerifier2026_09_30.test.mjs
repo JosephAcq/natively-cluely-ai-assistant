@@ -24,14 +24,49 @@ const ENGINE = fs.readFileSync(path.join(HERE, '..', '..', 'IntelligenceEngine.t
 const IPC = fs.readFileSync(path.join(HERE, '..', '..', 'ipcHandlers.ts'), 'utf8');
 
 describe('which turns are verified', () => {
-  test('every heard Looking-for-work turn', () => {
-    assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'Why do you want to leave?', draft: 'x' }), 'personal');
+  // ONE PASS IN TECHNICAL INTERVIEW (2026-10-10; judged 2026-10-13). The pass replaced the streamed answer on screen
+  // two to three seconds after it finished. Judged on and off it changes nothing in Technical Interview (9.11 both
+  // ways), so it went off there first; in Looking for work it is worth 0.14 and four hard fails, and it went off there
+  // too on 2026-10-15 (owner's decision: it still replaced 9 of 11 answers in the app). The comparison switch
+  // restores both.
+  const withInterviewPass = (fn) => {
+    const before = process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW;
+    process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW = '1';
+    try { fn(); } finally { if (before === undefined) delete process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW; else process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW = before; }
+  };
+  test('Technical Interview answers in one pass: no turn is verified, heard or typed', () => {
+    assert.equal(process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW, undefined, 'the comparison switch must be unset for this suite');
+    for (const surface of ['spoken', 'typed', undefined]) {
+      assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Tell me about a time you debugged a production outage.', draft: 'x', surface }), null);
+      assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'What would you say is your biggest weakness?', draft: "I've had to work on scope, and on my last project I sat on a blocker too long.", surface }), null);
+    }
+  });
+  test('Looking for work answers in one pass too: no turn is verified, heard or typed (2026-10-15)', () => {
+    assert.equal(process.env.NATIVELY_CLAIM_VERIFIER_INTERVIEW, undefined, 'the comparison switch must be unset for this suite');
+    // The 2026-11-27 commitment-question experiment (ClaimVerifierCommitment2026_11_27) checks a SPOKEN "why leave?";
+    // switched off here, this is the 2026-10-15 decision as it stands without it.
+    process.env.NATIVELY_VERIFY_COMMITMENT = '0';
+    try {
+      for (const surface of ['spoken', 'typed', undefined]) {
+        assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'Why do you want to leave?', draft: 'x', surface }), null);
+        assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'What would you say is your biggest weakness?', draft: "I've had to work on scope, and on my last project I sat on a blocker too long.", surface }), null);
+      }
+    } finally { delete process.env.NATIVELY_VERIFY_COMMITMENT; }
+  });
+  test('comparison switch on: every Looking-for-work turn is verified again', () => withInterviewPass(() => {
+    for (const surface of ['spoken', 'typed', undefined]) assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'Why do you want to leave?', draft: 'x', surface }), 'personal');
+  }));
+  test('the other modes are unchanged by that', () => {
+    assert.equal(claimVerifierKind({ modeId: 'sales', question: 'What does it cost?', draft: 'x' }), 'product');
+    assert.equal(claimVerifierKind({ modeId: 'seminar', question: 'Why a held-out set?', draft: 'x' }), 'personal');
+    assert.equal(claimVerifierKind({ modeId: 'team-meet', question: 'Why them, though?', draft: 'x' }), 'meeting');
+    assert.equal(claimVerifierKind({ modeId: 'general', question: 'How was your weekend?', draft: 'x', surface: 'spoken' }), 'life');
   });
   test('Sales and Call Center verify the product, company and policies', () => {
     assert.equal(claimVerifierKind({ modeId: 'sales', question: 'What does it cost?', draft: 'x' }), 'product');
     assert.equal(claimVerifierKind({ modeId: 'call-center', question: 'Can I get a refund?', draft: 'x' }), 'product');
   });
-  test('Technical interview: a personal question, or a draft that speaks about the speaker\'s own past', () => {
+  test('comparison switch on: Technical interview, a personal question or a draft that speaks about the speaker\'s own past', () => withInterviewPass(() => {
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Tell me about a time you debugged a production outage.', draft: 'x' }), 'personal');
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Have you ever used Kafka in production?', draft: 'x' }), 'personal');
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Which languages are you strongest in, and what have you actually shipped with each?', draft: 'x' }), 'personal');
@@ -39,7 +74,7 @@ describe('which turns are verified', () => {
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Walk me through how goroutines get scheduled onto OS threads.', draft: "I've used Go on a side project, and the runtime multiplexes goroutines onto threads." }), 'personal');
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'What is the time complexity of a heap push?', draft: "It's O(log n): the new element sifts up at most the tree's height." }), null);
     assert.equal(claimVerifierKind({ modeId: 'technical-interview', question: 'Design a rate limiter.', draft: "I'd start with a token bucket per client, refilled at the allowed rate." }), null);
-  });
+  }));
   test('Seminar: every turn, with the research as the subject (2026-10-01)', () => {
     assert.equal(claimVerifierKind({ modeId: 'seminar', question: 'Why bother with a held-out test set?', draft: 'In my own work I always hold out a final split before touching the model.' }), 'personal');
     assert.equal(claimVerifierKind({ modeId: 'seminar', question: 'Why a held-out set?', draft: 'Because cross-validation reuses the data you tuned on, a held-out split is the only unbiased final check.' }), 'personal');
@@ -58,7 +93,7 @@ describe('which turns are verified', () => {
     assert.equal(claimVerifierKind({ modeId: 'general', question: q, draft, surface: 'typed' }), null);
     assert.equal(claimVerifierKind({ modeId: 'general', question: q, draft }), null);
     assert.equal(claimVerifierKind({ modeId: 'general', question: 'How was your weekend?', draft: 'x', surface: 'typed' }), 'life');
-    assert.match(ENGINE, /claimVerifierKind\(\{ modeId: opts\.modeId, question: opts\.question, draft: opts\.answer, surface: 'spoken' \}\)/);
+    assert.match(ENGINE, /claimVerifierKind\(\{ modeId: opts\.modeId, question: opts\.question, draft: opts\.answer, surface: 'spoken'(?:, noDocuments)?(?:, material: opts\.material)? \}\)/);
     assert.match(IPC, /claimVerifierKind\(\{ modeId: cvMode, question: String\(message \|\| ''\), draft: finalText, surface: 'typed' \}\)/);
   });
   test('the lecture and an unknown mode are never verified', () => {
@@ -67,7 +102,8 @@ describe('which turns are verified', () => {
     }
   });
   test('an answer carrying code is never touched', () => {
-    assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'Show me', draft: 'Sure:\n```js\nx()\n```' }), null);
+    withInterviewPass(() => assert.equal(claimVerifierKind({ modeId: 'looking-for-work', question: 'Show me', draft: 'Sure:\n```js\nx()\n```' }), null));
+    assert.equal(claimVerifierKind({ modeId: 'sales', question: 'Show me', draft: 'Sure:\n```js\nx()\n```' }), null);
   });
 });
 
@@ -392,7 +428,11 @@ describe('where the pass sits in the what-to-answer pipeline', () => {
     assert.match(body, /cv\.runClaimVerifier\(\{/);
     // 2026-10-03: the pass asks for its own, larger cap on the inherited prompt (ClaimVerifierSeesWholePrompt2026_10_03).
     assert.match(body, /this\.repairCallArgs\(opts\.turnKey, cv\.claimVerifierDraftMessage\(body\), signal, system, \[\], cv\.CLAIM_VERIFIER_MATERIAL_MAX_CHARS\)/);
-    assert.match(body, /cv\.claimVerifierSystemPrompt\(opts\.modeId, 'spoken', \{ noDocuments: cv\.materialHasNoDocuments\(opts\.material\) \}\)/);
+    // 2026-11-10: by default the pass keeps the answer's system prompt and puts its own instructions after the
+    // replayed message, so the provider's prompt cache reuses the answer's prefix (claimVerifierInlineMessage).
+    assert.match(body, /this\.repairCallArgs\(opts\.turnKey, cv\.claimVerifierInlineMessage\(system, body\), signal, undefined, \[\], cv\.CLAIM_VERIFIER_MATERIAL_MAX_CHARS\)/);
+    assert.match(body, /const shared = canReplay && cv\.claimVerifierSharesAnswerPrefix\(\)/);
+    assert.match(body, /cv\.claimVerifierSystemPrompt\(opts\.modeId, 'spoken', \{ noDocuments(?:: cv\.materialHasNoDocuments\(opts\.material\))? \}\)/);
     assert.ok(CLAIM_VERIFIER_BUDGET_MS >= 2000 && CLAIM_VERIFIER_BUDGET_MS <= 5000);
   });
   test('logs outcome, reason and timing only — never answer or material text', () => {

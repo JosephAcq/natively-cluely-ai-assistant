@@ -83,6 +83,10 @@ export class IntelligenceManager extends EventEmitter {
             'refined_answer', 'refined_answer_token',
             'recap', 'recap_token', 'clarify', 'clarify_token',
             'follow_up_questions_update', 'follow_up_questions_token',
+            // The live helpers: What did I miss?, Define, Sound smart.
+            'live_helper', 'live_helper_token',
+            // The user's own buttons (llm/customButtons.ts).
+            'custom_button', 'custom_button_token',
             'manual_answer_started', 'manual_answer_result',
             'mode_changed', 'error',
             // Sprint 7: dedicated channel for negotiation coaching payloads.
@@ -126,6 +130,15 @@ export class IntelligenceManager extends EventEmitter {
         this.session.setMeetingMetadata(metadata);
     }
 
+    /**
+     * The running session's metadata (title, calendarEvent, callKey…), or null.
+     * Read by the automatic stop (main: meetingAutoStop) for the calendar end,
+     * the call's tab and the speakers' names.
+     */
+    liveMeetingMetadata(): any {
+        return this.session.getMeetingMetadata();
+    }
+
     addTranscript(segment: import('./SessionTracker').TranscriptSegment, skipRefinementCheck: boolean = false): void {
         if (skipRefinementCheck) {
             // Direct add without refinement detection
@@ -134,6 +147,7 @@ export class IntelligenceManager extends EventEmitter {
             // Let the engine handle transcript + refinement detection
             this.engine.handleTranscript(segment, false);
         }
+        if (segment?.final) this.persistence.noteLiveChange(true);
     }
 
     addAssistantMessage(
@@ -185,12 +199,29 @@ export class IntelligenceManager extends EventEmitter {
         return this.session.getLastInterviewerTurn();
     }
 
-    /** Current meeting's full finalized transcript (for in-meeting search, Phase 10). */
-    getCurrentMeetingTranscript(): Array<{ speaker: string; text: string; timestamp: number; origin?: string }> {
+    /** Date.now() of the last mid-meeting reset, else 0 (SessionTracker.getAssistantViewStartedAt). */
+    getAssistantViewStartedAt(): number {
+        return this.session.getAssistantViewStartedAt();
+    }
+
+    /** The rolling recap of the meeting so far (SessionTracker.getMeetingRecaps). */
+    getMeetingRecaps(): ReadonlyArray<{ fromTs: number; toTs: number; lines: number; text: string }> {
+        return this.session.getMeetingRecaps();
+    }
+
+    /** Current meeting's finalized transcript as the assistant reads it (retrieval). */
+    // `tailLines`: only the newest that many (a caller that reads the last few seconds).
+    getCurrentMeetingTranscript(tailLines?: number): Array<{ speaker: string; text: string; timestamp: number; origin?: string }> {
         // `origin` rides along so the live-transcript evidence can tell a line
         // the user SAID from one they TYPED into the overlay (typed chat is
         // echoed into the transcript as speaker 'user', origin 'manual_chat').
-        return this.session.getFullTranscript().map(s => ({ speaker: s.speaker, text: s.text, timestamp: s.timestamp, ...(s.origin ? { origin: s.origin } : {}) }));
+        const lines = this.session.getRetrievalTranscript();
+        return (tailLines !== undefined && lines.length > tailLines ? lines.slice(-tailLines) : lines).map(s => ({ speaker: s.speaker, text: s.text, timestamp: s.timestamp, ...(s.origin ? { origin: s.origin } : {}) }));
+    }
+
+    /** The running meeting's whole transcript (kept across the reset shortcut), for in-meeting search. */
+    getCurrentMeetingFullTranscript(): Array<{ speaker: string; text: string; timestamp: number; origin?: string }> {
+        return this.session.getPersistableTranscript().map(s => ({ speaker: s.speaker, text: s.text, timestamp: s.timestamp, origin: s.origin }));
     }
 
     /** `imagePaths`: the screenshots the answer used; the Usage tab shows previews of them. */
@@ -221,6 +252,18 @@ export class IntelligenceManager extends EventEmitter {
 
     handleTranscript(segment: import('./SessionTracker').TranscriptSegment): void {
         this.engine.handleTranscript(segment);
+        // The live copy on disk follows finished lines (LiveMeetingJournal: a
+        // timer, never a write on this path).
+        if (segment?.final) this.persistence.noteLiveChange(true);
+    }
+
+    /** A line recovered after a transcription outage, at its original time (SessionTracker.insertRecoveredTranscript). */
+    insertRecoveredTranscript(segment: import('./SessionTracker').TranscriptSegment): boolean {
+        const inserted = this.session.insertRecoveredTranscript(segment);
+        // Recovered words reach the live journal like any final line, or a crash
+        // in a quiet stretch afterwards would lose them a second time.
+        if (inserted) this.persistence.noteLiveChange(true);
+        return inserted;
     }
 
     async handleSuggestionTrigger(trigger: import('./SessionTracker').SuggestionTrigger): Promise<void> {
@@ -250,11 +293,13 @@ export class IntelligenceManager extends EventEmitter {
         this.engine.noteAutoAnswerCandidate(questionId, candidateGeneration);
     }
     /**
-     * How many answers the session log holds. A count only: the funnel reports
-     * how many answers a meeting produced, never what they were.
+     * How many answers were ever recorded in this process. A count only: the
+     * funnel reports how many answers a meeting produced (the difference across
+     * it), never what they were. Only grows, so a mid-meeting reset or the
+     * usage log's cap no longer hides answers (2026-11-19).
      */
     getAnswerCount(): number {
-        try { return this.session.getFullUsage().length; } catch { return 0; }
+        try { return this.session.getUsagePushedTotal(); } catch { return 0; }
     }
 
     getSpeculativeSnapshot(): { questionId: string | null; text: string | null } {
@@ -303,7 +348,7 @@ export class IntelligenceManager extends EventEmitter {
         return this.engine.runAssistMode();
     }
 
-    async runWhatShouldISay(question?: string, confidence?: number, imagePaths?: string[], options?: { skipCooldown?: boolean; forceFresh?: boolean; screenContext?: ScreenContext; promptInstruction?: string; activeSkill?: { id: string; name: string; promptBlock: string }; domContext?: string }): Promise<string | null> {
+    async runWhatShouldISay(question?: string, confidence?: number, imagePaths?: string[], options?: { skipCooldown?: boolean; forceFresh?: boolean; screenContext?: ScreenContext; screenFromImage?: boolean; promptInstruction?: string; activeSkill?: { id: string; name: string; promptBlock: string }; domContext?: string; pressedAt?: number; answeredBefore?: number; attachedByUser?: boolean }): Promise<string | null> {
         return this.engine.runWhatShouldISay(question, confidence, imagePaths, options);
     }
 
@@ -321,6 +366,25 @@ export class IntelligenceManager extends EventEmitter {
 
     async runFollowUpQuestions(): Promise<string | null> {
         return this.engine.runFollowUpQuestions();
+    }
+
+    /** What did I miss?, Define, Sound smart (llm/liveHelpers.ts). */
+    async runLiveHelper(action: import('./llm/liveHelpers').LiveHelperAction, opts?: { sinceMs?: number }): Promise<string | null> {
+        return this.engine.runLiveHelper(action, opts);
+    }
+
+    async runCustomButton(button: import('./llm/promptSystemV2').CustomButtonActionV2, imagePaths?: string[], readSeconds?: number): Promise<string | null> {
+        return this.engine.runCustomButton(button, imagePaths, readSeconds);
+    }
+
+    /** The conversation so far, screenshots included, as a prompt block. See IntelligenceEngine.conversationHistoryBlock. */
+    conversationHistoryBlock(alreadyIn?: string): string {
+        return this.engine.conversationHistoryBlock(alreadyIn);
+    }
+
+    /** A question asked on the phone, into the conversation. See IntelligenceEngine.recordPhoneTurn. */
+    recordPhoneTurn(answer: string, question: string, imagePaths?: readonly string[], startedUnder?: string): void {
+        this.engine.recordPhoneTurn(answer, question, imagePaths, startedUnder);
     }
 
     async runManualAnswer(question: string): Promise<string | null> {
@@ -365,6 +429,8 @@ export class IntelligenceManager extends EventEmitter {
     // ============================================
 
     async stopMeeting(): Promise<{ meetingId: string; memoryEligibleCount: number } | null> {
+        // Before the save: an answer still streaming belongs to this meeting.
+        try { this.engine.cancelAnswersForMeetingEnd(); } catch (err) { console.warn('[IntelligenceManager] answer cancel at meeting stop failed:', err); }
         try {
             return await this.persistence.stopMeeting();
         } finally {
@@ -380,18 +446,60 @@ export class IntelligenceManager extends EventEmitter {
         return this.persistence.recoverUnprocessedMeetings();
     }
 
+    /** The notes window's text for the running (or next) meeting; Stop passes it to the notes. */
+    setLiveUserNotes(text: string): void {
+        this.persistence.setLiveUserNotes(text);
+    }
+
+    /** The note template for the running (or next) meeting's notes; null clears. False for an unknown id. */
+    setLiveNoteTemplate(id: string | null): boolean {
+        return this.persistence.setLiveNoteTemplate(id);
+    }
+
+    getLiveNoteTemplate(): string | null {
+        return this.persistence.getLiveNoteTemplate();
+    }
+
+    /** A meeting started: its transcript is kept on disk as it grows (LiveMeetingJournal). */
+    beginLiveMeeting(startedAt?: number, opts?: Parameters<MeetingPersistence['beginLiveMeeting']>[1]): string {
+        return this.persistence.beginLiveMeeting(startedAt, opts);
+    }
+
+    /** A saved meeting, read for a resume (MeetingPersistence.loadResumeBase). */
+    loadResumeBase(meetingId: string): ReturnType<MeetingPersistence['loadResumeBase']> {
+        return this.persistence.loadResumeBase(meetingId);
+    }
+
+    /** The saved meeting the running session continues, or null. */
+    get resumedMeetingId(): string | null {
+        return this.persistence.resumedMeetingId;
+    }
+
+    /**
+     * Write the running meeting now, synchronously, for the next launch to
+     * recover (quit, the OS ending the session). No notes are written here.
+     */
+    flushLiveMeeting(endedBy: 'quit' | 'os_session_end'): boolean {
+        return this.persistence.flushLiveMeeting(endedBy);
+    }
+
     /** Called with the meeting id each time a meeting's notes are saved or regenerated. */
     setMeetingNotesSavedListener(listener: ((meetingId: string) => void) | null): void {
         this.persistence.setNotesSavedListener(listener);
     }
 
     /** Regenerate V3 notes for a saved meeting (optionally with a different mode/tone). */
-    async regenerateMeetingSummary(meetingId: string, opts?: { templateType?: string; modeId?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }): Promise<boolean> {
+    async regenerateMeetingSummary(meetingId: string, opts?: { templateType?: string; modeId?: string; noteTemplateId?: string | null; tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style' }): Promise<boolean> {
         return this.persistence.regenerateSavedMeeting(meetingId, opts);
     }
 
-    /** Regenerate only the follow-up draft for a saved V3 meeting. */
-    async regenerateMeetingFollowUp(meetingId: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly'): Promise<boolean> {
+    /** Settle a meeting whose notes read "being written" with no pass writing them (#778). True when the row changed. */
+    settleAbandonedNotes(meetingId: string): boolean {
+        return this.persistence.settleAbandonedNotes(meetingId);
+    }
+
+    /** Regenerate only the follow-up draft for a saved meeting (V3 notes or older ones). */
+    async regenerateMeetingFollowUp(meetingId: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style'): Promise<boolean> {
         return this.persistence.regenerateFollowUpDraft(meetingId, tone);
     }
 
@@ -464,7 +572,7 @@ export class IntelligenceManager extends EventEmitter {
     }
 
     reset(): void {
-        this.session.reset();
+        this.session.reset({ keepMeetingRecord: this.persistence.liveMeetingId !== null });
         this.engine.reset();
         this.engine.clearWtaDiversityHistory();
         // V3 conversation state (referents, active topic, previous source ids)

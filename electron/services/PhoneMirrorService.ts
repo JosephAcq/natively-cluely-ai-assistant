@@ -10,6 +10,7 @@ import { CredentialsManager } from './CredentialsManager';
 import { PHONE_MIRROR_HTML } from './phoneMirrorClient';
 import { DOM_CONTEXT_MAX_CHARS } from '../config/constants';
 import { sanitizeContextEnvelope } from './browser-context/sanitize';
+import { describeUnreadableFormulas, PAGE_CAPTURE_FALLBACK_CHANNEL } from './pageCaptureFallback';
 import { isPhoneImagePath } from '../utils/phoneImage';
 import { splitGistLine, stripGistTrailer } from '../../src/lib/displayMarkup';
 
@@ -56,9 +57,10 @@ export class LANBindConfirmationRequired extends Error {
 export type StreamEvent =
   | { type: 'history'; messages: PersistedMessage[] }
   | { type: 'user'; id: string; content: string; createdAt: string; awaiting?: boolean }
-  | { type: 'token'; streamId: string; token: string }
-  | { type: 'done'; streamId: string; content: string; createdAt: string; html?: string; gist?: string | null }
+  | { type: 'token'; streamId: string; token: string; label?: string }
+  | { type: 'done'; streamId: string; content: string; createdAt: string; html?: string; gist?: string | null; label?: string }
   | { type: 'error'; streamId: string; message: string }
+  | { type: 'discard'; streamId: string }
   | { type: 'assistant'; id: string; content: string; label: string; createdAt: string; html?: string; gist?: string | null }
   | { type: 'render'; streamId: string; html: string; gist: string | null }
   // A diagram the desktop finished drawing after its answer was already sent
@@ -77,7 +79,13 @@ export type StreamEvent =
     }
   | { type: 'meeting'; active: boolean; reset: boolean }
   | { type: 'attachments'; items: PhoneAttachment[] }
-  | { type: 'images'; id: string; images: PhoneAttachment[]; createdAt: string };
+  // The overlay's Speak button is recording the desktop mic (it reads Stop);
+  // the phone's Speak chip mirrors it.
+  | { type: 'recording'; active: boolean }
+  | { type: 'images'; id: string; images: PhoneAttachment[]; createdAt: string }
+  // Natively is on screen on the desktop. The phone's Show / Hide button
+  // reads it (#667). `replyTo` lists the phone requests this settles.
+  | { type: 'visibility'; visible: boolean; replyTo?: string[] };
 
 /**
  * A desktop screenshot as the phone sees it: an opaque id and a small JPEG/PNG
@@ -99,6 +107,12 @@ export interface PhoneImage {
   ext: 'jpg' | 'png' | 'webp';
 }
 
+/** One of the extension's formula images (#645). */
+export interface FormulaImage extends PhoneImage {
+  /** The first and last formula number it shows, as `[formula N, see image]` in the text. */
+  formulas?: [number, number];
+}
+
 /** One line of live transcript as the phone receives it. */
 export interface PhoneTranscriptSegment {
   speaker: string;
@@ -111,6 +125,8 @@ export type PhoneCommand =
   | { type: 'chat'; message: string }
   | { type: 'action'; action: string }
   | { type: 'screenshot' }
+  /** Show or hide Natively on the desktop, as Toggle Visibility does (#667). A state, not a toggle; `id` is answered in a later frame's replyTo. */
+  | { type: 'visibility'; visible: boolean; id?: string }
   /** Take a screenshot or photo off the overlay's tray (the phone names it by id; listeners get its path). */
   | { type: 'detach'; path: string };
 
@@ -231,6 +247,8 @@ function isPhoneThumb(thumb: string): boolean {
 
 export class PhoneMirrorService {
   private static _instance: PhoneMirrorService | null = null;
+  /** Streams kept at once; a stream that never ends must not pin memory. */
+  static readonly MAX_LIVE_STREAMS = 8;
 
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -251,8 +269,10 @@ export class PhoneMirrorService {
   private extToken = '';
   private exposeOnLan = false;
   private history: PersistedMessage[] = [];
-  // Single string instead of token array: O(1) append, O(1) replay (one WS frame).
-  private livePartial: { streamId: string; content: string } | null = null;
+  // Answers streaming now, by stream id. Several can overlap: an Auto Answer
+  // while a Recap or a phone question streams. One string each: O(1) append,
+  // O(1) replay (one WS frame per stream). `dirty`: tokens since the last render frame.
+  private liveStreams = new Map<string, { content: string; label?: string; dirty: boolean }>();
   private transcriptFinals: PhoneTranscriptSegment[] = [];
   private transcriptPartial: PhoneTranscriptSegment | null = null;
   private meetingActive = false;
@@ -261,6 +281,12 @@ export class PhoneMirrorService {
   // every screenshot seen in it lately, by path.
   private attachments: PhoneAttachment[] = [];
   private attachmentPaths: string[] = [];
+  // The overlay's manual (Answer / Stop) recording, mirrored (see setRecording).
+  private recording = false;
+  // The desktop's main window is on screen (#667). Null until main first
+  // reports it; a phone is then sent nothing and keeps its button hidden.
+  // Desktop state, not the server's: kept across stop/start.
+  private desktopVisible: boolean | null = null;
   private shots = new Map<string, PhoneAttachment & { fromPhone: boolean }>();
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
   private statusListeners = new Set<StatusListener>();
@@ -310,7 +336,16 @@ export class PhoneMirrorService {
   private meetingPeopleListener: ((socket: object, report: Record<string, unknown>) => void) | null = null;
   // In-flight desktop→extension requests keyed by reqId, resolved by the
   // matching `capture-ack`/`tabs` control frame (or a timeout).
-  private pendingCaptures = new Map<string, { resolve: (r: { ok: boolean; reason?: string; category?: string }) => void; timer: ReturnType<typeof setTimeout> }>();
+  private pendingCaptures = new Map<string, {
+    resolve: (r: DomCaptureResult) => void;
+    timer: ReturnType<typeof setTimeout>;
+    /** From the request's /dom POST: formulas its text could not carry (#645). */
+    unreadableFormulas?: number;
+    /** From the request's /dom POST: the extension's image of the formulas with no text (#645). */
+    formulaImages?: FormulaImage[];
+  }>();
+  // A popup capture's formula images: no request to hand them to (#645).
+  private formulaImageHandler: ((images: FormulaImage[], unreadableFormulas: number) => void) | null = null;
   private pendingTabs = new Map<string, { resolve: (tabs: ExtensionTab[]) => void; timer: ReturnType<typeof setTimeout> }>();
   // reqIds the desktop issued for capture-dom and is still waiting to receive over
   // /dom. The FIRST matching /dom POST consumes its reqId and delivers to the
@@ -486,24 +521,43 @@ export class PhoneMirrorService {
     this.broadcast({ type: 'user', id: msg.id, content: msg.content, createdAt: msg.createdAt, ...(awaiting ? { awaiting: true } : {}) });
   }
 
-  publishToken(streamId: string, token: string): void {
+  /**
+   * One piece of a streaming answer. `label` names the button or action it
+   * answers (What to Answer, Recap…): the phone shows it above the answer as
+   * the overlay does, and a tap on that chip on the phone resolves to it.
+   */
+  publishToken(streamId: string, token: string, opts?: { label?: string }): void {
     if (!this.isRunning() || !token || this.droppedStreams.has(streamId)) return;
     this.awaitingAnswers.delete(streamId);
-    if (!this.livePartial || this.livePartial.streamId !== streamId) {
-      this.livePartial = { streamId, content: '' };
+    let stream = this.liveStreams.get(streamId);
+    if (!stream) {
+      stream = { content: '', ...(opts?.label ? { label: opts.label } : {}), dirty: false };
+      this.liveStreams.set(streamId, stream);
+      if (this.liveStreams.size > PhoneMirrorService.MAX_LIVE_STREAMS) {
+        // The oldest is given up: the phone drops its card, and anything
+        // still arriving for it is not sent (it would restart mid-answer).
+        const evicted = this.liveStreams.keys().next().value as string;
+        this.liveStreams.delete(evicted);
+        this.markDropped(evicted);
+        this.broadcast({ type: 'discard', streamId: evicted });
+      }
     }
-    this.livePartial.content += token;
-    this.broadcast({ type: 'token', streamId, token });
+    stream.content += token;
+    stream.dirty = true;
+    this.broadcast({ type: 'token', streamId, token, ...(stream.label ? { label: stream.label } : {}) });
     this.scheduleLiveRender();
   }
 
-  publishDone(streamId: string, fullContent: string): void {
+  /** The end of a streamed answer. */
+  publishDone(streamId: string, fullContent: string, opts?: { label?: string }): void {
     if (!this.isRunning()) return;
     if (this.droppedStreams.delete(streamId)) return;
     this.awaitingAnswers.delete(streamId);
+    const stream = this.liveStreams.get(streamId);
+    this.endLiveStream(streamId);
+    const label = opts?.label || stream?.label;
     const createdAt = new Date().toISOString();
-    let content =
-      fullContent || (this.livePartial?.streamId === streamId ? this.livePartial.content : '');
+    let content = fullContent || stream?.content || '';
     // Prompt System v2 no-action sentinel: never display or record on the
     // phone surface (a second live sink parallel to the renderer).
     try {
@@ -511,27 +565,54 @@ export class PhoneMirrorService {
       if (shouldSuppressModelOutput(content)) content = '';
       else content = stripLeadingNoActionSentinel(content) || content;
     } catch { /* non-fatal */ }
-    if (this.livePartial?.streamId === streamId) this.cancelLiveRender();
     if (content.trim()) {
       const payload = this.answerPayload(content);
-      const msg: PersistedMessage = { id: 'a:' + streamId, role: 'assistant', createdAt, ...payload };
+      const msg: PersistedMessage = { id: 'a:' + streamId, role: 'assistant', createdAt, ...(label ? { label } : {}), ...payload };
       this.recordHistory(msg);
-      this.broadcast({ type: 'done', streamId, createdAt, ...payload });
+      this.broadcast({ type: 'done', streamId, createdAt, ...(label ? { label } : {}), ...payload });
     } else {
       // Nothing to show (suppressed, or no words came): still end it, so the
       // phone clears the Thinking it shows for this answer.
       this.broadcast({ type: 'done', streamId, content: '', createdAt });
     }
-    if (this.livePartial?.streamId === streamId) this.livePartial = null;
   }
 
   publishError(streamId: string, message: string): void {
     if (!this.isRunning()) return;
     if (this.droppedStreams.delete(streamId)) return;
     this.awaitingAnswers.delete(streamId);
-    if (this.livePartial?.streamId === streamId) this.cancelLiveRender();
+    this.endLiveStream(streamId);
     this.broadcast({ type: 'error', streamId, message: String(message || 'Stream error') });
-    if (this.livePartial?.streamId === streamId) this.livePartial = null;
+  }
+
+  /**
+   * A streamed answer the desktop threw away (superseded by a newer one,
+   * cancelled, nothing usable came back): the overlay removes its row, so
+   * the phone removes the card it was streaming into, without an error.
+   */
+  publishDiscard(streamId: string): void {
+    if (!this.isRunning()) return;
+    this.droppedStreams.delete(streamId);
+    this.awaitingAnswers.delete(streamId);
+    this.endLiveStream(streamId);
+    this.broadcast({ type: 'discard', streamId });
+  }
+
+  /** Ids of the answers streaming now, oldest first. */
+  liveStreamIds(): string[] {
+    return [...this.liveStreams.keys()];
+  }
+
+  /** Its late tokens / done / error are not sent or kept. */
+  private markDropped(streamId: string): void {
+    this.droppedStreams.add(streamId);
+    // Bounded: a stream that never finishes must not pin memory.
+    if (this.droppedStreams.size > 32) this.droppedStreams.delete(this.droppedStreams.values().next().value as string);
+  }
+
+  private endLiveStream(streamId: string): void {
+    this.liveStreams.delete(streamId);
+    if (this.liveStreams.size === 0) this.cancelLiveRender();
   }
 
   /**
@@ -614,12 +695,11 @@ export class PhoneMirrorService {
       this.transcriptPartial = null;
       this.history = [];
       this.awaitingAnswers.clear();
-      if (this.livePartial) {
-        this.droppedStreams.add(this.livePartial.streamId);
-        // Bounded: a stream that never finishes must not pin memory.
-        if (this.droppedStreams.size > 32) this.droppedStreams.delete(this.droppedStreams.values().next().value as string);
-      }
-      this.livePartial = null;
+      // The overlay drops a recording on either edge; the phone's chip must
+      // not keep reading Stop. Its own 'meeting' frame resets the chip too.
+      this.recording = false;
+      for (const streamId of this.liveStreams.keys()) this.markDropped(streamId);
+      this.liveStreams.clear();
       this.cancelLiveRender();
     }
     if (!this.isRunning()) return;
@@ -656,6 +736,35 @@ export class PhoneMirrorService {
     if (same) return;
     this.attachments = next;
     this.broadcast({ type: 'attachments', items: next });
+  }
+
+  /**
+   * Mirror the overlay's Speak button: true while it records the desktop mic
+   * (it reads Stop), false once it stops. A tap on the phone's Speak chip
+   * toggles it, and without this the phone showed no sign that it had.
+   * Tracked while stopped too, like the tray, so a phone that connects later
+   * sees whether a recording is running.
+   */
+  setRecording(active: boolean): void {
+    const next = active === true;
+    if (next === this.recording) return;
+    this.recording = next;
+    this.broadcast({ type: 'recording', active: next });
+  }
+
+  /**
+   * Whether Natively's main window is on screen (#667), for the phone's Show /
+   * Hide button. Repeats are not re-sent unless `force` or the frame answers
+   * phone requests (`replyTo`: their ids, so a phone stops waiting even when
+   * the state did not change). Tracked while stopped, so a phone that
+   * connects later reads the right label.
+   */
+  setDesktopVisible(visible: boolean, force = false, replyTo?: string[]): void {
+    const next = visible === true;
+    const replies = Array.isArray(replyTo) ? replyTo.filter((id) => typeof id === 'string' && id.length > 0) : [];
+    if (next === this.desktopVisible && !force && replies.length === 0) return;
+    this.desktopVisible = next;
+    this.broadcast({ type: 'visibility', visible: next, ...(replies.length ? { replyTo: replies } : {}) });
   }
 
   /** The screenshots in the overlay's tray, for a question typed on the phone (the overlay then clears it). */
@@ -800,7 +909,10 @@ export class PhoneMirrorService {
     this.broadcast(dataUrl ? { type: 'diagram', key, src: dataUrl } : { type: 'diagram', key });
     // An answer still streaming re-renders on its own timer; nudge it so the
     // picture does not wait for the next token.
-    if (this.livePartial) this.scheduleLiveRender();
+    if (this.liveStreams.size) {
+      for (const stream of this.liveStreams.values()) stream.dirty = true;
+      this.scheduleLiveRender();
+    }
   }
 
   /** While a phone question streams, send its rendered HTML at most every LIVE_RENDER_INTERVAL_MS. */
@@ -808,16 +920,27 @@ export class PhoneMirrorService {
     if (this.liveRenderTimer || !this.answerRenderer) return;
     this.liveRenderTimer = setTimeout(() => {
       this.liveRenderTimer = null;
-      const live = this.livePartial;
-      if (!live || !this.hasClients()) return;
-      const rendered = this.renderAnswer(live.content, true);
-      if (rendered) this.broadcast({ type: 'render', streamId: live.streamId, html: rendered.html, gist: rendered.gist });
+      if (!this.liveStreams.size || !this.hasClients()) return;
+      for (const [streamId, stream] of this.liveStreams) {
+        if (!stream.dirty) continue;
+        stream.dirty = false;
+        const rendered = this.renderAnswer(stream.content, true);
+        if (rendered) this.broadcast({ type: 'render', streamId, html: rendered.html, gist: rendered.gist });
+      }
     }, LIVE_RENDER_INTERVAL_MS);
   }
 
   private cancelLiveRender(): void {
     if (this.liveRenderTimer) clearTimeout(this.liveRenderTimer);
     this.liveRenderTimer = null;
+  }
+
+  /** Where a popup capture's formula images go (main saves and attaches them). */
+  setFormulaImageHandler(handler: (images: FormulaImage[], unreadableFormulas: number) => void): () => void {
+    this.formulaImageHandler = handler;
+    return () => {
+      if (this.formulaImageHandler === handler) this.formulaImageHandler = null;
+    };
   }
 
   setPhoneImageHandler(handler: (image: PhoneImage) => Promise<unknown>): () => void {
@@ -949,9 +1072,12 @@ export class PhoneMirrorService {
    * Ask the most-recently-active companion extension to capture the active tab
    * (or `tabId`) and POST it to /dom. Resolves when the extension acks `done`,
    * or `{ok:false}` on error/timeout/no-extension so the caller can fall back
-   * to a screenshot. The DOM itself flows over /dom, not this promise.
+   * to a screenshot. The DOM itself flows over /dom, not this promise; only
+   * the formulas drawn as SVG with no text are carried over from it: the
+   * extension's image of them, and how many it could not draw (the caller
+   * adds a screenshot for those when there is no image).
    */
-  requestDomCapture(opts?: { tabId?: number; timeoutMs?: number }): Promise<{ ok: boolean; reason?: string }> {
+  requestDomCapture(opts?: { tabId?: number; timeoutMs?: number }): Promise<DomCaptureResult> {
     const target = this.pickExtensionClient();
     if (!target) return Promise.resolve({ ok: false, reason: 'no-extension' });
     const reqId = generateToken();
@@ -960,7 +1086,7 @@ export class PhoneMirrorService {
     // is consumed on first /dom POST or cleared on settle below.
     this.openCaptureReqIds.add(reqId);
     return new Promise((resolve) => {
-      const settle = (r: { ok: boolean; reason?: string }) => {
+      const settle = (r: DomCaptureResult) => {
         this.openCaptureReqIds.delete(reqId);
         resolve(r);
       };
@@ -1006,7 +1132,7 @@ export class PhoneMirrorService {
      * auto path is enabled.
      */
     codingEnabled?: boolean;
-  }): Promise<{ attached: boolean; reason?: string; category?: string }> {
+  }): Promise<AutoContextResult> {
     const target = this.pickExtensionClient();
     if (!target) return Promise.resolve({ attached: false, reason: 'no-extension' });
     const reqId = generateToken();
@@ -1021,11 +1147,16 @@ export class PhoneMirrorService {
     const defaultTimeout = aiClassify ? AUTO_CONTEXT_AI_TIMEOUT_MS : CAPTURE_TIMEOUT_MS;
     this.openCaptureReqIds.add(reqId);
     return new Promise((resolve) => {
-      const settle = (r: { ok: boolean; reason?: string; category?: string }) => {
+      const settle = (r: DomCaptureResult) => {
         this.openCaptureReqIds.delete(reqId);
         resolve(
           r.ok
-            ? { attached: true, category: r.category }
+            ? {
+                attached: true,
+                category: r.category,
+                ...(r.unreadableFormulas ? { unreadableFormulas: r.unreadableFormulas } : {}),
+                ...(r.formulaImages?.length ? { formulaImages: r.formulaImages } : {}),
+              }
             : { attached: false, reason: r.reason },
         );
       };
@@ -1198,6 +1329,13 @@ export class PhoneMirrorService {
           // Settings) happens to refresh it.
           this.emitStatusClientCount();
           if (this.meetingTabsWanted && this.extTokenSockets.has(ws)) this.sendMeetingTabsSubscribe(ws, true);
+          try {
+            // autoFormulaImages: an automatic capture's images reach its answer
+            // (main.handFormulaImagesToAnswer); an extension draws them only then.
+            ws.send(JSON.stringify({ type: 'desktop-features', formulaImages: FORMULA_IMAGE_LIMITS, autoFormulaImages: true }));
+          } catch (_) {
+            /* the close handler clears this socket */
+          }
           return true;
         }
         return false;
@@ -1230,7 +1368,12 @@ export class PhoneMirrorService {
             this.pendingCaptures.delete(msg.reqId);
             pending.resolve(
               status === 'done'
-                ? { ok: true, category: typeof msg.category === 'string' ? msg.category : undefined }
+                ? {
+                    ok: true,
+                    category: typeof msg.category === 'string' ? msg.category : undefined,
+                    unreadableFormulas: pending.unreadableFormulas,
+                    formulaImages: pending.formulaImages,
+                  }
                 : status === 'none'
                   ? { ok: false, reason: 'none' }
                   : { ok: false, reason: typeof msg.error === 'string' ? msg.error : 'error' },
@@ -1414,7 +1557,8 @@ export class PhoneMirrorService {
     this.port = 0;
     this.token = '';
     this.extToken = '';
-    this.livePartial = null;
+    this.liveStreams.clear();
+    this.recording = false;
     this.cancelLiveRender();
     this.rateBuckets.clear();
     this.armedUntil = 0;
@@ -1522,7 +1666,7 @@ export class PhoneMirrorService {
       req.on('data', (chunk) => {
         if (limitExceeded) return;
         body += chunk;
-        if (body.length > 500000) {
+        if (body.length > MAX_DOM_TEXT_BODY_CHARS + MAX_FORMULA_IMAGE_CHARS) {
           limitExceeded = true;
           const headers: Record<string, string> = { 'Content-Type': 'text/plain' };
           if (allowedOrigin) headers['Access-Control-Allow-Origin'] = allowedOrigin;
@@ -1583,6 +1727,28 @@ export class PhoneMirrorService {
             // listeners (onDomContextReceived(dom, meta)) keep working unchanged.
             const envelope = sanitizeContextEnvelope(parsed.envelope);
             targetWin.webContents.send('dom-context-received', cappedDom, meta, envelope);
+            // The extension acks `done` only after this 200, so the pending
+            // capture is still open here. The count stays in main (it decides
+            // the screenshot); the renderer's meta shape is unchanged.
+            const formulas = unreadableFormulasOf(parsed.meta);
+            const formulaImages = formulaImagesOf(parsed.formulaImages, parsed.formulaImageRanges);
+            const pendingCapture = typeof parsed.reqId === 'string' ? this.pendingCaptures.get(parsed.reqId) : undefined;
+            if (pendingCapture && formulas > 0) pendingCapture.unreadableFormulas = formulas;
+            if (pendingCapture && formulaImages.length) pendingCapture.formulaImages = formulaImages;
+            // A capture from the extension popup has no request to hand them to:
+            // its images are attached in the overlay. A screenshot taken now
+            // would show the popup, so without images the notice says plainly
+            // that the formulas are missing.
+            if (typeof parsed.reqId !== 'string') {
+              if (formulaImages.length && this.formulaImageHandler) {
+                this.formulaImageHandler(formulaImages, formulas);
+              } else if (formulas > 0 || formulaImages.length) {
+                targetWin.webContents.send(
+                  PAGE_CAPTURE_FALLBACK_CHANNEL,
+                  describeUnreadableFormulas(Math.max(formulas, formulaImages.length), 'not-taken'),
+                );
+              }
+            }
             res.writeHead(200, jsonHeaders);
             res.end(JSON.stringify({ success: true }));
             return;
@@ -1930,17 +2096,12 @@ export class PhoneMirrorService {
       // Replay in-flight partial as a SINGLE token frame containing the full
       // accumulated content so far.  Previously this sent one frame per token
       // (up to 500+ frames for a long response) — now it's always 1 frame.
-      if (this.livePartial && this.livePartial.content) {
-        ws.send(
-          JSON.stringify({
-            type: 'token',
-            streamId: this.livePartial.streamId,
-            token: this.livePartial.content,
-          }),
-        );
-        const rendered = this.renderAnswer(this.livePartial.content, true);
+      for (const [streamId, stream] of this.liveStreams) {
+        if (!stream.content) continue;
+        ws.send(JSON.stringify({ type: 'token', streamId, token: stream.content, ...(stream.label ? { label: stream.label } : {}) }));
+        const rendered = this.renderAnswer(stream.content, true);
         if (rendered) {
-          ws.send(JSON.stringify({ type: 'render', streamId: this.livePartial.streamId, html: rendered.html, gist: rendered.gist }));
+          ws.send(JSON.stringify({ type: 'render', streamId, html: rendered.html, gist: rendered.gist }));
         }
       }
       // Extension sockets also land here before their `hello`; broadcast() never
@@ -1956,6 +2117,11 @@ export class PhoneMirrorService {
       );
       // Always sent, so a phone coming back never keeps a tray the desktop has since cleared.
       ws.send(JSON.stringify({ type: 'attachments', items: this.attachments }));
+      // Likewise, so a phone that reconnects never keeps reading Stop.
+      ws.send(JSON.stringify({ type: 'recording', active: this.recording }));
+      if (this.desktopVisible !== null) {
+        ws.send(JSON.stringify({ type: 'visibility', visible: this.desktopVisible }));
+      }
     } catch (_) {
       /* client may be gone already */
     }
@@ -2028,6 +2194,9 @@ export class PhoneMirrorService {
           validated = { type: 'action', action: c.action };
         } else if (c.type === 'screenshot') {
           validated = { type: 'screenshot' };
+        } else if (c.type === 'visibility' && typeof c.visible === 'boolean') {
+          validated = { type: 'visibility', visible: c.visible };
+          if (typeof c.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(c.id)) validated.id = c.id;
         } else if (c.type === 'detach' && typeof c.id === 'string' && /^[0-9a-f-]{36}$/.test(c.id)) {
           // The phone only ever knows ids; the path stays on this side.
           const path = this.shotPath(c.id);
@@ -2288,6 +2457,88 @@ function sanitizeCaptureMeta(raw: unknown): DomCaptureMeta | undefined {
   };
   // Drop the object entirely if nothing useful survived.
   return Object.values(out).some((v) => v !== undefined) ? out : undefined;
+}
+
+/**
+ * `meta.unreadableFormulas` from the extension: how many formulas the page
+ * text could not carry. 0 for anything that is not a positive whole number.
+ */
+export function unreadableFormulasOf(meta: unknown): number {
+  const v = meta && typeof meta === 'object' ? (meta as Record<string, unknown>).unreadableFormulas : undefined;
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? Math.min(v, 10_000) : 0;
+}
+
+/** What requestDomCapture resolves with. */
+/** What a pre-answer auto-context pull attached. */
+export interface AutoContextResult {
+  attached: boolean;
+  reason?: string;
+  category?: string;
+  /** Formulas with no text that no formula image shows (#645). */
+  unreadableFormulas?: number;
+  /** The extension's image of the formulas with no text, already checked to be PNG or JPEG (#645). */
+  formulaImages?: FormulaImage[];
+}
+
+export interface DomCaptureResult {
+  ok: boolean;
+  reason?: string;
+  category?: string;
+  /** Formulas with no text that no formula image shows (#645). */
+  unreadableFormulas?: number;
+  /** The extension's image of the formulas with no text, already checked to be PNG or JPEG (#645). */
+  formulaImages?: FormulaImage[];
+}
+
+/** At most this many formula images per capture. */
+const MAX_FORMULA_IMAGES = 3;
+/** Per image, decoded. */
+const MAX_FORMULA_IMAGE_BYTES = 400_000;
+/** All of a capture's formula images, as the data URLs the extension sends. */
+const MAX_FORMULA_IMAGE_CHARS = 1_200_000;
+/** A /dom body without formula images: the page text and its meta. */
+const MAX_DOM_TEXT_BODY_CHARS = 500_000;
+
+/**
+ * What the extension may send as `formulaImages`, told to it on connect: an
+ * extension that has not heard this does not draw them, so a desktop that
+ * cannot read them never gets text that points at them.
+ */
+export const FORMULA_IMAGE_LIMITS = {
+  maxImages: MAX_FORMULA_IMAGES,
+  // The whole data URL, prefix included, so it always decodes within
+  // MAX_FORMULA_IMAGE_BYTES.
+  maxImageChars: Math.floor(MAX_FORMULA_IMAGE_BYTES / 3) * 4,
+  maxTotalChars: MAX_FORMULA_IMAGE_CHARS,
+} as const;
+
+/**
+ * The `formulaImages` of a /dom POST (data URLs the extension drew), as images
+ * checked by their leading bytes, each with its entry of `formulaImageRanges`
+ * (the first and last formula number it shows) when that is two whole
+ * numbers in order. Anything else is dropped.
+ */
+export function formulaImagesOf(raw: unknown, rawRanges?: unknown): FormulaImage[] {
+  if (!Array.isArray(raw)) return [];
+  const ranges = Array.isArray(rawRanges) ? rawRanges : [];
+  const out: FormulaImage[] = [];
+  for (const [i, item] of raw.slice(0, MAX_FORMULA_IMAGES).entries()) {
+    if (typeof item !== 'string') continue;
+    const m = /^data:image\/(?:png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(item);
+    if (!m) continue;
+    const data = Buffer.from(m[1], 'base64');
+    if (!data.length || data.length > MAX_FORMULA_IMAGE_BYTES) continue;
+    const kind = sniffImage(data);
+    if (!kind || kind.mime === 'image/webp') continue;
+    const range = ranges[i];
+    const whole = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0;
+    const formulas: [number, number] | undefined =
+      Array.isArray(range) && range.length === 2 && whole(range[0]) && whole(range[1]) && range[0] <= range[1]
+        ? [range[0], range[1]]
+        : undefined;
+    out.push({ data, ...kind, ...(formulas ? { formulas } : {}) });
+  }
+  return out;
 }
 
 /** What an upload really is, from its leading bytes; null when not an image we take. */

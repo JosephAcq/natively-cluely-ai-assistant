@@ -32,10 +32,9 @@
 // provider(), progress(done, total), clearProgress(), degraded(kind?),
 // clearDegraded().
 //
-// `?cards=1` mounts the REAL Natively API card (premium; nothing without it)
-// and Trial promo, driven by window.__cards: nap(open), setKey(hasKey) for
-// which Natively API variant the next open picks, trial(open) (remounted per
-// open, as the orchestrator does) and trialOutcome('fail' | 'hang').
+// `?cards=1` mounts the REAL Natively API card (premium; nothing without it),
+// driven by window.__cards: nap(open) and setKey(hasKey) for which Natively
+// API variant the next open picks.
 //
 //   window.__genie.open() / .close()   drive it
 //   window.__genie.bands()             band copies present right now
@@ -48,8 +47,6 @@ import { GenieModal } from '../components/ui/GenieModal';
 import { NativelyQuotaBanner } from '../components/NativelyQuotaBanner';
 import { HindsightStatusBanner } from '../components/HindsightStatusBanner';
 import { ProviderChangeNotice, type ProviderChangeWarning, type ReindexProgress, type EmbeddingDegradedNotice } from '../components/ProviderChangeNotice';
-import { TrialPromoToaster } from '../components/trial/TrialPromoToaster';
-import type { TrialStartKind } from '../lib/trial/trialStart.mjs';
 import { NativelyApiPromoToaster } from '../premium';
 
 // Outside Electron there is no capturePage. A probe that wants pictures
@@ -83,8 +80,12 @@ let pushHindsight: ((s: { state: string; reason?: string; logPath?: string }) =>
 if (NOTICES) {
   (window as any).electronAPI = {
     ...(window as any).electronAPI,
+    // `&pack=1`: the key is a Light pack (the banner offers more hours, not Settings).
     getNativelyUsage: async () => ({
       ok: true,
+      ...(new URLSearchParams(location.search).get('pack') === '1'
+        ? { plan: 'pack_light', billing_period: 'pack' }
+        : { plan: 'pro', billing_period: 'monthly' }),
       quota: {
         ai: { used: 5_920_000, limit: 6_500_000 },
         voice: { used: 571, limit: 600 },
@@ -94,12 +95,12 @@ if (NOTICES) {
     onHindsightStatus: (handler: typeof pushHindsight) => { pushHindsight = handler; return () => { pushHindsight = null; }; },
     openHindsightLog: async () => ({ ok: true }),
     openExternal: () => {},
+    openSettingsTab: async (tab: string) => { (window as any).__openedSettingsTab = tab; },
   };
 }
 
 const CARDS = new URLSearchParams(location.search).get('cards') === '1';
 let cardsHasKey = false;
-let trialOutcome: 'fail' | 'hang' = 'fail';
 if (CARDS) {
   (window as any).electronAPI = {
     ...(window as any).electronAPI,
@@ -110,33 +111,15 @@ if (CARDS) {
 
 function CardsStage() {
   const [nap, setNap] = useState(false);
-  const [trial, setTrial] = useState(false);
-  const [trialKey, setTrialKey] = useState(0);
   useEffect(() => {
     (window as any).__cards = {
       nap: (open: boolean) => setNap(open),
       setKey: (has: boolean) => { cardsHasKey = has; },
-      trial: (open: boolean) => { if (open) setTrialKey(k => k + 1); setTrial(open); },
-      trialOutcome: (o: 'fail' | 'hang') => { trialOutcome = o; },
     };
   }, []);
   return (
     <>
       <NativelyApiPromoToaster isOpen={nap} onDismiss={() => setNap(false)} onOpenSettings={() => {}} />
-      {trialKey > 0 && (
-        <TrialPromoToaster
-          key={trialKey}
-          isOpen={trial}
-          hasNativelyKey={false}
-          hasTrialToken={false}
-          onDismiss={() => setTrial(false)}
-          onStartTrial={() => trialOutcome === 'hang'
-            ? new Promise<TrialStartKind>(() => {})
-            : Promise.resolve<TrialStartKind>('failed')}
-          onManualSetup={() => {}}
-          onGetKey={() => {}}
-        />
-      )}
     </>
   );
 }

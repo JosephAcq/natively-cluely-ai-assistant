@@ -73,10 +73,22 @@ if (!calendarClientSecret) {
   console.warn(`[build-electron] ${CALENDAR_SECRET_ENV} is not set (env or .env): calendar sync will not connect in this build.`);
 }
 
+// Outlook calendar's Microsoft app registration (a public client: an ID, no
+// secret), baked in the same way. Not a secret, so it may also live in .env.
+// Empty leaves the Outlook row in Settings disabled with a one-line note; see
+// docs/microsoft-calendar-setup.md.
+const { resolveMicrosoftCalendarConfig, MICROSOFT_ID_EXPRESSION, MICROSOFT_TENANT_EXPRESSION } = require('./lib/microsoft-calendar-client.cjs');
+const microsoftCalendar = resolveMicrosoftCalendarConfig(rootDir);
+if (!microsoftCalendar.clientId) {
+  console.warn('[build-electron] MICROSOFT_CALENDAR_CLIENT_ID is not set (env or .env): the Outlook calendar row will be disabled in this build.');
+}
+
 const buildOptions = {
   entryPoints,
   define: {
     [CALENDAR_SECRET_EXPRESSION]: JSON.stringify(calendarClientSecret),
+    [MICROSOFT_ID_EXPRESSION]: JSON.stringify(microsoftCalendar.clientId),
+    [MICROSOFT_TENANT_EXPRESSION]: JSON.stringify(microsoftCalendar.tenant),
   },
   bundle: true,           // resolve all static + dynamic imports so postProcessor
                          // is inlined and the path rewrite works (vs bundle:false
@@ -108,6 +120,9 @@ const buildOptions = {
     // verified empirically by removing it and rebuilding clean, and by
     // confirming no first-party file imports onnxruntime-common directly.)
     'onnxruntime-node',
+    // The Auto Answer decider's own runtime (onnxruntime-node 1.24.3 under an npm alias),
+    // loaded only inside the decider's utility process. See deciderRuntime.ts.
+    'onnxruntime-node-decider',
     // Heavy native ESM modules with `import.meta.url`-dependent init. Keeping
     // them external lets Node's loader give them a real `import.meta.url`,
     // which the bundled version can't (esbuild's CJS target sets
@@ -171,6 +186,8 @@ const onFailure = (err) => {
 // the build.
 const ASSETS = [
   { from: 'electron/audio/riva_asr.proto', to: 'electron/audio/riva_asr.proto' },
+  // Page of the Chromium audio capture fallback (electron/audio/fallback/captureHost.ts).
+  { from: 'electron/audio/fallback/capture.html', to: 'electron/audio/fallback/capture.html' },
 ];
 
 const copyAssets = () => {

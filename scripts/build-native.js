@@ -8,6 +8,22 @@ const nativeModulePath = path.join(__dirname, '..', 'native-module');
 // sweep skips these; everything else matching '.node.stale-' is swept freely.
 const RESCUE_MARKER = '.rescue-last-good';
 const buildAllMacTargets = process.env.NATIVELY_BUILD_ALL_MAC_ARCHES === '1';
+const { resolveNativeFeatures, napiFeatureArgs } = require(path.join(__dirname, 'lib', 'native-features.cjs'));
+const nativeFeatures = resolveNativeFeatures(process.env);
+const featureArgs = napiFeatureArgs(nativeFeatures);
+if (nativeFeatures.length > 0) {
+  console.warn(`\n*** DEV-ONLY native features: ${nativeFeatures.join(', ')}. Do not package or ship this build. ***\n`);
+}
+
+// native-module/index.js and index.d.ts are kept by hand. napi only sees the
+// Rust compiled for this OS, so letting it write them dropped the other OS's
+// exports on every build (a Mac build lost deliverClicksWithoutActivation and
+// isImeKeyboardActive). NativeBindingsCoverBothPlatforms checks the committed
+// files against the Rust source. napi's own type file goes to target/, which
+// git and packaging both ignore, to copy from when adding an export. The app
+// loads the .node directly (electron/audio/nativeModuleLoader.ts).
+const GENERATED_DTS_DIR = path.join(nativeModulePath, 'target', 'napi');
+const bindingArgs = ' --no-js --dts target/napi/index.d.ts';
 
 // Ensure Cargo binary directory (~/.cargo/bin) is in PATH if cargo is installed there
 const cargoBinDir = path.join(os.homedir(), '.cargo', 'bin');
@@ -33,6 +49,8 @@ function verifyArtifacts(expectedArtifacts) {
 }
 
 function runCommand(command, extraEnv = {}) {
+  // napi only logs a failed type-file write, so make its folder first.
+  if (command.includes('napi build')) fs.mkdirSync(GENERATED_DTS_DIR, { recursive: true });
   console.log(`> ${command}`);
   execSync(command, { stdio: 'inherit', cwd: nativeModulePath, env: { ...process.env, ...extraEnv } });
 }
@@ -112,7 +130,46 @@ function fixMacOSDylibPaths(nodeFilePath) {
 // resolves to its OS path, /usr/lib/swift/libswiftCoreMedia.dylib.
 const MACOS_DEPLOYMENT_TARGET = '12.0';
 
+const { assertMacWeakLinks, assertNoDynamicVcRuntime } = require(path.join(__dirname, 'lib', 'native-link-checks.cjs'));
+
+// A module that fails a link check loads on this machine and not on users'
+// (scripts/lib/native-link-checks.cjs). Move it out of the name the app and
+// the packager load, keep it beside as `.rejected-<ts>` for inspection, and
+// rethrow so the build fails.
+function checkOrReject(artifactPath, check) {
+  try {
+    check(artifactPath);
+  } catch (err) {
+    const rejected = `${artifactPath}.rejected-${Date.now()}`;
+    try {
+      fs.renameSync(artifactPath, rejected);
+      console.error(`Moved the rejected module aside: ${rejected}`);
+    } catch (renameErr) {
+      console.error(`Could not move the rejected module aside (${renameErr.code || renameErr.message}).`);
+    }
+    throw err;
+  }
+}
+
 if (os.platform() === 'darwin') {
+  const { alignMachOStringTableFile } = require(path.join(__dirname, 'lib', 'macho-align-strtab.cjs'));
+  if (!process.env.CARGO_TARGET_DIR) {
+    // External build storage, scoped to this checkout (a worktree never
+    // shares Cargo output with another). native-link-checks.test.mjs reads
+    // the dylibs through the same resolveCargoTargetDir.
+    const { resolveCargoTargetDir } = require(path.join(__dirname, 'lib', 'external-build-storage.cjs'));
+    const extCargoTarget = resolveCargoTargetDir({ repoRoot: path.join(__dirname, '..'), env: process.env, platform: os.platform(), fsImpl: fs });
+    if (extCargoTarget) {
+      try {
+        fs.mkdirSync(extCargoTarget, { recursive: true });
+        process.env.CARGO_TARGET_DIR = extCargoTarget;
+        process.env.CARGO_BUILD_TARGET_DIR = extCargoTarget;
+        console.log(`[build-native] Using external SSD Cargo target dir: ${extCargoTarget}`);
+      } catch {
+        // Ignore and fall back to default target directory.
+      }
+    }
+  }
   const macTargets = buildAllMacTargets
     ? ['x86_64-apple-darwin', 'aarch64-apple-darwin']
     : [os.arch() === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'];
@@ -145,17 +202,22 @@ if (os.platform() === 'darwin') {
       MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET || MACOS_DEPLOYMENT_TARGET,
       ...(clangLibPath ? { LIBRARY_PATH: clangLibPath } : {}),
     };
-    runCommand(`npx napi build --platform --target ${target} --release`, extraEnv);
+    runCommand(`npx napi build --platform --target ${target} --release${featureArgs}${bindingArgs}`, extraEnv);
   }
 
-  // Fix hardcoded absolute paths in .node binaries
+  // Fix hardcoded absolute paths in .node binaries, then pad the string table
+  // macOS 27's dyld insists on (scripts/lib/macho-align-strtab.cjs). Signed
+  // builds replace the ad-hoc signature this leaves when electron-builder signs.
+  verifyArtifacts(macTargets.map((target) => artifactMap[target]));
+
   for (const target of macTargets) {
     const artifact = artifactMap[target];
     const artifactPath = path.join(nativeModulePath, artifact);
     fixMacOSDylibPaths(artifactPath);
+    const pad = alignMachOStringTableFile(artifactPath);
+    if (pad) console.log(`Aligned the string table in ${artifact} (+${pad} bytes) and re-signed it.`);
+    checkOrReject(artifactPath, assertMacWeakLinks);
   }
-
-  verifyArtifacts(macTargets.map((target) => artifactMap[target]));
 
 } else {
   console.log(`Building for current platform: ${os.platform()}`);
@@ -237,7 +299,7 @@ if (os.platform() === 'darwin') {
   }
 
   try {
-    runCommand('npx napi build --platform --release');
+    runCommand(`npx napi build --platform --release${featureArgs}${bindingArgs}`);
     // Verified INSIDE the try, before the stale copies are swept. napi can exit
     // 0 and still not leave the artifact this platform/arch expects — a
     // toolchain that silently falls back to ia32, or a target-triple rename,
@@ -246,6 +308,13 @@ if (os.platform() === 'darwin') {
     // failure, with the restore path already behind us.
     if (expectedArtifacts) {
       verifyArtifacts(expectedArtifacts);
+      if (os.platform() === 'win32') {
+        for (const artifact of expectedArtifacts) {
+          // A rejected module is moved aside, so the catch below puts the
+          // last-good one back in its place.
+          checkOrReject(path.join(nativeModulePath, artifact), assertNoDynamicVcRuntime);
+        }
+      }
     }
   } catch (err) {
     // Put the last-good artifacts back so a failed build leaves the tree no

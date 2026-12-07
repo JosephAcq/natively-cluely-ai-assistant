@@ -7,6 +7,7 @@
 // init_DatabaseManager() (which is what loads better-sqlite3).
 // ============================================================================
 import './nativeArchGate';
+import { summarizeRunEnd } from '../src/lib/funnel/runEnd.mjs';
 // Dev-only prompt recorder: must wrap fetch before any SDK client exists (inert unless NATIVELY_PROMPT_DEBUG=1, never when packaged).
 import './llm/promptDebug';
 // Pin the packaged userData to the historical "Natively" folder BEFORE any
@@ -15,16 +16,26 @@ import './llm/promptDebug';
 import './utils/pinUserData';
 
 import { buildEmbeddingConfig } from './rag/embeddingConfigIdentity';
-import { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, systemPreferences, screen, desktopCapturer } from "electron"
+import { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, systemPreferences, screen, desktopCapturer, clipboard } from "electron"
 import * as crypto from "crypto"
 import path from "path"
 import fs from "fs"
 import os from "os"
-import { SystemAudioHealthClassifier } from "./audio/systemAudioHealthClassifier.mjs"
+import { windowsMicBlocker, windowsMicPage } from '../src/lib/micPermissionPolicy.mjs'
+import { SystemAudioHealthClassifier, peakToPeakInt16LE } from "./audio/systemAudioHealthClassifier.mjs"
+import { classifySttError } from "./audio/sttErrorClassifier.mjs"
+import { SttReconnectNotice } from "./audio/sttReconnectNotice.mjs"
+import { CaptureRecoveryLatch } from "./audio/captureRecoveryLatch.mjs"
+import { OutputRouteMismatchDetector } from "./audio/outputRouteMismatch.mjs"
 import { FatalMainProcessCoordinator } from "./utils/fatalMainProcess"
 import { installResilientDnsLookup } from "./utils/resilientDnsLookup"
+import { trustSystemCertificates } from "./utils/systemCertificates"
 import { resolveDebugLogPath } from "./utils/debugLogPath.mjs"
+import { startupLogAction, startupLogMarker, type StartupLogLock } from "./utils/startupLogPolicy"
 import { MeetingLifecycleQueue, type MeetingLifecycleState } from "./audio/meetingLifecycleQueue"
+import { describeMicRate } from "./audio/micRateDiagnostics"
+import { systemAudioGrant, systemAudioRecordingBlocked, zeroFillMeansScreenRecordingLost, zeroFillMeansSystemAudioRecordingDenied } from "./audio/systemAudioPermission"
+import { defaultInputDecision } from "./audio/defaultInputFollow"
 import { autoUpdater } from "electron-updater"
 import { summarizeUpdateDownload } from "./update/updateDownloadSummary"
 
@@ -45,9 +56,20 @@ import {
 // electron/utils/resilientDnsLookup.ts for the contract and its tests.
 installResilientDnsLookup();
 
+// Antivirus HTTPS scanning and corporate TLS inspection re-sign connections
+// with a root that lives only in the OS store, which Node never read: every
+// transcription socket and LLM call failed until the user turned their
+// antivirus off. See electron/utils/systemCertificates.ts.
+trustSystemCertificates();
+
 if (!app.isPackaged) {
   require('dotenv').config();
 }
+
+// Any failed call to the Natively API starts the connection check
+// (connectivityWiring), not only the Pro check. After .env: the API origin
+// can come from it in development.
+try { (require('./services/connectivityWiring') as typeof import('./services/connectivityWiring')).installApiFailureHook(); } catch { /* the app works without it */ }
 
 // ============================================================================
 // FONTATIONS RENDERER-CRASH MITIGATION (2026-07-10) — user crash report on
@@ -231,7 +253,7 @@ process.on('uncaughtException', (err) => {
   // alive here is the worst outcome: the window keeps working, the user keeps
   // holding meetings, and every one of them is silently discarded. End the
   // process so the next launch comes back with a working database.
-  terminateAfterFatalError('uncaughtException', 1);
+  terminateAfterFatalError('uncaughtException', 1, err);
 });
 
 // Crash-loop guard for unhandledRejection, mirroring the render-process-gone
@@ -285,7 +307,7 @@ process.on('unhandledRejection', (reason, promise) => {
       rejectionsInWindow: unhandledRejectionHistory.length,
       windowMs: UNHANDLED_REJECTION_WINDOW_MS,
     });
-    terminateAfterFatalError('unhandledRejection-loop-giveup', 1);
+    terminateAfterFatalError('unhandledRejection-loop-giveup', 1, reason);
   }
 });
 
@@ -556,7 +578,15 @@ function emergencyCloseDatabase(reason: string): void {
 // — fatal signals routinely arrive in pairs (e.g. the mic and system STT
 // sockets failing in the same tick) and only the first may act.
 let _fatalMainProcess: FatalMainProcessCoordinator | null = null;
-function terminateAfterFatalError(reason: string, exitCode: number): void {
+function terminateAfterFatalError(reason: string, exitCode: number, error?: unknown): void {
+  // 2026-11-14: every fatal exit tells the next launch it was one (app_run_ended
+  // 'crash'). The give-ups (renderer crash loop, rejection loop, a failed
+  // startup) exit through app.exit(), which skips before-quit, and used to
+  // leave no reason at all.
+  try {
+    const { LifecycleTracker } = require('./utils/lifecycleTracker');
+    LifecycleTracker.getInstance().markFatal(reason, error);
+  } catch { /* best-effort */ }
   if (!_fatalMainProcess) {
     _fatalMainProcess = new FatalMainProcessCoordinator({
       closeDatabase: (why) => emergencyCloseDatabase(why),
@@ -622,6 +652,8 @@ function writeProcessReport(label: string): string | null {
 
 function logStartupPhase(phase: string, meta: Record<string, unknown> = {}): void {
   logToFile(`[STARTUP:${phase}] ${safeJsonForLog(getCrashDiagnostics(meta))}`);
+  // The crash report says how far startup got (app_run_ended startup_phase).
+  try { require('./utils/lifecycleTracker').LifecycleTracker.getInstance().noteStartupPhase(phase); } catch { /* best-effort */ }
 }
 
 // Lazy redactor import — pulled at first call so this file can boot even if
@@ -691,15 +723,22 @@ function shouldTruncatePriorLog(): boolean {
 }
 
 let _didStartupLogReset = false;
+// Set right after requestSingleInstanceLock(), before the lock is logged: a
+// second launch must not wipe the running app's log (startupLogPolicy.ts).
+let _startupLogLock: StartupLogLock = 'unknown';
 function resetStartupLog(): void {
   if (_didStartupLogReset) return;
+  // Not known yet whether this process is the app or a second launch about to
+  // exit: append, and decide on the first write after the lock is asked for.
+  if (_startupLogLock === 'unknown') return;
   _didStartupLogReset = true;
   const logFile = getLogFile();
   if (!logFile) return;
   try { fs.mkdirSync(path.dirname(logFile), { recursive: true }); } catch { /* best-effort */ }
-  const truncate = shouldTruncatePriorLog();
+  const action = startupLogAction(_startupLogLock, shouldTruncatePriorLog);
+  const truncate = action === 'truncate';
   try {
-    if (fs.existsSync(logFile)) {
+    if (action !== 'append' && fs.existsSync(logFile)) {
       if (truncate) {
         // Clean prior session: blow away the previous log so the user only
         // sees current-session breadcrumbs. Old contents are GONE.
@@ -733,15 +772,29 @@ function resetStartupLog(): void {
   // Always write a marker line so the user (and we) can confirm what
   // happened to the prior log.
   try {
-    fs.appendFileSync(
-      logFile,
-      `${new Date().toISOString()} [STARTUP] log opened (prior=${truncate ? 'truncated' : 'rotated-to-prev'}) pid=${process.pid} version=${app.getVersion?.() ?? 'unknown'} platform=${process.platform} arch=${process.arch}\n`,
-    );
+    fs.appendFileSync(logFile, startupLogMarker(action, {
+      isoTime: new Date().toISOString(),
+      pid: process.pid,
+      version: app.getVersion?.() ?? 'unknown',
+      platform: process.platform,
+      arch: process.arch,
+    }));
   } catch { /* best-effort */ }
 }
 
+let _priorLogWriteNoted = false;
 function logToFile(msg: string) {
   try {
+    // 2026-11-14: before this process writes anything, note when the log was
+    // last written: the previous run's last sign of life, which app_run_ended
+    // uses (LifecycleTracker.notePriorLogWrite). Must come before the reset
+    // below, which truncates or rotates the file.
+    if (!_priorLogWriteNoted) {
+      _priorLogWriteNoted = true;
+      let mtimeMs: number | null = null;
+      try { const f = getLogFile(); if (f) mtimeMs = fs.statSync(f).mtimeMs; } catch { /* no log yet */ }
+      try { require('./utils/lifecycleTracker').LifecycleTracker.getInstance().notePriorLogWrite(mtimeMs); } catch { /* best-effort */ }
+    }
     // Lazy: reset the log exactly once per process, on the very first write.
     // We reset on first write (not at module load) because getLogFile() may
     // need app.whenReady() to resolve a stable userData path, AND because the
@@ -847,6 +900,9 @@ let latestSystemAudioPermissionWarning: string | null = null;
 // Undetectable mode for the windows setContentProtection cannot reach (file
 // pickers, message boxes, tooltips, popups). Built in initializeApp.
 let foreignWindowCaptureGuard: ForeignWindowCaptureGuard | null = null;
+// Undetectable mode while the screen is mirrored to a projector (#630): a
+// mirror is not a capture, so the windows are hidden. Built in initializeApp.
+let presentationMirrorGuard: PresentationMirrorGuard | null = null;
 
 function rememberSystemAudioPermissionWarning(message: string): void {
   latestSystemAudioPermissionWarning = message;
@@ -915,6 +971,30 @@ function getMacScreenCaptureStatus(): MacScreenCaptureStatus {
     console.error('[Main] Failed to check screen recording permission:', error);
     return 'not-determined';
   }
+}
+
+/**
+ * The Screen Recording gate, for system audio only. On macOS 14.2+ the Core
+ * Audio tap does not need Screen Recording (see systemAudioPermission.ts), so a
+ * denied grant no longer turns meetings mic-only there. If the tap fails and the
+ * ScreenCaptureKit fallback runs without the grant, its silence raises the
+ * Screen Recording banner through the sustained zero-fill diagnosis instead.
+ */
+/** macOS 14.2+: the System Audio Recording grant, read by the native module. */
+function readSystemAudioRecordingPermission(): string {
+  try {
+    return String((loadNativeModule() as any)?.getSystemAudioRecordingPermission?.() ?? 'unknown');
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function resolveMacSystemAudioCapability(context: string, options?: { bypassCache?: boolean }): Promise<MacScreenCaptureCapability> {
+  if (process.platform === 'darwin' && systemAudioGrant('darwin', process.getSystemVersion()) === 'system-audio-recording') {
+    clearSystemAudioPermissionWarning();
+    return { status: getMacScreenCaptureStatus(), capturable: true, effectiveDenied: false, sourceCount: 0 };
+  }
+  return resolveMacScreenCaptureCapability(context, options);
 }
 
 async function resolveMacScreenCaptureCapability(context: string, options?: { bypassCache?: boolean }): Promise<MacScreenCaptureCapability> {
@@ -1032,11 +1112,13 @@ type PermissionReason =
   | 'screen-recording-denied'
   | 'mac-screen-recording-restricted'
   | 'mac-screen-recording-revoked-rebuild'
+  | 'mac-system-audio-recording-denied'
   | 'mic-denied'
   | 'mic-zero-fill'
   | 'mac-same-device-input-output'
-  | 'system-audio-stuck';
-function formatPermissionMessage(reason: PermissionReason, extra?: { device?: string }): string {
+  | 'system-audio-stuck'
+  | 'output-route-mismatch';
+function formatPermissionMessage(reason: PermissionReason, extra?: { device?: string; captured?: string }): string {
   const isMac = process.platform === 'darwin';
   switch (reason) {
     case 'screen-recording-denied':
@@ -1066,14 +1148,36 @@ function formatPermissionMessage(reason: PermissionReason, extra?: { device?: st
       // than leak macOS UI strings to Windows users.
       if (!isMac) return formatPermissionMessage('system-audio-stuck');
       return 'System audio is arriving silent. Toggle Natively off and on under Privacy & Security → Screen Recording, then restart.';
+    case 'mac-system-audio-recording-denied':
+      // Defense-in-depth: see comment on `mac-screen-recording-revoked-rebuild`.
+      if (!isMac) return formatPermissionMessage('system-audio-stuck');
+      return "Interviewer audio won't be captured. Enable Natively under Privacy & Security → Screen & System Audio Recording, then restart.";
+    // Windows has no per-app toggle for desktop (Win32) apps — "enable Natively"
+    // sent users hunting for an entry that never exists. The gate is the
+    // desktop-apps switch; its wording and page path differ between Windows 10
+    // and 11, so they come from the same table the onboarding uses.
     case 'mic-denied':
-      return isMac
-        ? 'Enable Natively under Privacy & Security → Microphone, then restart.'
-        : 'Enable Natively under Settings → Privacy → Microphone, then restart.';
-    case 'mic-zero-fill':
-      return isMac
-        ? "Check the device isn't muted, and that Natively is enabled under Privacy & Security → Microphone."
-        : "Check the device isn't muted, and that Natively is enabled under Settings → Privacy → Microphone.";
+    case 'mic-zero-fill': {
+      if (isMac) {
+        return reason === 'mic-denied'
+          ? 'Enable Natively under Privacy & Security → Microphone, then restart.'
+          : "Check the device isn't muted, and that Natively is enabled under Privacy & Security → Microphone.";
+      }
+      // os.release() is "10.0.<build>" on both releases; Windows 11 is build
+      // 22000+. windowsMicPage takes the renderer's platformVersion scale
+      // (Windows 11 = 13+), so map onto it.
+      const build = Number.parseInt(os.release().split('.')[2] ?? '', 10);
+      const page = windowsMicPage(Number.isFinite(build) && build < 22000 ? 10 : 13);
+      // 'restricted' (DeniedBySystem) is the device-wide switch at the top of
+      // the page; the desktop-apps switch does nothing while that one is off.
+      let micStatus: string | undefined;
+      try { micStatus = systemPreferences.getMediaAccessStatus('microphone'); } catch { /* unknown */ }
+      const blocked = page.switches[windowsMicBlocker(micStatus) === 'device' ? 0 : 2];
+      const where = `"${blocked}" in Windows ${page.path.join(' → ')}`;
+      return reason === 'mic-denied'
+        ? `Turn on ${where}, then restart.`
+        : `Check the device isn't muted, and that ${where} is on.`;
+    }
     case 'mac-same-device-input-output':
       // Defense-in-depth: see comment on `mac-screen-recording-revoked-rebuild`.
       // The CoreAudio Process Tap same-device limitation is macOS-specific;
@@ -1082,6 +1186,10 @@ function formatPermissionMessage(reason: PermissionReason, extra?: { device?: st
       return `macOS can't tap ${extra?.device ?? 'this device'} while it's also the active mic. Switch input to the built-in mic, or output to the built-in speakers.`;
     case 'system-audio-stuck':
       return 'If your meeting app outputs to a different device (headset, virtual cable, second display), switch it to your default output.';
+    case 'output-route-mismatch':
+      // Windows-only emitter (per-endpoint output peaks); the wording is
+      // platform-neutral regardless.
+      return `Audio is playing on ${extra?.device ?? 'another device'}, but Natively is listening to ${extra?.captured ?? 'a different one'}. Choose ${extra?.device ?? 'that device'} as the output in Settings → Audio.`;
   }
 }
 
@@ -1101,6 +1209,13 @@ function formatPermissionMessage(reason: PermissionReason, extra?: { device?: st
  * `formatPermissionMessage`'s switch. Keep the two in lockstep: no title may
  * be a restatement of the first sentence of its body.
  */
+// Banner text for a capture that gave up (2026-11-09). It used to end in
+// "Last error: <raw exception>", English engine text in a live-call banner; the
+// raw error is logged where it happens instead. Worded like the wake-restart
+// messages, which already say what to do.
+const SYSTEM_AUDIO_GAVE_UP_MESSAGE = 'System audio capture stopped and could not restart. End and restart the meeting to recover.';
+const MIC_GAVE_UP_MESSAGE = 'Microphone capture stopped and could not restart. Close other apps using the mic, then restart the meeting.';
+
 function permissionTitleKey(reason: PermissionReason): string {
   const isMac = process.platform === 'darwin';
   switch (reason) {
@@ -1114,6 +1229,9 @@ function permissionTitleKey(reason: PermissionReason): string {
     case 'mac-screen-recording-revoked-rebuild':
       if (!isMac) return permissionTitleKey('system-audio-stuck');
       return 'Screen Recording Grant Expired';
+    case 'mac-system-audio-recording-denied':
+      if (!isMac) return permissionTitleKey('system-audio-stuck');
+      return 'System Audio Recording Blocked';
     case 'mic-denied':
       return 'Microphone Blocked';
     case 'mic-zero-fill':
@@ -1123,6 +1241,8 @@ function permissionTitleKey(reason: PermissionReason): string {
       return 'Input and Output Are the Same Device';
     case 'system-audio-stuck':
       return 'No System Audio for 8s';
+    case 'output-route-mismatch':
+      return 'Meeting Audio on Another Device';
   }
 }
 
@@ -1212,10 +1332,12 @@ console.error = (...args: any[]) => {
   } catch { }
 };
 
-import { initializeIpcHandlers } from "./ipcHandlers"
+import { initializeIpcHandlers, triggerLicenceRecheck } from "./ipcHandlers"
 import { WindowHelper } from "./WindowHelper"
 import { SettingsWindowHelper } from "./SettingsWindowHelper"
 import { ModelSelectorWindowHelper } from "./ModelSelectorWindowHelper"
+import { NotesWindowHelper } from "./NotesWindowHelper"
+import { LiveNotesSession } from "./services/meeting/liveNotesSession"
 import { CropperWindowHelper } from "./CropperWindowHelper"
 import { ScreenshotHelper } from "./ScreenshotHelper"
 import { KeybindManager } from "./services/KeybindManager"
@@ -1225,19 +1347,26 @@ import { IntelligenceManager } from "./IntelligenceManager"
 import { SystemAudioCapture } from "./audio/SystemAudioCapture"
 import { MicrophoneCapture } from "./audio/MicrophoneCapture"
 import { AudioDevices } from "./audio/AudioDevices"
-import { resolveRequestedInputDevice } from "./audio/audioDeviceSelection.mjs"
+import { isInternalCaptureDevice, resolveRequestedInputDevice } from "./audio/audioDeviceSelection.mjs"
 import { loadNativeModule } from "./audio/nativeModuleLoader"
 import { GoogleSTT } from "./audio/GoogleSTT"
+import { MissingKeySTT } from "./audio/MissingKeySTT"
+import { MicEchoGuard } from "./audio/micEchoGuard"
 import { RestSTT } from "./audio/RestSTT"
 import { DeepgramStreamingSTT } from "./audio/DeepgramStreamingSTT"
 import { isIntelligenceFlagEnabled } from "./intelligence/intelligenceFlags"
-import { buildJudgePrompt } from "./intelligence/autoAnswer/AutoAnswerJudge"
-import { SimpleAutoAnswerEngine } from "./intelligence/autoAnswer/SimpleAutoAnswer"
-import { AutoAnswerUsageTelemetry } from "./intelligence/autoAnswer/AutoAnswerUsageTelemetry"
-import { nameTerms, setSttContextTerms } from "./audio/sttContextTerms"
+import { canDiarize, shouldDiarize, withVoiceEpoch } from "./audio/sttDiarization"
+// Auto Answer lives in the private premium submodule; without it this is an inert stand-in
+// and Auto Answer is unavailable (electron/premium/autoAnswer.ts).
+import { loadAutoAnswerPremium, type AutoAnswerAccess, type AutoAnswerDecider, type AutoAnswerModelInstaller, type AutoAnswerSavingsLedger, type TrainingUploader } from "./premium/autoAnswer"
+import { currentWhisperGlossaryPrompt, nameTerms, setSttContextTerms, setSttDictionaryTerms } from "./audio/sttContextTerms"
+import { getUserDictionary } from "./audio/userDictionary"
+import { LOCAL_STT_PROVIDERS, SttGapRecoveryCoordinator, recoveredLineMayBeAnswered, type RecoveredSegment, type SttSource } from "./audio/sttGapRecovery"
+import { SttFailover, failoverNotice, type FailoverCause, type FailoverStatus } from "./audio/sttFailover"
 import { resolveAutoAnswerThresholds } from "./context-intelligence/policies/mode-policy-registry"
 import type { SpeechEdge } from "./audio/speechEdge"
 import { SonioxStreamingSTT } from "./audio/SonioxStreamingSTT"
+import { QwenRealtimeSTT } from "./audio/QwenRealtimeSTT"
 import { ElevenLabsStreamingSTT } from "./audio/ElevenLabsStreamingSTT"
 import { OpenAIStreamingSTT } from "./audio/OpenAIStreamingSTT"
 import { NativelyProSTT } from "./audio/NativelyProSTT"
@@ -1252,11 +1381,13 @@ import { isSpokenSavedLine } from "./intelligence/savedTranscriptOrigin"
 import { buildSummaryTextForSearch } from "./rag/summaryTextForSearch"
 
 /** Unified type for all STT providers with optional extended capabilities */
-type STTProvider = (GoogleSTT | RestSTT | DeepgramStreamingSTT | SonioxStreamingSTT | ElevenLabsStreamingSTT | OpenAIStreamingSTT | NativelyProSTT | NvidiaNimStreamingSTT | AppleSpeechSTT) & {
+type STTProvider = (GoogleSTT | RestSTT | DeepgramStreamingSTT | SonioxStreamingSTT | QwenRealtimeSTT | ElevenLabsStreamingSTT | OpenAIStreamingSTT | NativelyProSTT | NvidiaNimStreamingSTT | AppleSpeechSTT) & {
   /** Local models return whether a trailing final is now in flight; cloud providers return void. */
   finalize?: () => void | boolean;
   setAudioChannelCount?: (count: number) => void;
   notifySpeechEnded?: () => void;
+  /** RestSTT: upload a held speech end now (issue #698). */
+  releaseHeldSpeech?: () => void;
 };
 
 type ScreenshotWindowMode = 'launcher' | 'overlay';
@@ -1272,6 +1403,14 @@ interface SttStatusPayload {
   error?: string;
   channel: 'user' | 'interviewer';
   reconnectAttempts?: number;
+  /** A stand-in carries the channel while `provider` is down (audio/sttFailover.ts). */
+  fallback?: { provider: string; notice: string };
+  /**
+   * A local model is slower than speech (LocalWhisperSTT 'local_stt_behind'):
+   * text still comes, later and later. Not a state change; the overlay shows
+   * its own "choose a lighter model" notice once per meeting.
+   */
+  behind?: true;
 }
 
 export interface LocalWhisperRecoveryNotice {
@@ -1300,6 +1439,8 @@ interface ScreenshotCaptureSession {
   windowMode: ScreenshotWindowMode;
   wasSettingsVisible: boolean;
   wasModelSelectorVisible: boolean;
+  /** The notes window: hidden for the capture like the other Natively windows, back without focus after. */
+  wasNotesVisible: boolean;
   overlayBounds: Electron.Rectangle | null;
   overlayDisplayId: number | null;
   restoreWithoutFocus: boolean;
@@ -1322,30 +1463,61 @@ try {
     textHasCompEvidence = require('../premium/electron/knowledge/NegotiationConversationTracker').textHasCompEvidence;
 } catch {
     console.log('[Main] Knowledge modules not available — profile intelligence disabled.');
+    // F-ACC-14: tell the answer path this build has no Profile Intelligence.
+    try { require('./premium/featureGate').markPremiumAbsent(); } catch { /* gate unavailable */ }
 }
 
 import { CredentialsManager } from "./services/CredentialsManager"
 import { SettingsManager } from "./services/SettingsManager"
+import { parseScreenshotDisplayPreference, resolveScreenshotDisplay } from "./screenshotDisplay"
 import { buildTelemetrySinks } from "./services/telemetry/telemetrySinks"
 import { PhoneMirrorService, shouldStartPhoneMirrorOnBoot } from "./services/PhoneMirrorService"
+import { createPhoneVisibilityController } from "./services/phoneVisibility"
 import { PHONE_IMAGE_PREFIX } from "./utils/phoneImage"
+import {
+  imageExtFromBytes,
+  imageExtFromPath,
+  OVERLAY_ATTACH_IMAGE_MAX_BYTES,
+  OVERLAY_DROP_IMAGE_PREFIX,
+  OVERLAY_PASTE_IMAGE_PREFIX,
+} from "./utils/overlayImageAttach"
 import { renderPhoneAnswer } from "./services/phoneMirrorMarkdown"
-import { describePageCaptureFallback, describeDoubleCaptureFailure, PAGE_CAPTURE_FALLBACK_CHANNEL, PAGE_CAPTURE_STARTED_CHANNEL } from "./services/pageCaptureFallback"
+import { wireLiveAnswersToPhone } from "./services/phoneMirrorLiveAnswers"
+import { describeFormulaImage, describePageCaptureFallback, describeDoubleCaptureFailure, describeUnreadableFormulas, PAGE_CAPTURE_FALLBACK_CHANNEL, PAGE_CAPTURE_STARTED_CHANNEL } from "./services/pageCaptureFallback"
+import { AUTO_FORMULA_IMAGE_MAX_AGE_MS, FormulaScreenshotHandoff, markMissingFormulas, type FormulaShot } from "./services/formulaScreenshotHandoff"
 import { setVerboseLoggingFlag } from "./verboseLog"
 import { ReleaseNotesManager } from "./update/ReleaseNotesManager"
 import { OllamaManager } from './services/OllamaManager'
 import { linkSessionToCalendar, cancelSessionCalendarLink } from './services/calendar/SessionCalendarLinker'
+import { configureAssistService, getAssistService } from './services/assist/AssistService'
+import { liveHelperDisplayKind, type LiveHelperAction } from './llm/liveHelpers'
+import { buildUserIdentity } from './services/assist/assistPeople'
+import { notesMayUseModel } from './services/assist/assistPrivacy'
+import { showLauncherForReminderDraft } from './services/assist/reminderDraftWindow'
 import { wireExtensionMeetingTabs } from './services/meetingDetection/extensionMeetingTabs'
+import { DesktopCallSpeakers, type DesktopCallReport } from './services/meetingDetection/desktopCallSpeakers'
+import { meetingMuteSync, muteSourceName, type MuteSource } from './services/meeting/MeetingMuteSync'
+import { TranscriptionPause, AudioLevelMeter, level as audioLevel } from './services/meeting/transcriptionPause'
+import { ScreenShareContext } from './services/meeting/ScreenShareContext'
+import { captureShareFrame, clearScreenShareFrames } from './services/meeting/screenShareCapture'
 import { SHORTCUT_TOUR_ACTIONS } from './services/shortcutTourActions'
-import { wireMeetingDetection, registerMeetingDetection, electronNotify, type MeetingStartRequest } from './services/meetingDetection/wireMeetingDetection'
+import { wireMeetingDetection, registerMeetingDetection, electronNotify, closeDetectedNotification, type MeetingStartRequest } from './services/meetingDetection/wireMeetingDetection'
+import { createMeetingAutoStop, inactivityMinutes, registerQuitFlush, type MeetingAutoStop } from './services/meeting/wireMeetingAutoStop'
+import { liveMeetings } from './services/meetingDetection/liveMeetings'
+/** The Zoom / Teams window reader's place in liveMeetings (its meeting, once the window names it). */
+const DESKTOP_CALL_LIVE_SOURCE = Symbol('desktop-call-window')
 import { ProviderStatusRegistry } from './services/ProviderStatusRegistry'
 import { decideToggle, decideDockTransition } from './services/toggleStateReducer'
 import { nativePromptsBlocked } from './services/stealthPromptGate'
 import { createForeignWindowCaptureGuard, wrapAsyncDialogs, type ForeignWindowCaptureGuard } from './services/foreignWindowCaptureGuard'
-import { acceptsLocalSpeechEndHint } from './intelligence/autoAnswer/SimpleAutoAnswer'
+import { createPresentationMirrorGuard, type PresentationMirrorGuard } from './services/presentationMirrorGuard'
+import { createMirrorShowGate, type GateableWindow } from './services/mirrorShowGate'
 import { NativeOomTrace } from './utils/NativeOomTrace'
-import { setStealthHookAvailabilityProvider } from './utils/windowsFocusPolicy'
+import { setStealthHookAvailabilityProvider, setNoActivateClickDelivery } from './utils/windowsFocusPolicy'
 import { hasLiveRenderer } from './utils/rendererLiveness'
+import { DEFAULT_MEETING_SURFACE, planMeetingStart, planMeetingResume, planNotesClosed, type MeetingSurface } from './utils/meetingSurface'
+import { resumeMetadata, resumedChatFrom, type ResumeBase } from './services/meeting/meetingResume'
+import { isDefaultMeetingTitle } from './MeetingPersistence'
 import {
   shouldPromoteToRegularAtStartup,
   planDisguiseTitleWrites,
@@ -1358,9 +1530,12 @@ import { disguiseIconRelativePath, shouldSetMacDockIcon } from './utils/disguise
 import { createPageTitleGuard } from './utils/windowTitleGuard'
 import { createStealthProtectionLoop } from './utils/stealthProtection'
 import { resolveTrayIcon } from './utils/trayIcon'
-import { appUserModelIdForDisguise } from './utils/windowsTaskbarPolicy'
-import { shouldOpenExternally } from './utils/windowOpenPolicy'
+import { appUserModelIdForDisguise, setOpenAtLogin } from './utils/windowsTaskbarPolicy'
+import { decideOpenAtLoginDefault } from './utils/openAtLoginDefault'
+import { shouldOpenExternally, isSameDocumentNavigation } from './utils/windowOpenPolicy'
 import { ensureNativeModuleAbi } from './utils/nativeModuleGuard'
+import { getPackMeetingClock } from './services/packs/packClockWiring'
+import { applyGuideEvent, guideScreenshotTaken } from './services/firstRunGuideStore'
 
 // Opt-in only: this trace writes allowlisted process metadata and IPC byte estimates
 // for a copied-profile native OOM investigation. It is inert unless explicitly enabled.
@@ -1414,6 +1589,10 @@ export class AppState {
   public settingsWindowHelper: SettingsWindowHelper
   public modelSelectorWindowHelper: ModelSelectorWindowHelper
   public cropperWindowHelper: CropperWindowHelper
+  // The notes window (`?window=notes`) and the text typed in it for the
+  // running meeting (2026-10-15; services/meeting/liveNotesSession.ts).
+  public notesWindowHelper: NotesWindowHelper
+  private liveNotes: LiveNotesSession
   private screenshotHelper: ScreenshotHelper
   public processingHelper: ProcessingHelper
 
@@ -1466,7 +1645,41 @@ export class AppState {
 
   private hasDebugged: boolean = false
   private isMeetingActive: boolean = false; // Guard for session state leaks
+  private legacyCopyUpgrader: import('./audio/whisper/legacyCopyUpgrade').LegacyCopyUpgrader | null = null;
+  /**
+   * Set by initializeIpcHandlers. A meeting that starts with no AI to answer it
+   * starts the free trial by itself (src/lib/trial/autoTrial.mjs). Returns at
+   * once; `autoTrialSettled` says whether a start is still in flight.
+   */
+  public autoStartTrialForMeeting: (() => void) | null = null;
+  public autoTrialSettled: (() => boolean) | null = null;
   private _meetingGeneration = 0;
+  // Reads who speaks in a Zoom / Teams desktop call while a meeting runs
+  // (services/meetingDetection/desktopCallSpeakers.ts). One per meeting.
+  private desktopCallSpeakers: DesktopCallSpeakers | null = null;
+  // Snapshot shared screens (services/meeting/ScreenShareContext.ts). One per meeting.
+  private screenShareContext: ScreenShareContext | null = null;
+  // The overlay's "Muted in Zoom" pill follows the meeting app's mute
+  // (services/meeting/MeetingMuteSync.ts; the mic path reads it in wireMicCapture).
+  private readonly _meetingMuteListener = meetingMuteSync.onChange((state) => {
+    try {
+      this.sendToWindow(this.getWindowHelper().getOverlayWindow(), 'meeting-mute-changed', { muted: state.muted, app: muteSourceName(state.app) });
+    } catch { /* the overlay may not exist yet */ }
+    console.log(`[Main] Meeting app mute: ${state.muted ? `muted in ${muteSourceName(state.app)}; the mic channel carries silence` : 'live'}`);
+  });
+  // Pause transcription from the notepad (services/meeting/transcriptionPause.ts):
+  // both capture paths below send silence while paused. Reset by every meeting start and end.
+  private readonly transcriptionPause = new TranscriptionPause();
+  private readonly _transcriptionPauseListener = this.transcriptionPause.onChange((paused) => {
+    try { this.meetingAutoStop.setPaused(paused); } catch { /* auto-stop never blocks a pause */ }
+    this.sendToMeetingSurfaces('meeting-transcription-paused', { paused });
+    console.log(`[Main] Transcription ${paused ? 'paused: both channels carry silence' : 'resumed'}`);
+  });
+  // The notepad's listening bars: the louder channel's level, only while that window is open.
+  private readonly audioLevelMeter = new AudioLevelMeter((value) => {
+    if (!this.notesWindowHelper?.isVisible()) return;
+    this.sendToWindow(this.notesWindowHelper.getWindow(), 'meeting-audio-level', value);
+  });
   // Serializes start/stop so two transitions can never interleave. This is the
   // ONLY mutual-exclusion layer: _meetingGeneration, the _audioInitPromise
   // abort-and-await and _pendingTeardown each guard a hazard INSIDE a
@@ -1505,6 +1718,8 @@ export class AppState {
   // a real screenshot. Cleared the moment that renderer reloads or goes away,
   // so a crashed tour can never leave the real shortcuts disabled.
   private shortcutTourContents: Electron.WebContents | null = null;
+  // Phone mirror Show / Hide (#667): see setVisibilityFromPhone.
+  private phoneVisibility: ReturnType<typeof createPhoneVisibilityController> | null = null;
   private detachShortcutTour: (() => void) | null = null;
 
   public setShortcutTour(active: boolean, contents: Electron.WebContents): void {
@@ -1551,6 +1766,15 @@ export class AppState {
   // contextDebugLevel at 'verbose' forever — exactly the flattening of the
   // user's Intelligence-settings choice this exists to prevent.
   private _ambientChatEnabled: boolean = false;
+  /**
+   * The running meeting started without audio capture because Ambient AI Chat
+   * was on, and nothing has started a capture since. Per meeting: the setting
+   * itself can change mid-meeting, and a speech-engine change in Settings ›
+   * Audio rebuilds and starts the pipeline anyway (startCaptureChannels clears
+   * this). The overlay draws its "Not listening" notice from it
+   * (meeting-audio-capture event, meeting:get-audio-capture).
+   */
+  private _meetingWithoutAudio: boolean = false;
   private _autoAnswerEnabled: boolean = false;
   // Tracks whether STT sample-rate has been applied for the current capture
   // session. Reset on every reconfigureAudio / new pipeline build so the next
@@ -1613,6 +1837,9 @@ export class AppState {
     setVerboseLoggingFlag(this._verboseLogging);
     this._ambientChatEnabled = settingsManager.get('ambientChatEnabled') ?? false;
     this._autoAnswerEnabled = settingsManager.get('autoAnswerEnabled') ?? false;
+    // Send any shared Auto Answer meeting left over from an earlier run (quit
+    // or offline at meeting end). A minute in, off the start-up path.
+    setTimeout(() => { try { this.trainingUploader().start(); } catch { /* sharing is never a blocker */ } }, 60_000);
     console.log('[AutoAnswer] engine=simple (stoppage + judge)');
     console.log(`[AppState] Initialized with isUndetectable=${this.isUndetectable}, disguiseMode=${this.disguiseMode}, verboseLogging=${this._verboseLogging}, ambientChatEnabled=${this._ambientChatEnabled}, autoAnswerEnabled=${this._autoAnswerEnabled}`);
 
@@ -1659,12 +1886,23 @@ export class AppState {
         return false;
       }
     });
+    setNoActivateClickDelivery((win) => {
+      if (process.platform !== 'win32') return;
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { loadNativeModule } = require('./audio/nativeModuleLoader');
+      const native = loadNativeModule();
+      if (typeof native?.deliverClicksWithoutActivation !== 'function') return;
+      if (!native.deliverClicksWithoutActivation((win as BrowserWindow).getNativeWindowHandle())) {
+        console.warn('[AppState] could not subclass a no-activate window; its clicks may be eaten when no Natively window is active');
+      }
+    });
 
     // 2. Initialize Helpers with loaded state
     this.windowHelper = new WindowHelper(this)
     this.settingsWindowHelper = new SettingsWindowHelper()
     this.modelSelectorWindowHelper = new ModelSelectorWindowHelper()
     this.cropperWindowHelper = new CropperWindowHelper()
+    this.notesWindowHelper = new NotesWindowHelper()
 
     // 3. Initialize other helpers
     this.screenshotHelper = new ScreenshotHelper(this.view)
@@ -1673,11 +1911,47 @@ export class AppState {
     // after dev:agent's userData override (module load, above whenReady).
     configureVisionCapabilityStore(path.join(app.getPath('userData'), 'vision-capabilities.json'))
     this.processingHelper = new ProcessingHelper(this)
+    // One of the user's own AI keys was refused for good (invalid, out of
+    // credit): the overlay says which and points at AI Providers
+    // (overlay/ownKeyRefusedCopy.mjs). Before, it was skipped in silence.
+    try {
+      const llm = this.processingHelper.getLLMHelper?.();
+      if (llm) llm.onOwnKeyRefused = (info) => this._broadcastToAllWindows('own-key-refused', info);
+    } catch { /* a notice never blocks startup */ }
 
     this.windowHelper.setContentProtection(this.isUndetectable);
     this.settingsWindowHelper.setContentProtection(this.isUndetectable);
     this.modelSelectorWindowHelper.setContentProtection(this.isUndetectable);
     this.cropperWindowHelper.setContentProtection(this.isUndetectable);
+    this.notesWindowHelper.setContentProtection(this.isUndetectable);
+    // The overlay's Notes button shows whether the window is open.
+    this.notesWindowHelper.onVisibilityChange((visible) => {
+      this.sendToWindow(this.windowHelper.getOverlayWindow(), 'notes-window-visibility', visible);
+      // The notepad's demand (FunnelTelemetry.notepadUsed): it came up.
+      if (visible) { try { require('./services/FunnelTelemetry').funnelTelemetry.notepadUsed('opened'); } catch { /* analytics only */ } }
+    });
+    // The phone mirror's Show / Hide button (#667): it reads whether Natively
+    // is on screen as the user sees it (a collapsing overlay is not), held
+    // 300 ms so a screenshot's brief hide does not reach the phone, and its
+    // taps run the Toggle Visibility path.
+    this.phoneVisibility = createPhoneVisibilityController({
+      source: this.windowHelper,
+      toggle: () => this.revealAfterMirrorHide(() => this.toggleMainWindow(true)),
+      publish: (visible, force, replyTo) => PhoneMirrorService.getInstance().setDesktopVisible(visible, force, replyTo),
+    });
+    this.windowHelper.onVisibilityChange(() => this.phoneVisibility?.windowChanged());
+    this.phoneVisibility.start();
+    // Closing the notepad never leaves the screen empty (utils/meetingSurface.ts):
+    // after a Stop it brings up the launcher Stop held back (endMeeting); during
+    // a notepad meeting it goes home, as the overlay's logo does, and the
+    // launcher's "Meeting ongoing" brings the notepad back (resumeMeetingSurface).
+    this.notesWindowHelper.onClosedByUser(() => {
+      try { require('./services/FunnelTelemetry').funnelTelemetry.notepadUsed('closed'); } catch { /* analytics only */ }
+      const inactive = this.isUndetectable ? true : undefined;
+      const action = planNotesClosed(this.isMeetingActive, this.windowHelper.isOverlayHeldHidden());
+      if (action === 'owed-launcher') this.windowHelper.showOwedLauncher(inactive);
+      else if (action === 'launcher') this.windowHelper.setWindowMode('launcher', inactive);
+    });
 
     if (process.platform === 'win32' || process.platform === 'darwin') {
       this.cropperWindowHelper.preload();
@@ -1753,13 +2027,8 @@ export class AppState {
 
           // Collect every model ID the user has selected (global + per-channel)
           // so we can auto-repair each one that's missing or corrupt.
-          const modelIds = new Set<string>([modelId]);
-          if (settingsManager.get('localWhisperPerChannelEnabled')) {
-            const mic = settingsManager.get('localWhisperModelMic');
-            const sys = settingsManager.get('localWhisperModelSystem');
-            if (mic && MODEL_CATALOG_IDS.has(mic)) modelIds.add(mic);
-            if (sys && MODEL_CATALOG_IDS.has(sys)) modelIds.add(sys);
-          }
+          const { selectedLocalModelIds } = require('./audio/whisper/modelManager');
+          const modelIds = new Set<string>([modelId, ...selectedLocalModelIds((key: string) => settingsManager.get(key as any))]);
 
           // Which model to warm: mic-channel > global (mic is the user's own
           // voice — most latency-critical). The preloader is single-slot so we
@@ -1784,14 +2053,18 @@ export class AppState {
               // Files are missing or corrupt — auto-download in the background
               // so the user doesn't have to open Settings and click Download.
               console.log(`[AppState] Local Whisper model "${id}" not cached — starting background download`);
-              try {
-                const result = LocalModelDownloadService.getInstance().start(resolveLocalModelProviderName(id), id);
-                if (!result.success && !result.alreadyDownloading) {
-                  console.warn(`[AppState] Auto-download for "${id}" rejected:`, result.error);
-                }
-              } catch (dlErr: any) {
-                console.warn(`[AppState] Auto-download for "${id}" failed to start:`, dlErr?.message);
-              }
+              // startWhenReady, not start: it first asks the system which
+              // proxy applies, so the download works on a network that needs one.
+              LocalModelDownloadService.getInstance().startWhenReady(resolveLocalModelProviderName(id), id).then(
+                (result: { success: boolean; error?: string; alreadyDownloading?: boolean }) => {
+                  if (!result.success && !result.alreadyDownloading) {
+                    console.warn(`[AppState] Auto-download for "${id}" rejected:`, result.error);
+                  }
+                },
+                (dlErr: any) => {
+                  console.warn(`[AppState] Auto-download for "${id}" failed to start:`, dlErr?.message);
+                },
+              );
             }
           }
         }
@@ -1800,6 +2073,7 @@ export class AppState {
         console.warn('[AppState] Local Whisper preload skipped:', e);
       }
     });
+    this.scheduleLegacyCopyUpgrades();
 
     // Generalized ONNX load-sentinel consume (intent / embeddings / reranker).
     // Runs UNCONDITIONALLY — these families are loaded on demand and a poisoned
@@ -1871,24 +2145,45 @@ export class AppState {
     if (process.platform === 'darwin' || process.platform === 'win32') {
       const { StealthKeyboardManager } = require('./services/StealthKeyboardManager');
       const stealth = StealthKeyboardManager.getInstance();
-      // Only the overlay renderer may ENGAGE the system-wide keyboard hook.
-      // stealth-tap:start had no sender check, so any renderer (settings,
-      // cropper, model-selector) — or a compromised one — could turn on
-      // keystroke capture. Keystrokes still only ever flow to the overlay (see
-      // StealthKeyboardManager.overlayWebContents scoping), so this is a
-      // start-authority gate, not a read gate; but engaging capture is itself a
-      // capability that belongs to the overlay alone. stop() stays ungated —
-      // disengaging is always safe.
-      const isFromOverlay = (event: any): boolean => {
-        const overlay = this.windowHelper?.getOverlayWindow?.();
-        return !!overlay && !overlay.isDestroyed() && overlay.webContents.id === event?.sender?.id;
+      // Only the overlay and the notes window may ENGAGE the system-wide
+      // keyboard hook, each for itself. stealth-tap:start had no sender check,
+      // so any renderer (settings, cropper, model-selector) — or a compromised
+      // one — could turn on keystroke capture. Keystrokes only ever flow to the
+      // window that started the session (StealthKeyboardManager's target), and
+      // the target comes from the sender here, never from the renderer. This
+      // is a start-authority gate, not a read gate; but engaging capture is
+      // itself a capability that belongs to those two windows alone. stop()
+      // stays ungated — disengaging is always safe.
+      const senderIs = (win: BrowserWindow | null | undefined, event: any): boolean =>
+        !!win && !win.isDestroyed() && win.webContents.id === event?.sender?.id;
+      const typingTargetOf = (event: any): 'overlay' | 'notes' | null => {
+        if (senderIs(this.windowHelper?.getOverlayWindow?.(), event)) return 'overlay';
+        if (senderIs(this.notesWindowHelper?.getWindow?.(), event)) return 'notes';
+        return null;
       };
       registerStealthHandler('stealth-tap:available', () => stealth.isAvailable());
       registerStealthHandler('stealth-tap:open-settings', () => { stealth.openSettings(); });
       registerStealthHandler('stealth-tap:stop', () => { stealth.stop(); });
-      registerStealthHandler('stealth-tap:start', (event: any) =>
-        isFromOverlay(event) ? stealth.start() : false,
+      registerStealthHandler('stealth-tap:start', (event: any) => {
+        const target = typingTargetOf(event);
+        return target ? stealth.start(target) : false;
+      });
+      // Paste / copy / cut while typing through the hook (the hooks deliver
+      // Ctrl/Cmd+V/C/X to the window being typed in). That window is never
+      // focused, so the renderer's navigator.clipboard refuses; go through main.
+      // The overlay and the notes window only, and only while a session that
+      // window started is running: the clipboard can hold anything the user
+      // copied, and a paste only ever comes from a key typed in that session.
+      const typingSessionOf = (event: any): boolean => {
+        const target = typingTargetOf(event);
+        return !!target && stealth.isActive() && stealth.getTarget() === target;
+      };
+      registerStealthHandler('stealth-edit:read-clipboard', (event: any) =>
+        typingSessionOf(event) ? clipboard.readText() : '',
       );
+      registerStealthHandler('stealth-edit:write-clipboard', (event: any, text: unknown) => {
+        if (typingSessionOf(event) && typeof text === 'string') clipboard.writeText(text);
+      });
       if (process.platform === 'darwin') {
         // IME users (Pinyin, Hangul, Kanji, …) cannot compose under the tap
         // because CGEventTap fires below TIS. Renderer consults this before
@@ -1927,6 +2222,8 @@ export class AppState {
       registerStealthHandler('stealth-tap:open-settings', () => {});
       registerStealthHandler('stealth-tap:stop', () => {});
       registerStealthHandler('stealth-tap:start', () => false);
+      registerStealthHandler('stealth-edit:read-clipboard', () => '');
+      registerStealthHandler('stealth-edit:write-clipboard', () => {});
       // Non-desktop: returns true so the renderer's stealthAutoEngageOkRef
       // stays true and the explicit isCgEventTapAvailableRef guard (added in
       // PR #250) is what actually gates blockInputFocus. Inverted relative
@@ -1943,8 +2240,12 @@ export class AppState {
         return;
       }
       try {
-        if (actionId === 'general:toggle-visibility') {
-          this.toggleMainWindow();
+        if (actionId === 'dictation:toggle') {
+          // Dictation (services/dictation): the mic to the clipboard. It never
+          // presses keys or moves focus; the user pastes.
+          require('./services/dictation/wireDictation').pressDictation();
+        } else if (actionId === 'general:toggle-visibility') {
+          this.revealAfterMirrorHide(() => this.toggleMainWindow(true));
         } else if (actionId === 'general:toggle-mouse-passthrough') {
           // Adapted from public PR #113 — verify premium interaction
           this.toggleOverlayMousePassthrough();
@@ -1973,6 +2274,9 @@ export class AppState {
           // the gesture always does something. See natively-browser/README.md.
           let captured = false;
           let domFailureReason = '';
+          // Open before the request: in the ⌘Y→Enter motion the answer request
+          // can arrive before the ack does (withFormulaScreenshot).
+          const formulaShot = this.formulaScreenshots.open();
           // Announce the in-flight capture so a fast follow-up ⌘Enter (the
           // one-motion ⌘Y→Enter flow) waits for delivery instead of racing it.
           this.sendToWindow(
@@ -1997,6 +2301,13 @@ export class AppState {
                 // the overlay has already received the page context (it surfaces a
                 // "Page context" pill and uses it on the next answer).
                 console.log('[Main] DOM capture delivered to overlay');
+                // The extension's own image of the formulas comes with the
+                // text; a screenshot only when it could not draw them.
+                if (result.formulaImages?.length) {
+                  await this.attachFormulaImages(result.formulaImages, result.unreadableFormulas ?? 0, formulaShot);
+                } else if (result.unreadableFormulas) {
+                  await this.attachScreenshotForFormulas(result.unreadableFormulas, formulaShot);
+                }
               } else {
                 domFailureReason = String(result.reason || 'unknown');
                 console.log('[Main] DOM capture unavailable (', result.reason, ') — falling back to screenshot');
@@ -2008,6 +2319,8 @@ export class AppState {
             domFailureReason = String(e?.message || e);
             console.warn('[Main] DOM capture error — falling back to screenshot:', e?.message || e);
           }
+          // No formulas, or no page text: nothing for an answer to wait for.
+          formulaShot.settle(null);
           if (!captured) {
             // Tell the overlay WHY the page capture became a screenshot. The
             // fallback is by design, but doing it silently made the hotkey look
@@ -2168,6 +2481,11 @@ export class AppState {
 
     // Initialize IntelligenceManager with LLMHelper
     this.intelligenceManager = new IntelligenceManager(this.processingHelper.getLLMHelper())
+    this.liveNotes = new LiveNotesSession({
+      setLive: (text) => this.intelligenceManager.setLiveUserNotes(text),
+      saveEnded: (meetingId, text) => { DatabaseManager.getInstance().setMeetingUserNotes(meetingId, text); },
+      broadcast: (state) => this.sendToWindow(this.notesWindowHelper.getWindow(), 'live-notes-state', state),
+    })
 
     // Initialize ThemeManager
     this.themeManager = ThemeManager.getInstance()
@@ -2226,9 +2544,6 @@ export class AppState {
 
     // Intent-classifier warmup is scheduled after the launcher is visible so
     // transformers/ONNX initialization cannot contend with the first paint.
-
-    // Setup Ollama IPC
-    this.setupOllamaIpcHandlers()
 
     // --- NEW SYSTEM AUDIO PIPELINE (SOX + NODE GOOGLE STT) ---
     // LAZY INIT: Do not setup pipeline here to prevent launch volume surge.
@@ -2377,6 +2692,20 @@ export class AppState {
     };
     sendOnce(this.windowHelper.getLauncherWindow());
     sendOnce(this.windowHelper.getOverlayWindow());
+    // The notepad shows the meeting's status too (capture, transcription, pause):
+    // in a notepad meeting the overlay is hidden all meeting.
+    sendOnce(this.notesWindowHelper?.getWindow());
+  }
+
+  /** Pause or resume transcription (the notepad's pill); only while a meeting runs. */
+  public setTranscriptionPaused(paused: boolean): boolean {
+    if (paused && !this.isMeetingActive) return false;
+    this.transcriptionPause.setPaused(paused);
+    return true;
+  }
+
+  public isTranscriptionPaused(): boolean {
+    return this.transcriptionPause.isPaused();
   }
 
   private sendToSettingsSurfaces(channel: string, ...args: any[]): void {
@@ -2394,6 +2723,10 @@ export class AppState {
     const helper = this.getWindowHelper();
     this.sendToWindow(helper.getLauncherWindow(), 'native-audio-transcript', payload);
     this.sendToWindow(helper.getOverlayWindow(), 'native-audio-transcript', payload);
+    // The notes window's transcript panel (its ^ button), only while it is open.
+    if (this.notesWindowHelper?.isVisible()) {
+      this.sendToWindow(this.notesWindowHelper.getWindow(), 'native-audio-transcript', payload);
+    }
     // Phone mirror shows the same live transcript (no-op when it isn't running).
     try {
       PhoneMirrorService.getInstance().publishTranscript(payload);
@@ -2453,7 +2786,24 @@ export class AppState {
   // banner symmetrically with sendSystemAudioPermissionDenied. Other in-class
   // call sites are unaffected.
   public sendAudioCaptureFailed(payload: any): void {
+    // A warning that says the channel is not heard is cleared again once it
+    // carries real audio (noteCaptureAudio, audio/captureRecoveryLatch.mjs).
+    this._captureRecovery.noteWarning(payload);
     this.sendToMeetingSurfaces('audio-capture-failed', payload);
+  }
+
+  // Recovery for the overlay's audio banner (2026-11-09). A "stuck" or
+  // "terminal" capture warning used to stay up until its ✕, also after the
+  // channel came back by itself (a re-plugged mic, a grant given mid-meeting,
+  // a capture rebuilt by a route change). The data paths report each chunk of
+  // an armed channel here; once it has carried real signal for a few seconds
+  // the surfaces are told, on the same channel, with `recovered: true`.
+  private readonly _captureRecovery = new CaptureRecoveryLatch();
+  private noteCaptureAudio(channel: 'mic' | 'system', nowMs: number, hasSignal: boolean): void {
+    if (!this.isMeetingActive) return;
+    if (!this._captureRecovery.noteAudio(channel, nowMs, hasSignal)) return;
+    console.log(`[Main] ${channel} capture is carrying audio again — clearing its warning.`);
+    this.sendToMeetingSurfaces('audio-capture-failed', { channel, recovered: true, message: '', attempt: 0, maxAttempts: 0 });
   }
 
   // `titleKey` is the i18n key for the banner heading (see permissionTitleKey).
@@ -2504,6 +2854,16 @@ export class AppState {
     return this.isMeetingActive;
   }
 
+  /** A meeting start is queued or under way (MeetingLifecycleQueue.hasPendingStart). */
+  public hasPendingMeetingStart(): boolean {
+    return this._meetingLifecycle.hasPendingStart();
+  }
+
+  /** The microphone the last meeting asked for (dictation opens the same one), or undefined for the default. */
+  public getLastInputDeviceId(): string | undefined {
+    return this._lastRequestedInputDeviceId;
+  }
+
   public isQuitting(): boolean {
     return this._isQuitting;
   }
@@ -2512,7 +2872,92 @@ export class AppState {
     this._isQuitting = value;
   }
 
+  /**
+   * A selected local model still running from an earlier version's heavier
+   * copy moves to the current one by itself, outside meetings
+   * (audio/whisper/legacyCopyUpgrade.ts, issue #668). First look 90 s after
+   * launch, out of the way of startup; again after every meeting.
+   */
+  private scheduleLegacyCopyUpgrades(): void {
+    const timer = setTimeout(() => {
+      try {
+        const { createLegacyCopyUpgrader } = require('./audio/whisper/legacyCopyUpgrade');
+        const mm = require('./audio/whisper/modelManager');
+        const { resolveInferenceConfig } = require('./audio/whisper/inferenceConfig');
+        const { modelPreloader } = require('./audio/whisper/modelPreloader');
+        const { LocalModelDownloadService, resolveLocalModelProviderName } = require('./services/LocalModelDownloadService');
+        const service = LocalModelDownloadService.getInstance();
+        const settings = SettingsManager.getInstance();
+        this.legacyCopyUpgrader = createLegacyCopyUpgrader({
+          // The same models the startup preload warms (the provider check too).
+          selectedModelIds: () => CredentialsManager.getInstance().getSttProvider() === 'local-whisper'
+            ? mm.selectedLocalModelIds((key: string) => settings.get(key as any))
+            : [],
+          isUpgradeAvailable: (id: string) => mm.isModelUpgradeAvailable(id, resolveInferenceConfig().dtype),
+          isMeetingActive: () => this.isMeetingActive,
+          downloadStatus: (id: string) => service.getState(resolveLocalModelProviderName(id), id)?.status ?? null,
+          start: (id: string) => service.hasProvider(resolveLocalModelProviderName(id))
+            ? service.startWhenReady(resolveLocalModelProviderName(id), id)
+            : Promise.resolve({ success: false, error: 'the download service is not ready' }),
+          cancel: (id: string) => { service.cancel(resolveLocalModelProviderName(id), id); },
+          downloadBytes: (id: string) => mm.getModelSizeBytes(id),
+          freeDiskBytes: () => {
+            try {
+              const s = fs.statfsSync(mm.getModelsDir());
+              return Number(s.bavail) * Number(s.bsize);
+            } catch {
+              return null;
+            }
+          },
+          // The warm worker loaded the old copy; load the new one in its place.
+          // Never during a meeting: the meeting's own worker is not the warm one.
+          onUpgraded: (id: string) => {
+            if (this.isMeetingActive || !modelPreloader.isWarm(id)) return;
+            modelPreloader.terminate();
+            modelPreloader.preload(id);
+          },
+          log: (message: string) => console.log(message),
+        });
+        service.subscribe(({ entry }: { entry: { modelId: string; status: any } }) => {
+          this.legacyCopyUpgrader?.onDownloadStatus(entry.modelId, entry.status);
+        });
+        void this.legacyCopyUpgrader!.run();
+      } catch (e: any) {
+        console.warn('[AppState] Lighter-copy update check skipped:', e?.message ?? e);
+      }
+    }, 90_000);
+    (timer as any).unref?.();
+  }
+
+  /**
+   * The Pro pack meeting clock. When a pack ends and the server confirms Pro
+   * went with it, the same premium-only context a deactivated licence loses is
+   * cleared here (the license-status-changed broadcast is the wiring's).
+   */
+  private packMeetingClock() {
+    return getPackMeetingClock(() => {
+      try { this.getKnowledgeOrchestrator()?.setKnowledgeMode(false); } catch { /* not running */ }
+      try {
+        const { ModesManager } = require('./services/ModesManager');
+        ModesManager.getInstance().setActiveMode(null);
+        this.broadcast('modes-active-cleared');
+      } catch { /* no modes */ }
+    });
+  }
+
+  /** powerMonitor 'suspend' (macOS and Windows): sleep is not meeting time. */
+  public packClockSuspend(): void {
+    try { this.packMeetingClock().suspend(); } catch { /* billing only */ }
+  }
+
+  /** powerMonitor 'resume' (macOS and Windows). */
+  public packClockResume(): void {
+    try { this.packMeetingClock().resume(); } catch { /* billing only */ }
+  }
+
   private broadcastMeetingState(): void {
+    // Pauses a background model update for the meeting, resumes it after.
+    try { this.legacyCopyUpgrader?.onMeetingStateChanged(this.isMeetingActive); } catch { /* an update never touches a meeting */ }
     this.broadcast('meeting-state-changed', { isActive: this.isMeetingActive });
     // A new meeting starts without the last one's phone images, as the overlay
     // starts without its attachments (session-reset).
@@ -2554,13 +2999,24 @@ export class AppState {
           const hasCloudEmbeddingKey =
             !!(cm.getOpenaiApiKey() || process.env.OPENAI_API_KEY) ||
             !!(cm.getGeminiApiKey() || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY);
-          if (hasCloudEmbeddingKey) {
-            console.log('[AppState] Skipping Ollama embeddings bootstrap — a cloud embedding provider is configured.');
+          // The key check alone missed the Natively key and a trial: a
+          // Natively-only user got `ollama serve` (and the model pull) on every
+          // launch. It also overrode a hand-picked Ollama for users with an
+          // OpenAI or Gemini key.
+          const { EmbeddingProviderResolver } = require('./rag/EmbeddingProviderResolver');
+          const { ollamaBootstrapSkipReason } = require('./rag/ollamaBootstrapGate');
+          const skipReason = ollamaBootstrapSkipReason({
+            config: buildEmbeddingConfig(),
+            buildCandidates: EmbeddingProviderResolver.buildCandidates,
+            hasCloudEmbeddingKey,
+          });
+          if (skipReason) {
+            console.log(`[AppState] Skipping Ollama embeddings bootstrap — ${skipReason}.`);
             return;
           }
         } catch (guardErr: any) {
-          // Credential lookup failed — fall through and attempt the bootstrap.
-          console.warn('[AppState] Ollama bootstrap cloud-key guard failed (non-fatal):', guardErr?.message);
+          // Credential or settings lookup failed — fall through and attempt the bootstrap.
+          console.warn('[AppState] Ollama bootstrap guard failed (non-fatal):', guardErr?.message);
         }
 
         // PHASE-2C: capability resolver — even when no cloud key is
@@ -2606,6 +3062,10 @@ export class AppState {
              console.log('[AppState] Ollama model ready, re-evaluating RAG pipeline provider');
              // One shared builder — this site used to omit geminiKeys (killing key
              // rotation) and would have omitted the Natively key the same way.
+             // Whether Ollama is running is not part of the config, so without
+             // this the call saw "config unchanged" and stayed on the bundled
+             // model until restart (code review 2026-11-21).
+             this.ragManager.getEmbeddingPipeline().markConfigStale();
              this.ragManager.initializeEmbeddings(buildEmbeddingConfig());
              this.scheduleModeReferenceIndexRetry();
           }
@@ -2639,6 +3099,12 @@ export class AppState {
         const { ModesManager } = require('./services/ModesManager');
         const modeEmbeddingPipeline = this.ragManager.getEmbeddingPipeline();
         ModesManager.getInstance().setSharedEmbeddingPipeline(modeEmbeddingPipeline);
+        // Background re-indexing tells the Modes Manager badges, as uploads do.
+        ModesManager.getInstance().setReferenceIndexStatusListener((event: { modeId: string; fileId: string; phase: 'indexing' | 'done' }) => {
+          BrowserWindow.getAllWindows().forEach((win) => {
+            if (!win.isDestroyed()) win.webContents.send('mode-file-index-status', event);
+          });
+        });
         this.scheduleModeReferenceIndexRetry();
 
         // Context Intelligence V3: hand the engine LAZY access to the meeting
@@ -2709,7 +3175,7 @@ export class AppState {
             .filter(Boolean)
             .join('\n\n');
         this.knowledgeOrchestrator.setGenerateContentFn(async (contents: any[]) => {
-          return await llmHelper.generateContentStructured(joinContents(contents));
+          return await llmHelper.generateContentStructured(joinContents(contents), { dataScopes: ['profile_history'] });
         });
 
         // Low-latency generation for LIVE negotiation coaching (spoken in real
@@ -2721,7 +3187,7 @@ export class AppState {
             // and says aloud, so it is not an "invisible call". The fast rung also caps
             // output at 256 tokens, and a truncated coaching JSON degrades to a canned
             // fallback mid-negotiation with nothing pointing at the setting that caused it.
-            return await llmHelper.generateContentStructured(joinContents(contents));
+            return await llmHelper.generateContentStructured(joinContents(contents), { dataScopes: ['profile_history'] });
           });
         }
 
@@ -2887,7 +3353,21 @@ export class AppState {
         // NOTE: groqFastTextMode is now restored unconditionally in the AppState constructor
         // so it is not repeated here.
         const sm = SettingsManager.getInstance();
-        if (sm.get('knowledgeMode')) {
+        // Profile Intelligence is Pro or trial (services/proAccess.ts). A licence
+        // or trial that ended while the app was closed leaves knowledgeMode true
+        // on disk; restoring it would keep the résumé and JD in answers. The
+        // setting is kept, so a renewed licence turns it back on next launch.
+        let profileAllowed = false;
+        try {
+          const { isProOrTrialActive } = require('./services/proAccess') as typeof import('./services/proAccess');
+          profileAllowed = isProOrTrialActive();
+        } catch {
+          profileAllowed = false;
+        }
+        if (sm.get('knowledgeMode') && !profileAllowed) {
+          console.log('[AppState] Knowledge mode not restored: no Pro licence or active trial');
+        }
+        if (sm.get('knowledgeMode') && profileAllowed) {
           this.knowledgeOrchestrator.setKnowledgeMode(true);
           console.log('[AppState] Knowledge mode restored from settings');
           // Pre-warm the provider prompt cache off the hot path so the first
@@ -2903,6 +3383,23 @@ export class AppState {
       }
     } catch (error) {
       console.error('[AppState] Failed to initialize KnowledgeOrchestrator:', error);
+    }
+
+    // The user's GitHub repositories (#781): resume any brief build cut off by
+    // the last quit. Independent of the orchestrator; it only reads the résumé's
+    // GitHub login through it when one exists.
+    try {
+      require('./services/repoBrief').initRepoBriefs(
+        () => this.knowledgeOrchestrator?.getProfileData?.() ?? null,
+        // In answers only with Pro (or the trial) and Profile Intelligence on,
+        // as the résumé and job description (2026-12-07).
+        () => {
+          const { isProOrTrialActive } = require('./services/proAccess') as typeof import('./services/proAccess');
+          return isProOrTrialActive() && this.knowledgeOrchestrator?.isKnowledgeModeSwitchedOn?.() === true;
+        },
+      );
+    } catch (error) {
+      console.error('[AppState] Failed to initialize repository briefs:', error);
     }
   }
 
@@ -3356,6 +3853,86 @@ export class AppState {
   private _audioTestStarting = false;               // P2-12: in-flight guard against concurrent calls
   private googleSTT: STTProvider | null = null; // Interviewer
   private googleSTT_User: STTProvider | null = null; // User
+
+  /**
+   * Transcript gap recovery (audio/sttGapRecovery.ts): the last 120 s of each
+   * source's PCM, outages opened by provider errors or the stall watchdog,
+   * and the missed audio transcribed again in the background and put back at
+   * its original time. Per source: the provider actually running, and
+   * whether its connection streams (the stall watchdog's scope).
+   */
+  private readonly _sttGapProvider: Record<SttSource, { effective: string; streaming: boolean }> = {
+    mic: { effective: '', streaming: false },
+    system: { effective: '', streaming: false },
+  };
+  /**
+   * Mid-meeting failover (audio/sttFailover.ts), per source: while the live
+   * cloud provider is down past the reconnect policy, another transcriber the
+   * user set up carries the live stream until it is back.
+   */
+  private readonly _sttFailover: Record<SttSource, SttFailover | null> = { mic: null, system: null };
+  /** Interviewer words just heard, to tell speaker bleed on the mic from the user (F-CTX-12). */
+  private readonly _micEcho = new MicEchoGuard();
+  private readonly sttGap = new SttGapRecoveryCoordinator({
+    transcribers: (source) => {
+      const { buildRecoveryTranscribers } = require('./audio/sttRecoveryTranscribers');
+      let localOnly = false;
+      try { localOnly = !!this.processingHelper?.getLLMHelper?.()?.isLocalOnly?.(); } catch { /* not local-only */ }
+      return buildRecoveryTranscribers(source, { effectiveProvider: this._sttGapProvider[source].effective, localOnly });
+    },
+    onRecovered: (seg) => this.insertRecoveredTranscript(seg),
+    restartStt: (source) => {
+      const stt = source === 'system' ? this.googleSTT : this.googleSTT_User;
+      if (!stt || !this.isMeetingActive) return;
+      // A stand-in carries the channel (sttFailover.ts): stt.stop() would end
+      // it too, silently, and the failover probe already restarts the
+      // primary (F-ACC-09 D2).
+      if (this._sttFailover[source]?.active) return;
+      stt.stop();
+      stt.start();
+    },
+    // Not while a stand-in carries the channel: a slow one (batch, local)
+    // looks exactly like a stall.
+    watchdogEnabled: (source) => this._sttGapProvider[source].streaming && !this._sttFailover[source]?.active,
+  });
+
+  /**
+   * A recovered line goes into the session at the time it was said. A recent
+   * one from the other side also goes to Auto Answer, whose judge decides
+   * whether it is a question (F-ACC-09 D5: a question asked during an outage
+   * was never answered). Only when inserted: one the live transcript already
+   * has is not judged twice.
+   */
+  private insertRecoveredTranscript(seg: RecoveredSegment): void {
+    if (!this.isMeetingActive && !this._isDraining) return;
+    const speaker = seg.source === 'system' ? 'interviewer' : 'user';
+    const inserted = this.intelligenceManager.insertRecoveredTranscript({
+      speaker,
+      text: seg.text,
+      timestamp: seg.timestamp,
+      final: true,
+      origin: 'stt',
+      marker: 'recovered',
+      sttProvider: seg.transcriberId,
+      punctuationSource: punctuationSourceFor(seg.transcriberId, true),
+    });
+    if (!inserted) return;
+    if (this.ragManager) {
+      this.ragManager.feedLiveTranscript([{ speaker, text: seg.text, timestamp: seg.timestamp }]);
+    }
+    if (this.isAutoAnswerActive() && recoveredLineMayBeAnswered(seg, Date.now())) {
+      this.simpleAutoAnswer.ingest({
+        speaker: 'interviewer',
+        text: seg.text,
+        timestamp: seg.timestamp,
+        final: true,
+        confidence: 1,
+        origin: 'stt',
+        sttProvider: seg.transcriberId,
+        punctuationSource: punctuationSourceFor(seg.transcriberId, true),
+      } as any);
+    }
+  }
   // ── AUTO ANSWER (Settings > General, default OFF) ────────────────────────
   // `handleSuggestionTrigger` — the method IntelligenceEngine documents as
   // "the primary auto-trigger path" — had no production caller: the only call
@@ -3399,8 +3976,11 @@ export class AppState {
     } catch { return false; }
   }
 
-  private readonly simpleAutoAnswer = new SimpleAutoAnswerEngine({
-    isEnabled: () => this._autoAnswerEnabled,
+  private readonly simpleAutoAnswer = loadAutoAnswerPremium().createEngine({
+    // Pro, trial, or a free user who shares training data (autoAnswerAccess.ts).
+    // Checked per decision, so a licence that lapses or consent that is
+    // withdrawn mid-meeting stops the next answer, not just the next toggle.
+    isEnabled: () => this.isAutoAnswerActive(),
     isMeetingActive: () => this.isMeetingActive,
     meetingGeneration: () => this._meetingGeneration,
     engineAccepting: () => this.intelligenceManager.canAutoAnswer(),
@@ -3436,11 +4016,11 @@ export class AppState {
       } catch { /* speculative */ }
     },
     ...((process.env.NATIVELY_AUTO_ANSWER_JUDGE || '').toLowerCase() === 'off' ? {} : {
-      judgeCandidate: async (req, signal) => {
-        const llm = this.processingHelper?.getLLMHelper?.();
-        if (!llm) return null;
-        return await llm.generateJudgeVerdict(buildJudgePrompt(req), { signal });
-      },
+      // The decision cascade (premium/electron/autoAnswer/decider) wraps the LLM judge. Packaged
+      // builds default to NATIVELY_AUTO_ANSWER_DECIDER=off, which calls the judge exactly as
+      // before; shadow (the dev default) keeps the judge authoritative and only records the
+      // decider beside it.
+      judgeCandidate: async (req, signal) => await this.autoAnswerDecider().judgeCandidate(req, signal),
     }),
     modeName: () => {
       try {
@@ -3462,10 +4042,190 @@ export class AppState {
     log: (line) => { if (this._verboseLogging) console.log(line); },
     // review#10 parity (2026-08-25): boot on the registry's no-mode default
     // (the stricter MEETING bar), not the compiled-in interview constants.
-  }, undefined, resolveAutoAnswerThresholds(null));
+  }, resolveAutoAnswerThresholds(null));
   private autoAnswerEmbedder: { embed(text: string): Promise<number[]> } | null = null;
+  private _autoAnswerDecider: AutoAnswerDecider | null = null;
+  /**
+   * The shipped, public half of the Auto Answer model (resources/models/auto-answer-decider:
+   * manifest + tokenizer). Packaged: <resources>/models (extraResources, both installers).
+   * Development: the repo's resources/models. The graph itself is a paid download into userData
+   * (deciderModelInstaller.ts), never shipped.
+   */
+  private bundledDeciderResourcesDir(): string | null {
+    const leaf = 'auto-answer-decider';
+    const roots: string[] = [];
+    if (process.resourcesPath) roots.push(path.join(process.resourcesPath, 'models'));
+    try {
+      const appPath = app.getAppPath();
+      roots.push(path.join(appPath, 'resources', 'models'), path.join(appPath, '..', 'resources', 'models'), path.join(appPath, '..', '..', 'resources', 'models'));
+    } catch { /* no app path */ }
+    for (const r of roots) {
+      try { if (fs.existsSync(path.join(r, leaf, 'manifest.json'))) return path.join(r, leaf); } catch { /* next */ }
+    }
+    return null;
+  }
+  private _deciderInstaller: AutoAnswerModelInstaller | null = null;
+  /**
+   * The Auto Answer model download (Evin 2026-11-13): paid, private, for any Natively API key
+   * (not the trial sentinel) or a standalone Pro licence. Which graph comes from deciderRuntime.ts
+   * (int8 on onnxruntime 1.24.3 in a utility process; 4-bit on Intel Macs and macOS 13).
+   */
+  public deciderInstaller(): AutoAnswerModelInstaller {
+    if (this._deciderInstaller) return this._deciderInstaller;
+    const { nativelyApiBase } = require('./services/nativelyApiBase') as typeof import('./services/nativelyApiBase');
+    const { TRIAL_SENTINEL_KEY } = require('./config/constants') as typeof import('./config/constants');
+    this._deciderInstaller = loadAutoAnswerPremium().createModelInstaller({
+      bundledDir: this.bundledDeciderResourcesDir() ?? path.join(process.resourcesPath || app.getAppPath(), 'models', 'auto-answer-decider'),
+      installRoot: path.join(app.getPath('userData'), 'models', 'auto-answer-decider'),
+      platform: process.platform,
+      arch: process.arch,
+      release: os.release(),
+      apiBase: nativelyApiBase(),
+      credential: () => {
+        try {
+          const key = require('./services/CredentialsManager').CredentialsManager.getInstance().getNativelyApiKey();
+          if (typeof key === 'string' && key.trim() && key !== TRIAL_SENTINEL_KEY) return { kind: 'api_key', key: key.trim() };
+        } catch { /* no credentials store */ }
+        try {
+          const { LicenseManager } = require('../premium/electron/services/LicenseManager');
+          const lic = LicenseManager.getInstance().getProLicenceForDownload?.();
+          if (lic) return { kind: 'pro', key: lic.key, provider: lic.provider };
+        } catch { /* open-source build: no premium module */ }
+        return null;
+      },
+      log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+    });
+    return this._deciderInstaller;
+  }
+
+  private _deciderSavings: AutoAnswerSavingsLedger | null = null;
+  /** Judge calls and local decisions per day, for the Settings before/after card (numbers only). */
+  public deciderSavings(): AutoAnswerSavingsLedger {
+    if (this._deciderSavings) return this._deciderSavings;
+    let file: string | null = null;
+    try { file = path.join(app.getPath('userData'), 'auto-answer-savings.json'); } catch { /* no userData */ }
+    this._deciderSavings = loadAutoAnswerPremium().createSavingsLedger({ file });
+    return this._deciderSavings;
+  }
+
+  /** After a model install or removal: drop the decider so the next meeting starts on the new model. */
+  public resetAutoAnswerDecider(): void {
+    try { this._autoAnswerDecider?.dispose(); } catch { /* best effort */ }
+    this._autoAnswerDecider = null;
+  }
+
+  private autoAnswerDecider(): AutoAnswerDecider {
+    if (this._autoAnswerDecider) return this._autoAnswerDecider;
+    const autoAnswer = loadAutoAnswerPremium();
+    this._autoAnswerDecider = autoAnswer.createDecider({
+      platform: process.platform,
+      env: process.env,
+      isPackaged: app.isPackaged,
+      installedModelDir: () => this.deciderInstaller().installedDir(),
+      llmJudge: async (req, signal) => {
+        const llm = this.processingHelper?.getLLMHelper?.();
+        if (!llm) return null;
+        const prompt = autoAnswer.buildJudgePrompt(req);
+        // Counted for the before/after card: one judge call, sized by its prompt (never its text).
+        try { this.deciderSavings().recordJudgeCall(prompt.length); } catch { /* a counter never blocks */ }
+        return await llm.generateJudgeVerdict(prompt, { signal });
+      },
+      // TelemetryService, the path the engine's auto_answer_* events take: enums and numbers, never text.
+      telemetry: (event) => {
+        if (event.decisionBackend === 'local' && !event.escalated && event.decisionMode === 'on') {
+          try { this.deciderSavings().recordLocalDecision(); } catch { /* a counter never blocks */ }
+        }
+        try {
+          const { telemetryService } = require('./services/telemetry/TelemetryService');
+          const { name, ...properties } = event;
+          telemetryService.track({ name, properties });
+        } catch { /* telemetry must never break the pipeline */ }
+      },
+    });
+    return this._autoAnswerDecider;
+  }
+
+  /**
+   * End meetings automatically when the call ends (services/meeting/
+   * MeetingEndDetector.ts): the call's app lets go of the microphone and the
+   * calendar or a quick model check agrees, its browser tab closes, or nothing
+   * is said for 15 min (an overlay notice with Keep going comes first). It
+   * stops through endMeeting(), the user's own Stop, so the notes are written.
+   */
+  private readonly meetingAutoStop: MeetingAutoStop = createMeetingAutoStop({
+    platform: process.platform,
+    self: { pid: process.pid, execPath: process.execPath },
+    // Lazy: the native module loads on first use, not at construction.
+    native: { getMicUsers: () => (loadNativeModule() as any)?.getMicUsers?.() ?? null },
+    live: liveMeetings,
+    metadata: () => this.intelligenceManager?.liveMeetingMetadata?.() ?? null,
+    activityCount: () => this.intelligenceManager?.getAnswerCount?.() ?? 0,
+    speakerNames: () => {
+      let me = 'Me';
+      let them = 'Speaker 1';
+      try {
+        const { calendarSpeakerLabels } = require('./services/calendar/calendarSessionMatch');
+        const labels = calendarSpeakerLabels(this.intelligenceManager?.liveMeetingMetadata?.()?.calendarEvent, this.currentUserName() ?? undefined);
+        if (labels?.me) me = labels.me;
+        if (labels?.speaker_1) them = labels.speaker_1;
+      } catch { /* the channel names */ }
+      return { me, them };
+    },
+    settings: () => ({
+      enabled: SettingsManager.getInstance().get('meetingAutoStopEnabled') ?? true,
+      inactivityMinutes: inactivityMinutes(SettingsManager.getInstance().get('meetingInactivityStopMinutes')),
+    }),
+    // The Auto Answer judge's ladder: the user's fast model, then a small
+    // model per provider, each honouring the data-scope settings. Bounded by
+    // the check's own 4 s deadline through `signal`.
+    generate: (prompt, signal) => {
+      const llm = this.processingHelper?.getLLMHelper?.();
+      if (!llm) return Promise.reject(new Error('no model'));
+      return llm.generateJudgeVerdict(prompt, { signal });
+    },
+    stopMeeting: (reason) => {
+      if (!this.isMeetingActive) return;
+      console.log(`[Main] Auto-stop: ending the meeting (${reason}).`);
+      this.endMeeting().catch((err) => console.error('[Main] Auto-stop endMeeting failed:', err));
+    },
+    notify: (stopsAt) => {
+      this.sendToWindow(this.getWindowHelper().getOverlayWindow(), 'meeting-auto-stop-notice', { stopsAt });
+      // A notepad meeting has no overlay on screen: the notepad shows it too.
+      if (this.notesWindowHelper?.isVisible()) this.sendToWindow(this.notesWindowHelper.getWindow(), 'meeting-auto-stop-notice', { stopsAt });
+    },
+  });
+
+  public getMeetingAutoStop(): MeetingAutoStop {
+    return this.meetingAutoStop;
+  }
+
+  /** The user's name, for the assist features (services/assist): who "you" is in the notes. */
+  public getCurrentUserName(): string | null {
+    return this.currentUserName();
+  }
+
+  /** The surface the running meeting started on (startMeeting). */
+  private meetingSurface: MeetingSurface = DEFAULT_MEETING_SURFACE;
+  /** Where the running meeting opened (the first-run guide draws its steps there). */
+  public getMeetingSurface(): MeetingSurface { return this.meetingSurface; }
+
+  /**
+   * The launcher's "Meeting ongoing" (set-window-mode 'overlay' mid-meeting):
+   * back to the meeting's own surface, the notepad for a notepad meeting
+   * (utils/meetingSurface.planMeetingResume), the overlay otherwise.
+   */
+  public resumeMeetingSurface(inactive?: boolean): void {
+    const plan = planMeetingResume(this.meetingSurface);
+    this.windowHelper.setWindowMode('overlay', inactive, { hidden: plan.overlayHidden });
+    if (plan.openNotes) this.notesWindowHelper.open({ activate: false });
+  }
 
   /** The user's name: the active résumé's, else the connected Calendar account's. */
+  /** The user's name for recipes that sign as them (notepad recipes, 2026-10-31). */
+  public getUserName(): string | null {
+    return this.currentUserName();
+  }
+
   private currentUserName(): string | null {
     try {
       const orchestrator = this.knowledgeOrchestrator ?? this.processingHelper?.getLLMHelper?.()?.getKnowledgeOrchestrator?.();
@@ -3483,7 +4243,47 @@ export class AppState {
    * above also writes them to TelemetryService, whose only active sink is a
    * local JSONL file. See AutoAnswerUsageTelemetry.ts.
    */
-  private readonly autoAnswerUsage = new AutoAnswerUsageTelemetry({
+  /**
+   * Shares the transcripts of meetings where Auto Answer ran, when the user
+   * agreed (free users must, to use Auto Answer; Pro may opt in). See
+   * premium/electron/autoAnswer/training/TrainingTranscriptUploader.ts. Created on first use.
+   */
+  private _trainingUploader: TrainingUploader | null = null;
+  public trainingUploader(): TrainingUploader {
+    if (this._trainingUploader) return this._trainingUploader;
+    const T = loadAutoAnswerPremium();
+    const { nativelyApiBase } = require('./services/nativelyApiBase');
+    const up = T.createTrainingUploader({
+      dir: path.join(app.getPath('userData'), 'training-outbox'),
+      apiBase: () => nativelyApiBase(),
+      installId: () => { try { return require('./services/InstallPingManager').getOrCreateInstallId(); } catch { return undefined; } },
+      // The same callers the shared-notes route accepts: key, trial token, or the
+      // signed install token (free users without a trial).
+      callerHeaders: async (): Promise<Record<string, string>> => {
+        try {
+          const cm = require('./services/CredentialsManager').CredentialsManager.getInstance();
+          const key = cm.getNativelyApiKey();
+          if (key) return { 'x-natively-key': key };
+          const trial = cm.getTrialToken?.();
+          if (trial) return { 'x-trial-token': trial };
+        } catch { /* fall through to the install token */ }
+        const id = (() => { try { return require('./services/InstallPingManager').getOrCreateInstallId(); } catch { return undefined; } })();
+        if (!id) return {};
+        const token = await require('./services/FunnelTelemetry').funnelTelemetry.installToken(id);
+        return token ? { 'x-install-token': token } : {};
+      },
+      appVersion: app.getVersion(),
+      platform: process.platform,
+      access: () => this.getAutoAnswerAccess(),
+      consent: () => SettingsManager.getInstance().get('autoAnswerTrainingConsent') ?? null,
+    });
+    // The user's own name joins the meeting's known names (calendar, call roster).
+    T.setTrainingMeetingSink((m) => up.offerMeeting({ ...m, knownNames: [...(m.knownNames ?? []), this.currentUserName() ?? ''].filter(Boolean) }));
+    this._trainingUploader = up;
+    return up;
+  }
+
+  private readonly autoAnswerUsage = loadAutoAnswerPremium().createUsageTelemetry({
     sink: (row) => {
       // The same setting TelemetryService honours.
       if (SettingsManager.getInstance().get('telemetryEnabled') === false) return;
@@ -3508,11 +4308,25 @@ export class AppState {
     },
   });
 
-  /** A manual What-to-Answer started (hotkey / button / accepted offer): the offer card is committed. */
-  public onManualWhatToAnswer(): void {
+  /**
+   * A manual What-to-Answer started (hotkey / button). It answers the interviewer
+   * speech heard so far, so Auto Answer must not answer that speech again.
+   */
+  public onManualWhatToAnswer(): number {
     // What streams next is the manual answer, not the automatic one.
     this.autoAnswerUsage.stopAwaitingAnswer();
-    this.simpleAutoAnswer.onManualAnswerStarted();
+    return this.simpleAutoAnswer.onManualAnswerStarted({ answersHeardSpeech: true }) || 0;
+  }
+
+  /**
+   * How that press ended (classifyAnswerPress). 'failed' and 'message' recorded
+   * no answer and were not stopped by the user (a failed request, a provider
+   * error shown as text): Auto Answer gets the speech back. 'empty' is a press
+   * the user stopped or another press overtook; 'answered' answered it.
+   */
+  public onManualWhatToAnswerEnded(press: number, kind: 'answered' | 'message' | 'empty' | 'failed'): void {
+    if (!press) return;
+    this.simpleAutoAnswer.onManualPressOutcome(press, !(kind === 'failed' || kind === 'message'));
   }
 
   /** Per-mode ternary thresholds (V3 Amendment 4), resolved from the mode policy registry. */
@@ -3520,6 +4334,11 @@ export class AppState {
     try {
       this.simpleAutoAnswer.setThresholds(resolveAutoAnswerThresholds(modeTemplateType));
     } catch { /* keep the current thresholds */ }
+  }
+
+  /** The active mode changed mid-meeting: speech held for the next ask belongs to the old mode (F-CTX-03). */
+  public onAutoAnswerModeChanged(): void {
+    try { this.simpleAutoAnswer.onModeChanged(); } catch { /* keep Auto Answer running */ }
   }
 
   private cancelAutoAnswer(): void {
@@ -3540,6 +4359,29 @@ export class AppState {
   public disposeAutoAnswerForShutdown(): void {
   }
 
+  /**
+   * Voice labels (sttDiarization.ts) follow the user's choice, and only it:
+   * the mic when "People sharing your microphone" (Settings › Audio) is on;
+   * the meeting audio only behind the speakerDiarizationV1 flag (default off,
+   * Auto Answer's judge, Deepgram only as before). Off otherwise, in both directions. Providers are
+   * built once and reused across meetings, so a choice made at build time
+   * outlived the setting (turned off, labels were still asked for; turned on,
+   * nothing until a restart). Called for a fresh provider and at every meeting
+   * start, before the streams open, so applying it never reconnects. Any
+   * provider that can label voices on a live stream takes it: Natively
+   * (through its relay), Deepgram, Soniox; the rest are left alone.
+   */
+  private applyVoiceLabels(stt: unknown, speaker: 'interviewer' | 'user'): void {
+    if (!canDiarize(stt)) return;
+    try {
+      stt.setDiarization(shouldDiarize(speaker, {
+        roomSpeakers: SettingsManager.getInstance().get('roomSpeakersEnabled') === true,
+        // The flag's scope is unchanged: Deepgram only, as it always was.
+        remoteFlag: stt instanceof DeepgramStreamingSTT && isIntelligenceFlagEnabled('speakerDiarizationV1'),
+      }));
+    } catch { /* flag / setting read non-fatal: labels stay as they were */ }
+  }
+
   private createSTTProvider(speaker: 'interviewer' | 'user'): STTProvider | null {
     const { CredentialsManager } = require('./services/CredentialsManager');
     const sttProvider = CredentialsManager.getInstance().getSttProvider();
@@ -3557,9 +4399,10 @@ export class AppState {
     if (sttProvider === 'natively') {
       const nativelyKey = CredentialsManager.getInstance().getNativelyApiKey();
       if (!nativelyKey) {
-        // Natively is Coming Soon — no key means degrade gracefully like every other provider
-        console.warn(`[Main] No Natively API Key configured for ${speaker}, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        // No key: nothing is transcribed and the overlay says which key is
+        // missing. Never Google unless Google is the choice (F-PRV-01).
+        console.warn(`[Main] No Natively API Key configured for ${speaker}; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       } else {
         // 'system' for interviewer (system audio), 'mic' for user (microphone).
         // The server uses ${key}:${channel} as the session key so both streams
@@ -3585,19 +4428,12 @@ export class AppState {
       const apiKey = CredentialsManager.getInstance().getDeepgramApiKey();
       if (apiKey) {
         console.log(`[Main] Using DeepgramStreamingSTT for ${speaker}`);
-        const dg = new DeepgramStreamingSTT(apiKey, CredentialsManager.getInstance().getSttModel('deepgram'));
-        // Opt-in diarization (#3): only on the remote/system channel ('interviewer'), where
-        // multiple people may speak. The mic channel is always the local user ('me'), so
-        // diarizing it adds cost with no benefit. Default OFF via flag.
-        try {
-          if (speaker === 'interviewer' && isIntelligenceFlagEnabled('speakerDiarizationV1')) {
-            dg.setDiarization(true);
-          }
-        } catch { /* flag read non-fatal */ }
-        stt = dg;
+        // Voice labels, when asked for, are switched on below for every
+        // provider that can label voices (sttDiarization.ts).
+        stt = new DeepgramStreamingSTT(apiKey, CredentialsManager.getInstance().getSttModel('deepgram'));
       } else {
-        console.warn(`[Main] No API key for Deepgram STT, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No API key for Deepgram STT; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'soniox') {
       const apiKey = CredentialsManager.getInstance().getSonioxApiKey();
@@ -3605,8 +4441,17 @@ export class AppState {
         console.log(`[Main] Using SonioxStreamingSTT for ${speaker}`);
         stt = new SonioxStreamingSTT(apiKey);
       } else {
-        console.warn(`[Main] No API key for Soniox STT, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No API key for Soniox STT; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
+      }
+    } else if (sttProvider === 'qwen') {
+      const apiKey = CredentialsManager.getInstance().getQwenAsrApiKey();
+      if (apiKey) {
+        console.log(`[Main] Using QwenRealtimeSTT for ${speaker}`);
+        stt = new QwenRealtimeSTT(apiKey);
+      } else {
+        console.warn('[Main] No Qwen ASR API key; transcription is off until one is saved');
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'elevenlabs') {
       const apiKey = CredentialsManager.getInstance().getElevenLabsApiKey();
@@ -3614,8 +4459,8 @@ export class AppState {
         console.log(`[Main] Using ElevenLabsStreamingSTT for ${speaker}`);
         stt = new ElevenLabsStreamingSTT(apiKey);
       } else {
-        console.warn(`[Main] No API key for ElevenLabs STT, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No API key for ElevenLabs STT; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'openai') {
       // OpenAI: WebSocket Realtime (gpt-live-transcribe → gpt-4o-transcribe → gpt-4o-mini-transcribe) with whisper-1 REST fallback.
@@ -3627,8 +4472,8 @@ export class AppState {
         console.log(`[Main] Using OpenAIStreamingSTT for ${speaker}${baseUrl ? ` (custom endpoint: ${baseUrl})` : ' (WebSocket+REST fallback)'}`);
         stt = new OpenAIStreamingSTT(apiKey, baseUrl, CredentialsManager.getInstance().getSttModel('openai'));
       } else {
-        console.warn(`[Main] No API key for OpenAI STT, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No API key for OpenAI STT; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'nvidia_nim') {
       const key = CredentialsManager.getInstance().getNvidiaNimApiKey();
@@ -3637,8 +4482,8 @@ export class AppState {
         console.log(`[Main] Using NvidiaNimStreamingSTT for ${speaker} (${model})`);
         stt = new NvidiaNimStreamingSTT(key, model);
       } else {
-        console.warn(`[Main] No NVIDIA NIM API key for ${speaker}, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No NVIDIA NIM API key for ${speaker}; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'groq' || sttProvider === 'azure' || sttProvider === 'ibmwatson') {
       let apiKey: string | undefined;
@@ -3658,10 +4503,15 @@ export class AppState {
 
       if (apiKey) {
         console.log(`[Main] Using RestSTT (${sttProvider}) for ${speaker}`);
-        stt = new RestSTT(sttProvider, apiKey, modelOverride, region, speaker);
+        const rest = new RestSTT(sttProvider, apiKey, modelOverride, region, speaker);
+        // Groq bills every request as 10 s (issue #698): the user's own short
+        // utterances may wait to share one. Never the interviewer's — Auto
+        // Answer and Answer wait on them. Released when the interviewer talks.
+        if (speaker === 'user') rest.setHoldSpeechEnds(true);
+        stt = rest;
       } else {
-        console.warn(`[Main] No API key for ${sttProvider} STT, falling back to GoogleSTT`);
-        stt = new GoogleSTT(speaker);
+        console.warn(`[Main] No API key for ${sttProvider} STT; transcription is off until one is saved`);
+        stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
       }
     } else if (sttProvider === 'apple-speech') {
       stt = new AppleSpeechSTT();
@@ -3685,8 +4535,12 @@ export class AppState {
       // Channel label disambiguates the two concurrent instances in latency logs.
       lws.setChannel(speaker === 'interviewer' ? 'system' : 'mic');
       stt = lws as any;
-    } else {
+    } else if (sttProvider === 'google') {
       stt = new GoogleSTT(speaker);
+    } else {
+      // An id this build does not know (a damaged settings file): not Google.
+      console.warn(`[Main] Unknown STT provider '${sttProvider}' for ${speaker}; transcription is off`);
+      stt = new MissingKeySTT(sttProvider) as unknown as STTProvider;
     }
 
     stt.setRecognitionLanguage(sttLanguage);
@@ -3700,28 +4554,34 @@ export class AppState {
     const effectiveSttId: string =
       stt instanceof DeepgramStreamingSTT ? 'deepgram'
       : stt instanceof SonioxStreamingSTT ? 'soniox'
+      : stt instanceof QwenRealtimeSTT ? 'qwen'
       : stt instanceof OpenAIStreamingSTT ? 'openai'
       : stt instanceof ElevenLabsStreamingSTT ? 'elevenlabs'
       : stt instanceof NativelyProSTT ? 'natively'
       : stt instanceof GoogleSTT ? 'google'
+      // No key saved: no connection to watch, nothing to recover (F-PRV-01).
+      : stt instanceof MissingKeySTT ? 'none'
       : sttProvider;
 
-    // Speaker diarization on the MEETING-AUDIO channel (2026-08-25). That
-    // channel can carry several voices — an interviewer plus a colleague, or a
-    // video with two speakers — and without labels the judge has to infer from
-    // wording who asked what, which is the deepest remaining source of wrong
-    // verdicts. Providers that diarize surface `speakerId` per segment; the
-    // Auto Answer engine passes those labels to the judge, and providers that
-    // do not simply never send one (the prompt is then unchanged).
-    // NATIVELY_AUTO_ANSWER_DIARIZE=off disables it.
-    if (speaker === 'interviewer'
-        && (process.env.NATIVELY_AUTO_ANSWER_DIARIZE || '').toLowerCase() !== 'off'
-        && typeof (stt as any).setDiarize === 'function') {
-      try {
-        (stt as any).setDiarize(true);
-        if (this._verboseLogging) console.log(`[AutoAnswer] speaker diarization requested on ${effectiveSttId}`);
-      } catch { /* optional capability; never block the meeting */ }
+    // Gap recovery (sttGapRecovery.ts): which provider replays a missed span,
+    // and whether the stall watchdog applies. Streaming connections only: a
+    // REST provider (Groq, Azure, IBM, OpenAI on a custom endpoint) has no
+    // connection to stall, and a local model none to drop.
+    const gapSource: SttSource = speaker === 'interviewer' ? 'system' : 'mic';
+    this._sttGapProvider[gapSource] = {
+      effective: effectiveSttId,
+      streaming: ['deepgram', 'soniox', 'qwen', 'elevenlabs', 'natively', 'nvidia_nim', 'google'].includes(effectiveSttId)
+        || (effectiveSttId === 'openai' && !CredentialsManager.getInstance().getOpenAiSttBaseUrl()),
+    };
+    // Local Whisper: the user's dictionary as its prompt (sttContextTerms.ts).
+    // Empty without a dictionary, which leaves the model exactly as before.
+    if (sttProvider === 'local-whisper' && typeof (stt as any).setContext === 'function') {
+      try { (stt as any).setContext(currentWhisperGlossaryPrompt()); } catch { /* a hint, never a blocker */ }
     }
+
+    // Voice labels: off unless asked for (applyVoiceLabels). Applied here for
+    // a fresh provider and again at every meeting start.
+    this.applyVoiceLabels(stt, speaker);
 
     // Auto Answer V3 provider endpoints (Deepgram speech_final / UtteranceEnd,
     // Soniox <end>, OpenAI server VAD). Interviewer channel only; additive
@@ -3729,13 +4589,14 @@ export class AppState {
     // simply never emit it — the quiet window remains the floor.
     if (speaker === 'interviewer') {
       (stt as any).on?.('endpoint', (ev: { type: 'speech_final' | 'utterance_end'; confidence?: number }) => {
-        if (!this._autoAnswerEnabled) return;
+        if (!this.isAutoAnswerActive()) return;
         this.simpleAutoAnswer.onProviderEndpoint();
       });
     }
 
-    // Wire Transcript Events
-    stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number, speakerId?: string }) => {
+    // Wire Transcript Events. One handler for the provider's segments and,
+    // while it is down, its stand-in's (sttFailover.ts; `sttId` says whose).
+    const onSegment = (segment: { text: string, isFinal: boolean, confidence: number, speakerId?: string, voiceEpoch?: number }, sttId: string = effectiveSttId) => {
       // Accept transcripts while a meeting is active OR while we're draining
       // trailing finals after Stop. `_isDraining` covers the ~250 ms grace
       // window between Stop click and STT socket close so the user's last
@@ -3744,23 +4605,44 @@ export class AppState {
         return;
       }
 
-      this.intelligenceManager.handleTranscript({
-        speaker: speaker,
-        ...(segment.speakerId ? { speakerId: segment.speakerId } : {}),
-        text: segment.text,
-        timestamp: Date.now(),
-        final: segment.isFinal,
-        confidence: segment.confidence,
-        // Defect B (2026-08-01): this is the ONLY real spoken-audio seam —
-        // provenance 'stt' makes these segments memory-eligible; typed chat
-        // and assistant answers (other origins) are excluded from extraction.
-        origin: 'stt',
-        // WTA audit F9: provider identity + punctuation provenance, so
-        // downstream question scoring can treat a missing '?' as NEUTRAL
-        // when this provider never guaranteed punctuation.
-        sttProvider: effectiveSttId,
-        punctuationSource: punctuationSourceFor(effectiveSttId, segment.isFinal),
-      });
+      // Mic voice ids carry the provider connection they came from: voice
+      // numbers restart on a reconnect (sttDiarization.withVoiceEpoch). The
+      // meeting-audio channel keeps the plain id its consumers read.
+      const speakerId = segment.speakerId && speaker === 'user'
+        ? withVoiceEpoch(segment.speakerId, segment.voiceEpoch)
+        : segment.speakerId;
+
+      if (this.isMeetingActive) this.meetingAutoStop.noteTranscript(speaker, segment.text, segment.isFinal);
+      // Any text proves the connection works: closes an open outage (sttGapRecovery.ts).
+      this.sttGap.onTranscript(gapSource, segment.text, segment.isFinal);
+
+      // Speaker bleed (audio/micEchoGuard.ts, F-CTX-12): a mic final that
+      // repeats what the interviewer just said is their voice through the
+      // user's speakers, not the user. It stays out of the session ([ME]
+      // context, refinement follow-ups) and retrieval; the display still gets it.
+      if (speaker === 'interviewer') this._micEcho.noteInterviewer(segment.text, segment.isFinal, Date.now());
+      const micEcho = speaker === 'user' && segment.isFinal && this._micEcho.isEcho(segment.text, Date.now());
+      if (micEcho) console.log(`[STT] mic final repeats the interviewer (${segment.text.length} chars): not counted as the user`);
+
+      if (!micEcho) {
+        this.intelligenceManager.handleTranscript({
+          speaker: speaker,
+          ...(speakerId ? { speakerId } : {}),
+          text: segment.text,
+          timestamp: Date.now(),
+          final: segment.isFinal,
+          confidence: segment.confidence,
+          // Defect B (2026-08-01): this is the ONLY real spoken-audio seam —
+          // provenance 'stt' makes these segments memory-eligible; typed chat
+          // and assistant answers (other origins) are excluded from extraction.
+          origin: 'stt',
+          // WTA audit F9: provider identity + punctuation provenance, so
+          // downstream question scoring can treat a missing '?' as NEUTRAL
+          // when this provider never guaranteed punctuation.
+          sttProvider: sttId,
+          punctuationSource: punctuationSourceFor(sttId, segment.isFinal),
+        });
+      }
 
       // Auto Answer (Settings > General, default OFF). Engine per the A/B
       // switch: legacy = the PR #497 debounce on interviewer finals only;
@@ -3771,7 +4653,8 @@ export class AppState {
         console.log(`[STT:${speaker}${segment.isFinal ? '' : '~'}] ${segment.text}`);
       }
 
-      if (this._autoAnswerEnabled) {
+      if (this.isAutoAnswerActive()) {
+        try { this.trainingUploader().noteAutoAnswerRan(); } catch { /* never a blocker */ }
         this.simpleAutoAnswer.ingest({
           speaker,
           text: segment.text,
@@ -3779,13 +4662,13 @@ export class AppState {
           final: segment.isFinal,
           confidence: segment.confidence,
           origin: 'stt',
-          sttProvider: effectiveSttId,
-          punctuationSource: punctuationSourceFor(effectiveSttId, segment.isFinal),
+          sttProvider: sttId,
+          punctuationSource: punctuationSourceFor(sttId, segment.isFinal),
         } as any);
       }
 
       // Feed final transcript to JIT RAG indexer
-      if (segment.isFinal && this.ragManager) {
+      if (segment.isFinal && this.ragManager && !micEcho) {
         this.ragManager.feedLiveTranscript([{
           speaker: speaker,
           text: segment.text,
@@ -3795,7 +4678,7 @@ export class AppState {
 
       const payload = {
         speaker: speaker,
-        ...(segment.speakerId ? { speakerId: segment.speakerId } : {}),
+        ...(speakerId ? { speakerId } : {}),
         text: segment.text,
         timestamp: Date.now(),
         final: segment.isFinal,
@@ -3824,6 +4707,77 @@ export class AppState {
           this.knowledgeOrchestrator?.feedInterviewerUtterance?.(segment.text);
         }
       }
+    };
+
+    // Failover (audio/sttFailover.ts): while this provider is down past the
+    // reconnect policy below, the next transcriber the user set up (another
+    // cloud key, else a local model on disk; gap recovery's own privacy plan)
+    // carries the live stream, until this one is back.
+    this._sttFailover[gapSource]?.stop();
+    const rawStop = stt.stop.bind(stt);
+    // Why the primary last handed over, for the notice: set just before
+    // engage(), which reports the stand-in synchronously.
+    let failoverCause: FailoverCause = 'other';
+    const failover = new SttFailover({
+      source: gapSource,
+      primary: effectiveSttId,
+      candidates: () => {
+        if (LOCAL_STT_PROVIDERS.has(effectiveSttId)) return [];
+        let localOnly = false;
+        try { localOnly = !!this.processingHelper?.getLLMHelper?.()?.isLocalOnly?.(); } catch { /* not local-only */ }
+        return require('./audio/sttRecoveryTranscribers').failoverCandidates(gapSource, { effectiveProvider: effectiveSttId, localOnly });
+      },
+      create: (id) => require('./audio/sttRecoveryTranscribers').createPrivateSttInstance(id, gapSource),
+      // A provider that reports no confidence counts as sure, as the providers' own do.
+      onTranscript: (seg, id) => onSegment({ ...seg, confidence: typeof seg.confidence === 'number' ? seg.confidence : 1 }, id),
+      onStatus: (st: FailoverStatus) => {
+        // A stand-in, a recovery or the end of the line: whichever, a
+        // "reconnecting" still waiting to be shown is out of date.
+        reconnectNotice.settle();
+        if (st.phase === 'fallback' && st.fallback) {
+          _lastState = 'connected';
+          _consecutiveErrors = 0;
+          this.sendSttStatus({
+            state: 'connected',
+            provider: sttProvider,
+            channel: speaker,
+            fallback: { provider: st.fallback, notice: failoverNotice(effectiveSttId, st.fallback, failoverCause) },
+          });
+        } else if (st.reason === 'exhausted') {
+          _lastState = 'failed';
+          this.sendSttStatus({ state: 'failed', provider: sttProvider, channel: speaker, error: 'No other transcription provider could take over.' } as SttStatusPayload);
+        } else if (st.reason === 'recovered') {
+          // Back on the user's own provider: the notice goes.
+          _lastState = 'connected';
+          _consecutiveErrors = 0;
+          this.sendSttStatus({ state: 'connected', provider: sttProvider, channel: speaker } as SttStatusPayload);
+        }
+      },
+      // The probe: a fresh connection for a primary that latched off. Not
+      // through stt.stop(), which also ends the stand-in.
+      restartPrimary: () => {
+        if (!this.isMeetingActive) return;
+        rawStop();
+        stt.start();
+      },
+      log: (line) => console.log(`[STTFailover] ${line}`),
+    });
+    this._sttFailover[gapSource] = failover;
+    // Every teardown of this provider (meeting end, reconfigure, sleep/wake)
+    // ends its stand-in too.
+    (stt as any).stop = () => {
+      failover.stop();
+      // The provider object outlives the meeting (the next one reuses it): a
+      // "reconnecting" shown or waiting, and the once-only "behind", end here.
+      reconnectNotice.settle();
+      _behindReported = false;
+      return rawStop();
+    };
+    stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number, speakerId?: string, voiceEpoch?: number }) => {
+      // While a stand-in leads, the primary's partials wait; its first final
+      // means it is back (and is dropped when the stand-in already said it).
+      if (!failover.acceptPrimary(segment)) return;
+      onSegment(segment);
     });
 
     // Consecutive failure counter — reset on any successful final transcript
@@ -3836,57 +4790,62 @@ export class AppState {
     // implied a recovery state from the get-go.
     let _lastState: 'connected' | 'reconnecting' | 'failed' | 'awaiting-audio' | 'preparing' = 'awaiting-audio';
 
-    stt.on('error', (err: Error) => {
-      // Google streamingRecognize's 10s silence timeout closes the stream
-      // with gRPC code 11 ("Audio Timeout Error"). GoogleSTT already
-      // swallows this case before it reaches us, but other providers may
-      // surface a similar idle-timeout that the lazy-reconnect path
-      // recovers from cleanly. Downgrade to a one-liner here as well so
-      // a stray bubble-up doesn't cascade into stack-trace noise.
-      const grpcCode = (err as any)?.code;
-      if (grpcCode === 11 || /Audio Timeout Error/i.test(err.message || '')) {
+    // "Transcription Reconnecting" only for an outage that lasts
+    // (audio/sttReconnectNotice.mjs, 2026-11-09): sent on the first retryable
+    // error, it flashed over a live call for every socket that dropped and was
+    // back a second later. It now waits 5 s, or for the provider to say the
+    // outage is sustained; a reconnect, a final, a stand-in, a failure or a
+    // teardown cancels the wait. `_lastState` turns 'reconnecting' only when
+    // the notice is actually sent.
+    const reconnectNotice = new SttReconnectNotice({
+      // A wait that started in one meeting never shows in the next.
+      epoch: () => this._meetingGeneration,
+      show: (payload: SttStatusPayload) => {
+        // Not for a channel a stand-in carries, nor for a provider that was
+        // torn down or replaced while the notice waited (meeting end,
+        // reconfigure): its outage is over with it.
+        const current: unknown = speaker === 'interviewer' ? this.googleSTT : this.googleSTT_User;
+        if (failover.active || !this.isMeetingActive || current !== stt) return false;
+        _lastState = 'reconnecting';
+        this.sendSttStatus(payload);
+      },
+    });
+    // A local model slower than speech is said once per meeting: stop() (every
+    // meeting end) resets it.
+    let _behindReported = false;
+
+    stt.on('error', (raw: unknown) => {
+      // Every check below reads err.message; a provider that emits a bare
+      // string or object (ElevenLabs did, for quota/auth) made this handler
+      // throw before any status reached the overlay.
+      const err: Error = raw instanceof Error
+        ? raw
+        : Object.assign(new Error(typeof raw === 'string' ? raw : ((raw as any)?.message || (raw as any)?.error || JSON.stringify(raw) || 'Unknown STT error')), { code: (raw as any)?.code });
+      // Read by sttErrorClassifier.mjs (pure, tested): auth/account verdicts
+      // and providers that have stopped (`terminal`) end as "failed" at once;
+      // quota may hand over to a stand-in; the rest reconnect.
+      const verdict = classifySttError(err);
+      if (verdict.kind === 'idle') {
+        // A provider's no-audio limit (Google's gRPC 11 silence timeout): the
+        // lazy-reconnect path recovers on the next chunk. One line, no trace.
         console.warn(`[Main] STT (${speaker}) idle-timed-out (provider's no-audio limit), reconnecting on next chunk.`);
         return;
       }
 
       console.error(`[Main] STT (${speaker}) Error:`, err);
 
-      // Extract richer error info from Axios errors (RestSTT)
-      let errorMessage = err.message;
-      const axiosErr = err as any;
-      const httpStatus = axiosErr?.response?.status || 0;
-      if (axiosErr?.response?.data?.error) {
-        const respErr = axiosErr.response.data.error;
-        const respMsg = typeof respErr === 'string' ? respErr : (respErr.message || respErr.code || JSON.stringify(respErr));
-        errorMessage = httpStatus ? `${httpStatus} ${respMsg}` : respMsg;
-      } else if (httpStatus) {
-        errorMessage = `${httpStatus} ${axiosErr.response.statusText}`;
-      }
-
-      // Immediately fatal: auth/account problems — no amount of retrying helps
-      const isAuthError = httpStatus === 401
-        || err.message.toLowerCase().includes('auth_timeout')
-        || err.message.toLowerCase().includes('invalid_key')
-        || err.message.toLowerCase().includes('invalid api')
-        || err.message.toLowerCase().includes('authentication')
-        // Google STT with no usable Service Account JSON. GoogleSTT has already
-        // disabled the channel and opens no stream until a new key is set
-        // (GoogleSTT.CREDENTIALS_UNAVAILABLE_CODE), so it is terminal by code,
-        // not by whatever words the message happens to contain.
-        || (err as any)?.code === 'google_stt_credentials_unavailable';
-
-      const isQuotaError = err.message.toLowerCase().includes('transcription_quota_exceeded')
-        || err.message.toLowerCase().includes('quota');
-
+      const errorMessage = verdict.errorMessage;
+      const isQuotaError = verdict.kind === 'quota';
+      const isAuthError = verdict.kind === 'auth';
       // A local STT worker that could not start (no ONNX slot within 20s, or
       // the model never reported ready) is terminal for this meeting: nothing
       // restarts a LocalWhisperSTT instance, so "reconnecting" would be a lie
-      // the user stares at until they end the call. Surface the actionable
-      // message as a failure instead (LocalWhisperSTT.LOCAL_STT_UNAVAILABLE_CODE).
-      const isLocalSttUnavailable = (err as any)?.code === 'local_stt_unavailable';
+      // the user stares at until they end the call (LOCAL_STT_UNAVAILABLE_CODE).
+      const isLocalSttUnavailable = verdict.kind === 'local_unavailable';
 
       if (isAuthError || isLocalSttUnavailable) {
         _consecutiveErrors = 0;
+        reconnectNotice.settle();
         _lastState = 'failed';
         this.sendSttStatus( {
           state: 'failed',
@@ -3897,11 +4856,39 @@ export class AppState {
         return;
       }
 
-      // Retryable: network drop, timeout, 5xx, 400, 429, WS drop
+      // A local model that is merely behind (LocalWhisperSTT
+      // LOCAL_STT_BEHIND_CODE, at most every 30 s) is not an outage: its text
+      // still comes, only late. Counted as one, it raised "Transcription
+      // Reconnecting" every 30 s, the next final cleared it, and five of them
+      // ended in "Transcription Stopped" over a transcript that was still
+      // arriving. Its own notice instead, once: choose a lighter model. No
+      // gap recovery either: that would run a second local model over the same
+      // audio on an already overloaded CPU.
+      if ((err as any)?.code === 'local_stt_behind') {
+        if (!_behindReported) {
+          _behindReported = true;
+          this.sendSttStatus({ state: _lastState, provider: sttProvider, channel: speaker, behind: true } as SttStatusPayload);
+        }
+        return;
+      }
+
+      // A stand-in carries this channel (sttFailover.ts): the provider keeps
+      // retrying quietly, and there is no outage to recover. (A pending
+      // "reconnecting" is declined by its show(), and engaging settled it.)
+      if (failover.active) return;
+
+      // Retryable: network drop, timeout, 5xx, 400, 429, WS drop. The audio
+      // from here until text comes back is kept for recovery (sttGapRecovery.ts).
+      this.sttGap.onProviderError(gapSource);
       _consecutiveErrors++;
       const maxErrors = 5;
 
       if (_consecutiveErrors >= maxErrors || isQuotaError) {
+        // Past the reconnect policy: another transcriber takes the live stream
+        // when the user has one set up (it reports its own status).
+        reconnectNotice.settle();
+        failoverCause = isQuotaError ? 'quota' : 'other';
+        if (failover.engage()) return;
         _lastState = 'failed';
         this.sendSttStatus( {
           state: 'failed',
@@ -3913,8 +4900,7 @@ export class AppState {
           reconnectAttempts: _consecutiveErrors,
         } as SttStatusPayload);
       } else {
-        _lastState = 'reconnecting';
-        this.sendSttStatus( {
+        reconnectNotice.retrying( {
           state: 'reconnecting',
           provider: sttProvider,
           error: errorMessage,
@@ -3929,6 +4915,7 @@ export class AppState {
     stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number }) => {
       if (segment.isFinal) {
         _consecutiveErrors = 0; // Success — reset counter
+        reconnectNotice.settle();
         if (_lastState !== 'connected') {
           _lastState = 'connected';
           this.sendSttStatus( {
@@ -3975,12 +4962,40 @@ export class AppState {
       });
     }
 
+    // A streaming provider's session is (re)open (2026-11-09): Deepgram,
+    // Soniox, OpenAI, ElevenLabs, Qwen and NVIDIA NIM emit 'connected' when it
+    // is ready for audio. Only a final transcript used to clear
+    // "Transcription Reconnecting", so after a reconnect it stayed up through
+    // any silence that followed. Back to the neutral awaiting-audio state, as
+    // NativelyPro's handshake does below. Only from 'reconnecting': a 'failed'
+    // channel waits for real text, or a provider that opens and then fails
+    // again would flap between "stopped" and nothing. The error count is NOT
+    // reset here (NativelyPro's server handshake is a stronger signal than a
+    // socket opening), so an open-then-fail loop still ends in 'failed'.
+    // Google STT (gRPC, reconnects lazily on the next chunk) and the REST and
+    // local providers have no session to open; they clear on the next final.
+    if (!(stt instanceof NativelyProSTT)) {
+      stt.on('connected', () => {
+        reconnectNotice.settle();
+        if (failover.active || _lastState !== 'reconnecting') return;
+        _lastState = 'awaiting-audio';
+        this.sendSttStatus({
+          state: 'awaiting-audio',
+          provider: sttProvider,
+          channel: speaker,
+        } as SttStatusPayload);
+      });
+    }
+
     // Auto language detection: NativelyProSTT emits 'languageDetected' when the
     // backend resolves the language from the first audio batch. Notify the renderer
     // so the settings UI can show what was detected.
     if (stt instanceof NativelyProSTT) {
       stt.on('connected', () => {
         _consecutiveErrors = 0;
+        reconnectNotice.settle();
+        // A stand-in leads: its own status (and backup notice) stays.
+        if (failover.active) return;
         if (_lastState !== 'connected') {
           _lastState = 'awaiting-audio';
           this.sendSttStatus({
@@ -4005,7 +5020,8 @@ export class AppState {
       // attempts count so the renderer's existing banner picks it up.
       stt.on('persistent-reconnect', (info: { attempts: number }) => {
         console.warn(`[Main] STT persistent reconnect (${speaker}): ${info.attempts} consecutive attempts.`);
-        this.sendSttStatus( {
+        // Sustained: shown now, without the 5 s wait (sttReconnectNotice.mjs).
+        reconnectNotice.persistent( {
           state: 'reconnecting',
           provider: sttProvider,
           error: `Reconnecting to transcription service — ${info.attempts} consecutive attempts. Check your network connection.`,
@@ -4046,6 +5062,15 @@ export class AppState {
   private wireSystemCapture(capture: SystemAudioCapture, label: string = ''): void {
     const prefix = label ? `[Main] ${label} ` : '[Main] ';
     let chunkCount = 0;
+    // Rate of the PCM this capture emits, for gap recovery (read once, then on change).
+    let gapRate = 0;
+    let firstChunkAtMs = 0;
+    // Callers assign this.systemAudioCapture before wiring; the old capture's
+    // quiet time must not be read as this one's (route-mismatch watcher).
+    if (this.systemAudioCapture === capture) {
+      this._systemAudioQuietSinceMs = 0;
+      this._systemAudioHeardSignal = false;
+    }
     // Watchdog: if no chunks arrive within 8s of capture start, the most likely
     // causes are (a) Screen Recording permission was revoked between the TCC
     // check and SCK init, (b) the meeting app routes audio to a device the
@@ -4076,7 +5101,8 @@ export class AppState {
         // just happened, a cached 'granted' would defeat the check) and emit
         // the correct banner when the silence is explained by a lost grant.
         // Probe failure or a healthy grant keeps the log-only behavior.
-        if (decision.reason === 'sustained-zero-valued-silence' && process.platform === 'darwin') {
+        // ScreenCaptureKit only: a Core Audio tap does not use Screen Recording.
+        if (decision.reason === 'sustained-zero-valued-silence' && process.platform === 'darwin' && zeroFillMeansScreenRecordingLost(capture.getActiveBackend())) {
           void resolveMacScreenCaptureCapability('sustained zero-fill diagnosis', { bypassCache: true })
             .then((cap) => {
               if (!cap.effectiveDenied) return;
@@ -4092,9 +5118,31 @@ export class AppState {
                 maxAttempts: 3,
                 terminal: false,
                 stuck: true,
+                // A blocked permission: the overlay shows it even when hidden (quietly).
+                permission: true,
               });
             })
             .catch(() => { /* probe failed — keep log-only behavior */ });
+        }
+        // Core Audio tap: silence explained only by a declined System Audio
+        // Recording grant (an explicit "denied"; "unknown" stays log-only, as a
+        // quiet call does).
+        if (decision.reason === 'sustained-zero-valued-silence' && process.platform === 'darwin' && zeroFillMeansSystemAudioRecordingDenied(capture.getActiveBackend(), readSystemAudioRecordingPermission(), getMacScreenCaptureStatus())) {
+          if (this.systemAudioCapture === capture && this.isMeetingActive) {
+            const msg = formatPermissionMessage('mac-system-audio-recording-denied');
+            console.warn(`${prefix}SystemAudioCapture ${msg}`);
+            this.sendAudioCaptureFailed({
+              channel: 'system',
+              message: msg,
+              titleKey: permissionTitleKey('mac-system-audio-recording-denied'),
+              attempt: 0,
+              maxAttempts: 3,
+              terminal: false,
+              stuck: true,
+              // A blocked permission: the overlay shows it even when hidden (quietly).
+              permission: true,
+            });
+          }
         }
         return;
       }
@@ -4131,6 +5179,13 @@ export class AppState {
     let stuckTimer: NodeJS.Timeout | null = null;
     const armStuckWatchdog = () => {
       handleSystemAudioHealthDecision(systemAudioHealth.handle({ kind: 'capture-started', nowMs: Date.now() }));
+      // A restart of this same wrapper (mic recovery pauses and resumes system
+      // audio) is a new stream: its age and quiet time start over too.
+      firstChunkAtMs = 0;
+      if (this.systemAudioCapture === capture) {
+        this._systemAudioQuietSinceMs = 0;
+        this._systemAudioHeardSignal = false;
+      }
       if (stuckTimer) clearTimeout(stuckTimer);
       stuckTimer = setTimeout(() => {
         if (this.systemAudioCapture !== capture) return; // capture was replaced
@@ -4176,23 +5231,63 @@ export class AppState {
     (capture as any).__disarmStuckWatchdog = disarmStuckWatchdog;
     capture.on('start', armStuckWatchdog);
     capture.on('stop', disarmStuckWatchdog);
+    // A system-audio 'error' means the native thread has ended (init failed,
+    // or the OS stopped the stream), and the wrapper emits no 'stop' for it.
+    // Left armed, the watchdog fired 12 s later on the dead capture (the one
+    // recovery leaves in place after giving up) and logged "0 chunks ...
+    // treating as initial silence" over a capture that never started.
+    capture.on('error', disarmStuckWatchdog);
     capture.on('data', (chunk: Buffer) => {
       const now = Date.now();
       handleSystemAudioHealthDecision(systemAudioHealth.handle({ kind: 'chunk', nowMs: now, chunk }));
+      // The classifier just stamped this chunk if it carried real signal.
+      if (this.systemAudioCapture === capture && this._captureRecovery.isArmed('system')) {
+        this.noteCaptureAudio('system', now, systemAudioHealth.lastMeaningfulSignalAtMs === now);
+      }
       chunkCount++;
       if (chunkCount === 1 && stuckTimer) {
         clearTimeout(stuckTimer);
         stuckTimer = null;
       }
+      // Route-mismatch watcher input: when this capture last carried real
+      // signal (its first chunk, until it ever does) and whether it ever has.
+      if (this.systemAudioCapture === capture) {
+        const heardAt = systemAudioHealth.lastMeaningfulSignalAtMs;
+        this._systemAudioQuietSinceMs = heardAt ?? (firstChunkAtMs || now);
+        this._systemAudioHeardSignal = heardAt != null;
+      }
+      // A capture that has delivered audio for a minute proves the last
+      // recovery worked, so later unrelated failures get a fresh 3-attempt
+      // budget. Before, three failures spread over hours exhausted it for the
+      // rest of the meeting (and the fourth now raises a terminal banner).
+      if (firstChunkAtMs === 0) {
+        firstChunkAtMs = now;
+      } else if (
+        this._systemAudioRecoveryAttempts > 0
+        && now - firstChunkAtMs >= 60_000
+        && this.systemAudioCapture === capture
+        && !this._systemAudioRecoveryInProgress
+      ) {
+        this._systemAudioRecoveryAttempts = 0;
+        this._systemAudioConsecutiveFailures = 0;
+      }
       if (!this._sysSttRateApplied && this.googleSTT && this.systemAudioCapture === capture) {
         const rate = capture.getSampleRate();
         this.googleSTT.setSampleRate(rate);
         this.googleSTT.setAudioChannelCount?.(1);
+        this._sttFailover.system?.setSampleRate(rate);
+        this._sttFailover.system?.setAudioChannelCount(1);
         this._sysSttRateApplied = true;
         console.log(`${prefix}Interviewer STT rate locked from first chunk: ${rate}Hz`);
       }
       if (chunkCount <= 3 || chunkCount % 500 === 0) {
-        console.log(`${prefix}SystemAudio->STT: chunk #${chunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
+        // `googleSTT` is the interviewer provider of any kind. Name the one
+        // createSTTProvider actually built (Google when a key is missing), not
+        // the field: issue #668 read "googleSTT=active" on Local STT.
+        const sttLabel = this.googleSTT
+          ? `${this._sttGapProvider.system.effective || 'unknown'}${this._sttFailover.system?.active ? ' (stand-in carrying)' : ''}`
+          : 'NULL';
+        console.log(`${prefix}SystemAudio->STT: chunk #${chunkCount}, ${chunk.length}B, stt=${sttLabel}`);
       }
 
 
@@ -4203,20 +5298,35 @@ export class AppState {
       // interleaved with the owner's audio it garbles the interviewer
       // transcript (F-102).
       if (this.systemAudioCapture === capture) {
+        // Paused from the notepad: silence of the same length (transcriptionPause.ts).
+        chunk = this.transcriptionPause.gate(chunk);
+        this.audioLevelMeter.note('system', this.transcriptionPause.isPaused() ? 0 : audioLevel(chunk));
         this.googleSTT?.write(chunk);
+        // Gap recovery's ring buffer (sttGapRecovery.ts): a copy, nothing waits.
+        if (this.sttGap.isActive()) {
+          if (!gapRate) gapRate = capture.getSampleRate();
+          this.sttGap.onAudio('system', chunk, gapRate);
+        }
+        // A stand-in while the provider is down (sttFailover.ts); nothing otherwise.
+        this._sttFailover.system?.write(chunk);
         // Smart Turn ring buffer (256 KB, interviewer channel only). Cheap
         // int16 copy; skipped entirely while Auto Answer is off.
       }
     });
     capture.on('sample_rate_changed', (rate: number) => {
       console.log(`${prefix}SystemAudioCapture rate updated dynamically to ${rate}Hz`);
+      gapRate = rate;
       if (this.systemAudioCapture === capture) {
         this.googleSTT?.setSampleRate(rate);
+        this._sttFailover.system?.setSampleRate(rate);
       }
     });
     capture.on('speech_ended', () => {
       if (this.systemAudioCapture === capture) {
         this.googleSTT?.notifySpeechEnded?.();
+        this._sttFailover.system?.notifySpeechEnded();
+        // The user's held words (RestSTT, issue #698) go up with the interviewer's.
+        this.googleSTT_User?.releaseHeldSpeech?.();
         // Auto Answer: the local VAD saw the interviewer stop. For a provider
         // with no end-of-turn event of its own this is the only early signal;
         // the controller guards against a half-transcribed turn by ignoring the
@@ -4226,13 +5336,17 @@ export class AppState {
         // (its whisper-1 REST fallback; its Realtime mode emits its own
         // endpoint anyway) and the local models (their own VAD closes the
         // segment, then inference runs). For those the stop always precedes
-        // the text, so it would judge the turn without its last words.
-        if (this._autoAnswerEnabled && this.isMeetingActive) {
+        // the text, so it would judge the turn without its last words: they
+        // get the stop as a hint for the final that FOLLOWS it instead
+        // (F-LAT-07; the engine ignores it once the interviewer speaks again).
+        if (this.isAutoAnswerActive() && this.isMeetingActive) {
           try {
             const { CredentialsManager } = require('./services/CredentialsManager');
             const provider = CredentialsManager.getInstance().getSttProvider();
-            if (acceptsLocalSpeechEndHint(provider)) {
+            if (loadAutoAnswerPremium().acceptsLocalSpeechEndHint(provider)) {
               this.simpleAutoAnswer.onLocalSpeechEnd();
+            } else if (provider && provider !== 'none') {
+              this.simpleAutoAnswer.onLocalSpeechEndBeforeFinal();
             }
           } catch { /* an endpoint hint must never break capture */ }
         }
@@ -4243,6 +5357,9 @@ export class AppState {
       // it would otherwise promote a frozen interim on.
       if (this.systemAudioCapture === capture && edge?.channel === 'interviewer' && edge.speaking) {
         this.simpleAutoAnswer.onLocalSpeechStart();
+        // The user's held words (RestSTT, issue #698) go up before the
+        // interviewer's reply, so the transcript keeps its order.
+        this.googleSTT_User?.releaseHeldSpeech?.();
       }
     });
     // setupAudioRecoveryHandler registers its own 'error' listener — do not
@@ -4253,6 +5370,8 @@ export class AppState {
   private wireMicCapture(capture: MicrophoneCapture, label: string = ''): void {
     const prefix = label ? `[Main] ${label} ` : '[Main] ';
     let chunkCount = 0;
+    // Rate of the PCM this capture emits, for gap recovery (read once, then on change).
+    let gapRate = 0;
     // Mirror of the system-audio stuck watchdog: if the cpal callback never
     // produces samples within STUCK_WATCHDOG_MS of start (USB mic that
     // disappears on open, exclusive-mode contention with another app,
@@ -4320,12 +5439,28 @@ export class AppState {
         clearTimeout(stuckTimer);
         stuckTimer = null;
       }
+      // The raw chunk (before the meeting-mute and pause gates), measured only
+      // while a mic warning is up: the same peak-to-peak floor as the zero-fill
+      // detector below.
+      if (this.microphoneCapture === capture && this._captureRecovery.isArmed('mic')) {
+        this.noteCaptureAudio('mic', now, peakToPeakInt16LE(chunk) > 100);
+      }
       if (!this._micSttRateApplied && this.googleSTT_User && this.microphoneCapture === capture) {
         const rate = capture.getSampleRate();
         this.googleSTT_User.setSampleRate(rate);
         this.googleSTT_User.setAudioChannelCount?.(1);
+        this._sttFailover.mic?.setSampleRate(rate);
+        this._sttFailover.mic?.setAudioChannelCount(1);
         this._micSttRateApplied = true;
         console.log(`${prefix}User STT rate locked from first mic chunk: ${rate}Hz`);
+        // The native module prints its device format to stdout only; this puts
+        // it in natively_debug.log (see micRateDiagnostics.ts for why).
+        const micFormat = describeMicRate({
+          emittedRate: rate,
+          nativeRate: capture.getNativeSampleRate(),
+          channels: capture.getChannelCount(),
+        });
+        (micFormat.unusual ? console.warn : console.log)(`${prefix}${micFormat.line}`);
       }
 
       // HFP-degradation backstop. The proactive reconfigureAudio check handles
@@ -4375,6 +5510,10 @@ export class AppState {
                 maxAttempts: 0,
                 terminal: false,
                 stuck: false,
+                // Advice the overlay shows once per meeting, lowest priority.
+                // Without the flag it was dropped with the transient recovery
+                // reports and never reached the user.
+                advisory: true,
               });
             }
           }
@@ -4411,6 +5550,8 @@ export class AppState {
             maxAttempts: 3,
             terminal: false,
             stuck: true,
+            // Most often a blocked mic permission: shown even on a hidden overlay.
+            permission: true,
           });
         }
       }
@@ -4419,18 +5560,34 @@ export class AppState {
       // path (F-102): only the capture that owns this.microphoneCapture may
       // feed the user STT socket.
       if (this.microphoneCapture === capture) {
-        this.googleSTT_User?.write(chunk);
+        // Muted in the meeting app ("Follow the meeting app's mute"): silence of
+        // the same length, so the stream keeps its timing. The checks above
+        // still read the real chunk.
+        // Paused from the notepad, the same: silence (transcriptionPause.ts).
+        const heard = this.transcriptionPause.gate(meetingMuteSync.gate(chunk));
+        this.audioLevelMeter.note('mic', this.transcriptionPause.isPaused() ? 0 : audioLevel(heard));
+        this.googleSTT_User?.write(heard);
+        // Gap recovery's ring buffer (sttGapRecovery.ts): a copy, nothing waits.
+        if (this.sttGap.isActive()) {
+          if (!gapRate) gapRate = capture.getSampleRate();
+          this.sttGap.onAudio('mic', heard, gapRate);
+        }
+        // A stand-in while the provider is down (sttFailover.ts); nothing otherwise.
+        this._sttFailover.mic?.write(heard);
       }
     });
     capture.on('sample_rate_changed', (rate: number) => {
       console.log(`${prefix}MicrophoneCapture rate updated dynamically to ${rate}Hz`);
+      gapRate = rate;
       if (this.microphoneCapture === capture) {
         this.googleSTT_User?.setSampleRate(rate);
+        this._sttFailover.mic?.setSampleRate(rate);
       }
     });
     capture.on('speech_ended', () => {
       if (this.microphoneCapture === capture) {
         this.googleSTT_User?.notifySpeechEnded?.();
+        this._sttFailover.mic?.notifySpeechEnded();
       }
     });
     capture.on('speech_edge', (edge: SpeechEdge) => {
@@ -4454,7 +5611,7 @@ export class AppState {
       // and a between-meeting TCC revoke would cause the next meeting to
       // silently zero-fill with no banner — the exact pattern the audit
       // identified for "permissions granted (then revoked), no transcription."
-      const screenCapability = await resolveMacScreenCaptureCapability('system audio pipeline setup');
+      const screenCapability = await resolveMacSystemAudioCapability('system audio pipeline setup');
 
       if (screenCapability.effectiveDenied) {
         const message = screenCapability.message ?? formatPermissionMessage('screen-recording-denied');
@@ -4555,7 +5712,12 @@ export class AppState {
           console.error(`[Main] Interviewer STT init failed (${sttProv}):`, sttErr);
           this.googleSTT = null;
         }
-        if (!this.googleSTT) {
+        // 'none' is no transcription BY CHOICE (createSTTProvider returns null
+        // for it), not a provider that failed: the overlay says "Transcription
+        // Not Configured" for that. Reported as a failure, it left a red banner
+        // up that only a click removes, beside "Free trial started" once the
+        // trial that starts with the meeting had brought transcription up.
+        if (!this.googleSTT && sttProv !== 'none') {
           this.sendAudioCaptureFailed( {
             channel: 'system',
             message: `Speech-to-text provider "${sttProv}" could not start for system audio. Check its API key in Settings.`,
@@ -4563,6 +5725,8 @@ export class AppState {
             maxAttempts: 0,
             terminal: true,
             stuck: false,
+            // A provider fault: the channel carrying audio says nothing about it.
+            clearsOnRecovery: false,
           });
         }
       }
@@ -4575,7 +5739,7 @@ export class AppState {
           console.error(`[Main] User STT init failed (${sttProv}):`, sttErr);
           this.googleSTT_User = null;
         }
-        if (!this.googleSTT_User) {
+        if (!this.googleSTT_User && sttProv !== 'none') {
           this.sendAudioCaptureFailed( {
             channel: 'mic',
             message: `Speech-to-text provider "${sttProv}" could not start for your microphone. Check its API key in Settings.`,
@@ -4583,6 +5747,8 @@ export class AppState {
             maxAttempts: 0,
             terminal: true,
             stuck: false,
+            // A provider fault: the channel carrying audio says nothing about it.
+            clearsOnRecovery: false,
           });
         }
       }
@@ -4660,6 +5826,12 @@ export class AppState {
   public async restartCapturesAfterResume(): Promise<void> {
     if (!this.isMeetingActive) {
       console.log('[Main] System resume — no active meeting, nothing to restart.');
+      return;
+    }
+    // An Ambient AI Chat meeting has no captures to restart. Going on would
+    // open the mic and system audio and start transcribing on every wake.
+    if (this._meetingWithoutAudio) {
+      console.log('[Main] System resume — this meeting runs without audio (Ambient AI Chat), nothing to restart.');
       return;
     }
     console.log('[Main] System resume — restarting captures so CoreAudio/cpal handles are fresh.');
@@ -4749,7 +5921,7 @@ export class AppState {
       this.systemAudioCapture = null;
     }
     try {
-      const screenCapability = await resolveMacScreenCaptureCapability('resume capture restart');
+      const screenCapability = await resolveMacSystemAudioCapability('resume capture restart');
       if (screenCapability.effectiveDenied) {
         this.sendSystemAudioPermissionDenied(
           screenCapability.message ?? formatPermissionMessage('screen-recording-denied'),
@@ -4828,6 +6000,11 @@ export class AppState {
   }): void {
     console.log(`[Main] device-selection-applied:`, payload);
     this.sendToSettingsSurfaces('device-selection-applied', payload);
+    // The overlay (NativelyInterface) clears a stale "system audio gave up"
+    // banner when a rebuild lands on a working device. Not via
+    // sendToMeetingSurfaces: the launcher already got it above.
+    const overlay = this.windowHelper.getOverlayWindow();
+    if (overlay) this.sendToWindow(overlay, 'device-selection-applied', payload);
   }
 
   /**
@@ -5016,7 +6193,45 @@ export class AppState {
     }
   }
 
-  private async reconfigureAudio(inputDeviceId?: string | null, outputDeviceId?: string | null): Promise<void> {
+  /**
+   * Follow the meeting app's microphone (Settings › Audio, off by default):
+   * when the user has NOT pinned an input device, and a call app is capturing
+   * from a named device, capture from the same one. Returns the device id to
+   * open, which is `requested` unchanged whenever the feature is off, a device
+   * is pinned, the OS does not name the app's device (macOS < 14, Windows), or
+   * the app's device is not one we can open. Our own capture only; one shot at
+   * meeting start. REQUIRES physical verification: that a CoreAudio device name
+   * opens as the same cpal device.
+   */
+  private followedInputDeviceId(requested?: string | null): string | null | undefined {
+    try {
+      if (SettingsManager.getInstance().get('followMeetingAppMicDevice') !== true) return requested;
+      const norm = this.normalizeDeviceId(requested);
+      const userPinned = !!norm && norm.toLowerCase() !== 'default';
+      if (userPinned) return requested;
+      const { meetingAppInputDevice, deviceToFollow } = require('./services/meetingDetection/followMicDevice') as typeof import('./services/meetingDetection/followMicDevice');
+      const micUsers = (loadNativeModule() as any)?.getMicUsers?.() ?? null;
+      const target = meetingAppInputDevice(process.platform, micUsers, { pid: process.pid, execPath: process.execPath });
+      if (!target) return requested;
+      // Only a device we actually enumerate as an input, matched by name.
+      const known = AudioDevices.getInputDevices().some((d) => d.id.toLowerCase() === target.toLowerCase() || d.name.toLowerCase() === target.toLowerCase());
+      const follow = deviceToFollow({ enabled: true, userPinned: false, currentDeviceId: norm ?? 'default', target });
+      if (follow && known) {
+        console.log(`[Main] Following the meeting app's microphone: "${target}"`);
+        return target;
+      }
+      return requested;
+    } catch (e: any) {
+      console.warn('[Main] follow-mic-device skipped:', e?.message);
+      return requested;
+    }
+  }
+
+  private async reconfigureAudio(
+    inputDeviceId?: string | null,
+    outputDeviceId?: string | null,
+    options: { start?: boolean } = {},
+  ): Promise<void> {
     console.log(`[Main] Reconfiguring Audio: Input=${inputDeviceId}, Output=${outputDeviceId}`);
 
     // PERF: skip the entire destroy+recreate cycle when neither device changed
@@ -5182,7 +6397,7 @@ export class AppState {
       await oldSystemAudioCapture.destroy();
     }
 
-    const screenCapability = await resolveMacScreenCaptureCapability('audio reconfigure');
+    const screenCapability = await resolveMacSystemAudioCapability('audio reconfigure');
     if (screenCapability.effectiveDenied) {
       const message = screenCapability.message ?? formatPermissionMessage('screen-recording-denied');
       console.warn('[Main] Skipping SystemAudioCapture reconfigure — Screen Recording permission denied. Meeting will run mic-only.');
@@ -5339,6 +6554,9 @@ export class AppState {
       }
     }
 
+    // The STT rebuild builds captures without starting them: it starts them
+    // itself once its STT providers exist.
+    if (options.start === false) return;
     if (this.isMeetingActive) {
       // Per-channel isolated start (F-105); mic first for HAL ordering.
       this.startCaptureChannels('reconfigureAudio');
@@ -5398,6 +6616,23 @@ export class AppState {
   private async _doReconfigureSttProvider(): Promise<void> {
     console.log('[Main] Reconfiguring STT Provider...');
 
+    // The meeting's own audio start-up may still be running: it takes seconds,
+    // and the trial that starts with a meeting asks for this rebuild in the
+    // first one. Stopping and rebuilding the captures under it is the hazard
+    // endMeeting() guards the same way, so wait for it. The start-up never
+    // waits on a rebuild, so this cannot deadlock; a meeting that ends
+    // meanwhile aborts the start-up, and the checks below then find no meeting.
+    if (this._audioInitPromise) {
+      try { await this._audioInitPromise; } catch { /* its own failure is already reported */ }
+    }
+
+    // Everything below that waits (the two capture stops, the pipeline setup,
+    // which on macOS asks the screen-capture permission) is a place where Stop
+    // can land. What is built after such a wait belongs to the meeting this
+    // rebuild began in, and to no other: see the checks around the setup.
+    const rebuildGeneration = this._meetingGeneration;
+    const isRebuildMeeting = () => this.isMeetingActive && this._meetingGeneration === rebuildGeneration;
+
     // RC-01 fix: pause audio captures FIRST so their EventEmitter queues drain
     // before we null-out the STT instances. Without this, buffered 'data' events
     // still in-flight call this.googleSTT?.write() while googleSTT is already null.
@@ -5437,10 +6672,33 @@ export class AppState {
     // Outside a meeting, defer pipeline creation to startMeeting() so we never
     // eagerly construct a MicrophoneCapture (which calls build_input_stream on
     // macOS and immediately triggers the orange mic indicator even without .play()).
-    if (this.isMeetingActive) {
+    if (isRebuildMeeting()) {
+      // No captures at all means this meeting never built them (Ambient AI
+      // Chat on, or both failed to open). Build them on the devices the
+      // meeting asked for: setupSystemAudioPipeline alone opens the system
+      // defaults. Not started here; the start below does that once the STT
+      // providers exist.
+      const meetingAudio = this._meetingAudioRequest;
+      if (meetingAudio && !this.systemAudioCapture && !this.microphoneCapture) {
+        await this.reconfigureAudio(
+          this.followedInputDeviceId(meetingAudio.inputDeviceId),
+          meetingAudio.outputDeviceId,
+          { start: false },
+        );
+      }
       await this.setupSystemAudioPipeline();
-      // Per-channel isolated start (F-105); mic first for HAL ordering.
-      this.startCaptureChannels('reconfigureSttProvider');
+      if (isRebuildMeeting()) {
+        // Per-channel isolated start (F-105); mic first for HAL ordering.
+        this.startCaptureChannels('reconfigureSttProvider');
+      } else if (!this.isMeetingActive) {
+        // Stop landed during the setup. endMeeting() had already dropped the
+        // captures, so the setup built new ones, for nobody. Starting them
+        // here opened the microphone and transcription with no meeting (and
+        // billed a trial's voice minutes) until the next one.
+        this.releaseOrphanedRebuild();
+      }
+      // Otherwise another meeting has started since: its own start-up owns the
+      // pipeline now, and starts it.
     }
 
     console.log('[Main] STT Provider reconfigured');
@@ -5449,6 +6707,46 @@ export class AppState {
     const { CredentialsManager: CM } = require('./services/CredentialsManager');
     const newProvider = CM.getInstance().getSttProvider();
     this.broadcast('stt-config-changed', { configured: newProvider !== 'none', provider: newProvider });
+  }
+
+  /**
+   * A transcription rebuild finished its setup after the meeting had ended:
+   * release what it built, back to the state a rebuild OUTSIDE a meeting
+   * leaves (no captures, no transcription clients; the next meeting builds
+   * its own). Nothing here was started, so this is the same destroy the
+   * meeting start-up runs on what it built for a meeting that was cancelled.
+   */
+  private releaseOrphanedRebuild(): void {
+    console.warn('[Main] Reconfigure STT: the meeting ended during the rebuild; releasing what was built.');
+    (this.systemAudioCapture as any)?.__disarmStuckWatchdog?.();
+    (this.microphoneCapture as any)?.__disarmStuckWatchdog?.();
+    const dyingSystemCapture = this.systemAudioCapture;
+    const dyingMicrophoneCapture = this.microphoneCapture;
+    this.systemAudioCapture = null;
+    this.microphoneCapture = null;
+    // destroy() releases the native handle on a later tick. The next meeting
+    // must not build a capture on the same device before that (the hazard
+    // endMeeting() describes), so this joins the teardown startMeeting awaits.
+    const priorTeardown = this._pendingTeardown;
+    this._pendingTeardown = Promise.all([
+      Promise.resolve(priorTeardown).catch((): void => undefined),
+      Promise.resolve(dyingSystemCapture?.destroy()).catch((e) => {
+        console.warn('[Main] Reconfigure STT: orphaned system capture teardown threw:', e);
+      }),
+      Promise.resolve(dyingMicrophoneCapture?.destroy()).catch((e) => {
+        console.warn('[Main] Reconfigure STT: orphaned mic capture teardown threw:', e);
+      }),
+    ]).then((): void => undefined);
+    if (this.googleSTT) {
+      this.googleSTT.stop();
+      this.googleSTT.removeAllListeners();
+      this.googleSTT = null;
+    }
+    if (this.googleSTT_User) {
+      this.googleSTT_User.stop();
+      this.googleSTT_User.removeAllListeners();
+      this.googleSTT_User = null;
+    }
   }
 
   /**
@@ -5497,6 +6795,36 @@ export class AppState {
         console.warn(
           `[AudioRecovery] Skipping recovery — already in progress or max attempts (${this._systemAudioRecoveryAttempts}/3) reached.`,
         );
+        // Native init failures (CoreAudio tap + SCK both failing, WASAPI init
+        // timeout) arrive asynchronously through this handler AFTER the
+        // recovery's synchronous start() "succeeded", so the catch below never
+        // sees them. The error that lands here after the third recovery is the
+        // only evidence that recovery is exhausted — make it terminal, or the
+        // renderer (which hides non-terminal banners) shows nothing at all.
+        // Attempts is bumped past 3 so this fires once; every reset site
+        // (meeting start, route change, wake) re-arms it by zeroing the counter.
+        if (!this._systemAudioRecoveryInProgress && this._systemAudioRecoveryAttempts === 3 && isRecoveryCurrentMeeting()) {
+          this._systemAudioRecoveryAttempts++;
+          // Wait out one default-output watcher tick (4s) first. Unplugging
+          // the device the capture was bound to fails it AND changes the
+          // default output; the route flow then rebuilds the capture and zeroes
+          // the counter, and a "gave up" banner would sit over working audio.
+          const failedCapture = this.systemAudioCapture;
+          setTimeout(() => {
+            if (!isRecoveryCurrentMeeting()) return;
+            if (this.systemAudioCapture !== failedCapture || this._systemAudioRecoveryAttempts !== 4) return;
+            // The banner says what happened and what to do; the raw error is
+            // for the log (support reads it there), not for a live call.
+            console.error(`[AudioRecovery] System audio capture gave up after 3 attempts. Last error: ${err.message}`);
+            this.sendAudioCaptureFailed({
+              channel: 'system',
+              message: SYSTEM_AUDIO_GAVE_UP_MESSAGE,
+              attempt: 3,
+              maxAttempts: 3,
+              terminal: true,
+            });
+          }, 5000).unref?.();
+        }
         return;
       }
 
@@ -5547,7 +6875,7 @@ export class AppState {
         this._sysSttRateApplied = false;
         await oldCapture?.destroy();
 
-        const screenCapability = await resolveMacScreenCaptureCapability('system audio recovery');
+        const screenCapability = await resolveMacSystemAudioCapability('system audio recovery');
         if (!isRecoveryCurrentMeeting()) {
           return;
         }
@@ -5580,8 +6908,10 @@ export class AppState {
 
         this._systemAudioSuccessfulRestarts++;
         this._systemAudioConsecutiveFailures = 0;
+        // start() only queues native init; whether it worked shows up as
+        // "(Recovery) SystemAudio->STT: chunk #1" or as the next error here.
         console.log(
-          `[AudioRecovery] SystemAudioCapture recreated successfully (total restarts: ${this._systemAudioSuccessfulRestarts}).`,
+          `[AudioRecovery] SystemAudioCapture recreated; native init running (total restarts: ${this._systemAudioSuccessfulRestarts}).`,
         );
       } catch (recoveryErr: any) {
         console.error(`[AudioRecovery] Recovery attempt #${this._systemAudioRecoveryAttempts} failed:`, recoveryErr);
@@ -5589,13 +6919,15 @@ export class AppState {
         // for this meeting so it can stop showing "reconnecting" and surface a
         // mic-only banner instead.
         if (this._systemAudioRecoveryAttempts >= 3 && isRecoveryCurrentMeeting()) {
+          console.error(`[AudioRecovery] System audio capture gave up after 3 attempts. Last error: ${recoveryErr?.message || err.message}`);
           this.sendAudioCaptureFailed( {
             channel: 'system',
-            message: `System audio capture gave up after 3 attempts. Last error: ${recoveryErr?.message || err.message}`,
+            message: SYSTEM_AUDIO_GAVE_UP_MESSAGE,
             attempt: this._systemAudioRecoveryAttempts,
             maxAttempts: 3,
             terminal: true,
           });
+          this._systemAudioRecoveryAttempts++; // terminal sent — see the skip branch above
         }
       } finally {
         this._systemAudioRecoveryInProgress = false;
@@ -5686,6 +7018,178 @@ export class AppState {
       this._defaultOutputWatcherInterval = null;
     }
     this._lastObservedDefaultOutputId = null;
+    this.stopOutputRouteMismatchWatcher();
+  }
+
+  // ── Output-route mismatch (Windows, 2026-10-21) ───────────────────────────
+  // WASAPI loopback hears one endpoint. A meeting app on a different one (the
+  // eCommunications default Teams/Zoom use, or a device picked in the app's own
+  // settings) gave a transcript with no interviewer and no banner — the case
+  // the windows.rs LIMITATION note tracks. Each endpoint's live output peak
+  // tells us where audio is actually playing; outputRouteMismatch.mjs decides
+  // when that is evidence enough to re-target the capture or warn. macOS has
+  // no per-device output meter (probeOutputRoutes is empty there), so this
+  // is Windows-only; the macOS route watcher above follows the default output.
+  private _outputRouteMismatchInterval: NodeJS.Timeout | null = null;
+  private readonly _outputRouteMismatch = new OutputRouteMismatchDetector();
+  /** When the live system capture last carried real signal (or first chunked); 0 = no chunk yet. */
+  private _systemAudioQuietSinceMs = 0;
+  /** The live system capture has carried real signal at least once. */
+  private _systemAudioHeardSignal = false;
+  private _outputRouteProbeInFlight = false;
+
+  private startOutputRouteMismatchWatcher(): void {
+    if (process.platform !== 'win32' || this._outputRouteMismatchInterval) return;
+    const NativeModule: any = loadNativeModule();
+    if (!NativeModule || typeof NativeModule.probeOutputRoutes !== 'function') {
+      console.log('[OutputRouteMismatch] Native probeOutputRoutes unavailable — skipping.');
+      return;
+    }
+    this._outputRouteMismatch.reset();
+    this._outputRouteMismatchInterval = setInterval(() => {
+      this.checkOutputRouteMismatch(NativeModule).catch((err) => {
+        console.warn('[OutputRouteMismatch] Probe failed:', err);
+      });
+    }, 1000);
+    this._outputRouteMismatchInterval.unref?.();
+  }
+
+  private stopOutputRouteMismatchWatcher(): void {
+    if (this._outputRouteMismatchInterval) {
+      clearInterval(this._outputRouteMismatchInterval);
+      this._outputRouteMismatchInterval = null;
+    }
+  }
+
+  private async checkOutputRouteMismatch(NativeModule: any): Promise<void> {
+    if (this._isQuitting || !this.isMeetingActive) return;
+    if (this._defaultOutputSwitchInProgress || this._systemAudioRecoveryInProgress) return;
+    if (this._outputRouteProbeInFlight) return;
+    const capture = this.systemAudioCapture;
+    if (!capture) return;
+    // Only spend the probe while the capture is quiet — a mismatch is invisible
+    // while it is carrying the interviewer, and the detector needs no history
+    // older than its 5s window.
+    if (this._systemAudioQuietSinceMs === 0 || Date.now() - this._systemAudioQuietSinceMs < 1000) return;
+
+    let probe: { peaks: { id: string; peak: number }[]; defaultId: string; commsId: string };
+    this._outputRouteProbeInFlight = true;
+    try {
+      probe = await NativeModule.probeOutputRoutes();
+    } finally {
+      this._outputRouteProbeInFlight = false;
+    }
+    // The world may have moved while the worker ran.
+    if (this._isQuitting || !this.isMeetingActive || this.systemAudioCapture !== capture) return;
+    if (this._defaultOutputSwitchInProgress || this._systemAudioRecoveryInProgress) return;
+
+    const { peaks, defaultId, commsId } = probe;
+    const capturedId = capture.getRequestedDeviceId() || defaultId;
+    const decision = this._outputRouteMismatch.observe({
+      nowMs: Date.now(),
+      quietSinceMs: this._systemAudioQuietSinceMs,
+      heardSignal: this._systemAudioHeardSignal,
+      capturedId,
+      explicit: !!this._lastRequestedOutputDeviceId,
+      defaultId,
+      commsId,
+      peaks,
+    });
+    if (decision.type === 'none') return;
+
+    let names = new Map<string, string>();
+    try {
+      names = new Map((NativeModule.getOutputDevices?.() || []).map((d: { id: string; name: string }) => [d.id, d.name]));
+    } catch { /* names are cosmetic */ }
+    const playing = names.get(decision.deviceId) || 'another output device';
+    const listening = names.get(capturedId) || 'the default output';
+
+    if (decision.type === 'switch') {
+      console.warn(`[OutputRouteMismatch] Audio is playing on "${playing}" while the capture on "${listening}" is silent — re-targeting system audio.`);
+      this.handleDefaultOutputChanged(undefined, decision.deviceId).catch((err) => {
+        console.error('[OutputRouteMismatch] Re-target failed:', err);
+      });
+      return;
+    }
+    const message = formatPermissionMessage('output-route-mismatch', { device: playing, captured: listening });
+    console.warn(`[OutputRouteMismatch] ${message}`);
+    this.sendAudioCaptureFailed({
+      channel: 'system',
+      message,
+      titleKey: permissionTitleKey('output-route-mismatch'),
+      attempt: 0,
+      maxAttempts: 3,
+      terminal: false,
+      stuck: true,
+      // Other sound on the captured device is not the meeting coming back.
+      clearsOnRecovery: false,
+    });
+  }
+
+  // Default-input follow (electron/audio/defaultInputFollow.ts has the rules).
+  // A default-mic change is handed to the mic recovery as an 'error' on the
+  // current capture: that path already pauses system audio around the reopen,
+  // guards the meeting generation, rewires with wireMicCapture and reopens on
+  // this._lastRequestedInputDeviceId (empty = the new default).
+  private _defaultInputWatcherInterval: NodeJS.Timeout | null = null;
+  private _lastObservedDefaultInputId = '';
+
+  private startDefaultInputWatcher(): void {
+    if (this._defaultInputWatcherInterval) return;
+    const NativeModule: any = loadNativeModule();
+    if (!NativeModule || typeof NativeModule.getDefaultInputDeviceId !== 'function') {
+      console.log('[DefaultInputWatcher] Native getDefaultInputDeviceId unavailable — skipping.');
+      return;
+    }
+    const read = (): string => {
+      try { return NativeModule.getDefaultInputDeviceId() || ''; } catch { return ''; }
+    };
+    this._lastObservedDefaultInputId = read();
+    console.log(`[DefaultInputWatcher] Started. Initial default input: ${this._lastObservedDefaultInputId || '(none)'}`);
+
+    this._defaultInputWatcherInterval = setInterval(() => {
+      if (this._isQuitting) return;
+      const mic = this.microphoneCapture;
+      const current = this.isMeetingActive && mic ? read() : '';
+      // The device list is read only when the default actually moved.
+      const moved = !!current && current !== this._lastObservedDefaultInputId;
+      const changedToBluetooth = moved && this.isBluetoothInputName(current);
+      let selectable = false;
+      if (moved && !isInternalCaptureDevice(current)) {
+        try {
+          const want = current.toLowerCase();
+          selectable = AudioDevices.getInputDevices().some((d) => d.id.toLowerCase() === want || d.name.toLowerCase() === want);
+        } catch { /* unreadable list: stay on the current mic */ }
+      }
+      const decision = defaultInputDecision({
+        meetingActive: this.isMeetingActive,
+        pinnedInput: this._lastRequestedInputDeviceId,
+        hasCapture: !!mic,
+        busy: this._micRecoveryInProgress || this._defaultOutputSwitchInProgress || this._systemAudioRecoveryInProgress,
+        previous: this._lastObservedDefaultInputId,
+        current,
+        currentIsBluetooth: changedToBluetooth,
+        builtInAvailable: changedToBluetooth && !!this.findBuiltInInputDevice(),
+        currentSelectable: selectable,
+      });
+      if (decision === 'skip') return;
+      const previous = this._lastObservedDefaultInputId;
+      this._lastObservedDefaultInputId = current;
+      if (decision === 'observe') {
+        console.log(`[DefaultInputWatcher] Default input changed: ${previous || '(none)'} → ${current}; staying on the current mic.`);
+        return;
+      }
+      console.warn(`[DefaultInputWatcher] Default input changed: ${previous || '(none)'} → ${current}. Reopening the mic on it.`);
+      mic!.emit('error', new Error(`Default microphone changed to "${current}"`));
+    }, 4000);
+  }
+
+  private stopDefaultInputWatcher(): void {
+    if (this._defaultInputWatcherInterval) {
+      clearInterval(this._defaultInputWatcherInterval);
+      this._defaultInputWatcherInterval = null;
+    }
+    this._lastObservedDefaultInputId = '';
   }
 
   // ── ScreenCaptureKit re-probe (macOS, 2026-09-11) ─────────────────────────
@@ -5784,9 +7288,14 @@ export class AppState {
   public stopDefaultOutputWatcherForShutdown(): void {
     this.stopDefaultOutputWatcher();
     this.stopSckReprobeWatcher();
+    this.stopDefaultInputWatcher();
   }
 
-  private async handleDefaultOutputChanged(currentId?: string): Promise<void> {
+  /**
+   * @param bindToDeviceId set by the Windows output-route-mismatch watcher: bind
+   *   the rebuilt capture to this endpoint instead of following the default.
+   */
+  private async handleDefaultOutputChanged(currentId?: string, bindToDeviceId?: string): Promise<void> {
     const meetingGeneration = this._meetingGeneration;
     const isCurrentMeeting = () => this.isMeetingActive && this._meetingGeneration === meetingGeneration;
     if (this._isQuitting) return;
@@ -5831,7 +7340,7 @@ export class AppState {
       // property-listener lock.
       await oldCapture?.destroy();
 
-      const screenCapability = await resolveMacScreenCaptureCapability('default output route change');
+      const screenCapability = await resolveMacSystemAudioCapability('default output route change');
       if (this._isQuitting) return;
       if (!isCurrentMeeting()) {
         return;
@@ -5876,20 +7385,24 @@ export class AppState {
       // Pass undefined (not the new device id) so CoreAudio picks up the new
       // default at construction time. This is intentional: binding to a
       // stable id would defeat the whole point of "follow the user's route".
-      const fresh = new SystemAudioCapture(undefined);
+      // The one exception is a Windows route-mismatch re-target, which names
+      // the endpoint the meeting is actually playing on.
+      const fresh = new SystemAudioCapture(bindToDeviceId);
       this.systemAudioCapture = fresh;
-      this.wireSystemCapture(fresh, '(RouteChanged)');
+      this.wireSystemCapture(fresh, bindToDeviceId ? '(RouteMismatch)' : '(RouteChanged)');
       fresh.start();
       // Tell the renderer what's happening so any "interviewer went silent"
       // banners can clear once chunks resume.
       this.broadcastDeviceSelection({
         kind: 'output',
         requested: null,
-        actual: 'default',
+        actual: bindToDeviceId ?? 'default',
         fellBack: false,
-        reason: 'output-route-changed',
+        reason: bindToDeviceId ? 'output-route-mismatch' : 'output-route-changed',
       });
-      console.log('[DefaultOutputWatcher] CoreAudio Tap rebound to new default output.');
+      console.log(bindToDeviceId
+        ? '[OutputRouteMismatch] System audio re-targeted to the endpoint the meeting is playing on.'
+        : '[DefaultOutputWatcher] CoreAudio Tap rebound to new default output.');
       this._routeChangeRebuildFailures = 0;
     } catch (err) {
       // F2 (code-review 2026-08-14): the observation was committed BEFORE the
@@ -5930,6 +7443,13 @@ export class AppState {
   private _micRecoveryTimer: NodeJS.Timeout | null = null;
   /** Last input device id passed to reconfigureAudio; used by mic recovery. */
   private _lastRequestedInputDeviceId: string | undefined = undefined;
+  /**
+   * The devices the current meeting asked for (startMeeting's metadata.audio).
+   * A meeting started with Ambient AI Chat on builds no captures; when
+   * Settings › Audio later rebuilds the pipeline mid-meeting, it opens these
+   * rather than the system defaults.
+   */
+  private _meetingAudioRequest: { inputDeviceId?: string | null; outputDeviceId?: string | null } | null = null;
 
   private setupMicRecoveryHandler(): void {
     if (!this.microphoneCapture) return;
@@ -6072,9 +7592,10 @@ export class AppState {
             // was being transcribed but no banner ever showed. Meeting-generation
             // check mirrors isRecoveryCurrentMeeting() in the system-side handler.
             if (this._micRecoveryAttempts >= 3 && isMicRecoveryCurrentMeeting()) {
+              console.error(`[MicRecovery] Microphone capture gave up after 3 attempts. Last error: ${recoveryErr?.message || err.message}`);
               this.sendAudioCaptureFailed({
                 channel: 'mic',
-                message: `Microphone capture gave up after 3 attempts. Last error: ${recoveryErr?.message || err.message}`,
+                message: MIC_GAVE_UP_MESSAGE,
                 attempt: this._micRecoveryAttempts,
                 maxAttempts: 3,
                 terminal: true,
@@ -6107,12 +7628,16 @@ export class AppState {
             systemCapturePausedByMicRecovery.start();
           } catch (restartErr) {
             console.error('[MicRecovery] Failed to restart system audio after mic recovery pause:', restartErr);
+            // Nothing retries it: the overlay hides non-terminal, non-stuck
+            // reports, so this one never reached the user while the
+            // interviewer went untranscribed. Terminal; the raw error is logged above.
             this.sendAudioCaptureFailed({
               channel: 'system',
-              message: `System audio failed to restart after microphone recovery: ${(restartErr as Error)?.message || 'unknown error'}`,
+              message: SYSTEM_AUDIO_GAVE_UP_MESSAGE,
               attempt: 0,
               maxAttempts: 0,
-              terminal: false,
+              terminal: true,
+              stuck: false,
             });
           }
         }
@@ -6272,7 +7797,7 @@ export class AppState {
     // test. The renderer renders the system-level bar greyed-out + a
     // permission-denied notice if the screen capture probe couldn't start.
     try {
-      const screenCapability = await resolveMacScreenCaptureCapability('audio test');
+      const screenCapability = await resolveMacSystemAudioCapability('audio test');
       // UX4 hardening: bail if a stopAudioTest fired during the await.
       // Constructing+starting a SystemAudioCapture after stop would orphan
       // the capture with no shutdown path.
@@ -6425,7 +7950,8 @@ export class AppState {
       console.error(`[Main] ${context}: mic channel failed to start:`, err);
       this.sendAudioCaptureFailed({
         channel: 'mic',
-        message: `Microphone failed to start (${(err as Error)?.message || 'unknown error'}). The meeting continues with system audio only.`,
+        // The cause is in the log line above.
+        message: 'Microphone failed to start. The meeting continues with system audio only.',
         attempt: 0,
         maxAttempts: 0,
         terminal: true,
@@ -6440,12 +7966,20 @@ export class AppState {
       console.error(`[Main] ${context}: system channel failed to start:`, err);
       this.sendAudioCaptureFailed({
         channel: 'system',
-        message: `System audio failed to start (${(err as Error)?.message || 'unknown error'}). The meeting continues with microphone only.`,
+        // The cause is in the log line above.
+        message: 'System audio failed to start. The meeting continues with microphone only.',
         attempt: 0,
         maxAttempts: 0,
         terminal: true,
         stuck: false,
       });
+    }
+    // Every start of a meeting's captures comes through here, so this is where
+    // a meeting begun without audio (Ambient AI Chat) becomes one with it: only
+    // when a capture actually started, or the overlay would say it is listening
+    // to nothing.
+    if (this.isMeetingActive && ((started.mic && this.microphoneCapture) || (started.system && this.systemAudioCapture))) {
+      this.setMeetingWithoutAudio(false);
     }
     return started;
   }
@@ -6484,6 +8018,9 @@ export class AppState {
 
   private async startMeetingTransition(metadata?: any): Promise<void> {
     console.log('[Main] Starting Meeting...', metadata);
+    this._meetingAudioRequest = metadata?.audio
+      ? { inputDeviceId: metadata.audio.inputDeviceId, outputDeviceId: metadata.audio.outputDeviceId }
+      : null;
     this.simpleAutoAnswer.onMeetingStart();
 
     // If a previous endMeeting() is still draining STT in the background, wait
@@ -6498,6 +8035,20 @@ export class AppState {
         // teardown already logs; safe to swallow here
       }
       this._pendingTeardown = null;
+    }
+
+    // Resume (2026-11-02, services/meeting/meetingResume.ts): this meeting
+    // continues a saved one under its id. Read after the teardown above, so a
+    // meeting stopped a moment ago is already saved.
+    const resumeId = typeof metadata?.resumeMeetingId === 'string' && metadata.resumeMeetingId ? metadata.resumeMeetingId as string : null;
+    let resumeBase: ResumeBase | null = null;
+    if (resumeId) {
+      resumeBase = this.intelligenceManager.loadResumeBase(resumeId);
+      if (!resumeBase) {
+        const err = new Error('That meeting could not be found.') as Error & { code?: string };
+        err.code = 'resume-not-found';
+        throw err;
+      }
     }
 
     // PR #173: Reset audio recovery state for fresh session
@@ -6533,13 +8084,14 @@ export class AppState {
       }
 
       // Check Screen Recording permission required for system audio capture
-      // (CoreAudio Global Process Tap + ScreenCaptureKit both need this).
+      // (ScreenCaptureKit needs this; the macOS 14.2+ Core Audio tap does not, and
+      // resolveMacSystemAudioCapability skips the gate there).
       // NOTE: The 'not-determined' TCC dialog is triggered once at app startup
       // (in initializeApp) so it never pops up mid-meeting here. We only act on
       // explicit 'denied' — in that case warn the user but let the meeting continue
       // with microphone-only transcription.
       if (process.platform === 'darwin') {
-        const screenCapability = await resolveMacScreenCaptureCapability('meeting start');
+        const screenCapability = await resolveMacSystemAudioCapability('meeting start');
         console.log(`[Main] macOS screen recording permission status: ${screenCapability.status}; capturable=${screenCapability.capturable}; sources=${screenCapability.sourceCount}`);
         if (screenCapability.effectiveDenied) {
           // Permission was explicitly denied — warn the user via the UI but do NOT
@@ -6551,6 +8103,18 @@ export class AppState {
           this.sendSystemAudioPermissionDenied(message, screenCapability.titleKey ?? permissionTitleKey('screen-recording-denied'));
           // NOTE: Do NOT call shell.openExternal() here — it hijacks focus on every meeting
           // start. The UI banner (system-audio-permission-denied IPC event) handles this.
+        } else if (
+          systemAudioGrant('darwin', process.getSystemVersion()) === 'system-audio-recording'
+          && systemAudioRecordingBlocked(readSystemAudioRecordingPermission(), screenCapability.status)
+        ) {
+          // The tap still starts (the grant can be given at any time, and a
+          // wrong read must not cost the user their audio); the banner explains
+          // the silence that follows.
+          console.warn('[Main] System Audio Recording is denied and Screen Recording is not granted: the tap will be silent.');
+          this.sendSystemAudioPermissionDenied(
+            formatPermissionMessage('mac-system-audio-recording-denied'),
+            permissionTitleKey('mac-system-audio-recording-denied'),
+          );
         }
         // 'not-determined': Handled at startup. SCK/CoreAudio will trigger the TCC
         // dialog itself when it first attempts to access screen content.
@@ -6563,6 +8127,16 @@ export class AppState {
     // the reset bounds.)
     this.windowHelper.resetOverlayPosition();
 
+    // The overlay or the notepad (Settings › Overlay's switcher,
+    // utils/meetingSurface.ts). A notepad meeting is in overlay mode with the
+    // overlay hidden, and the notepad opens below once the page is this meeting's.
+    let startPlan = planMeetingStart(DEFAULT_MEETING_SURFACE, false);
+    // A resumed meeting opens what it was taken on, whatever the switcher says now.
+    try { startPlan = planMeetingStart(resumeBase ? resumeBase.surface : SettingsManager.getInstance().get('meetingSurface'), this.notesWindowHelper.wasLeftOpen()); } catch { /* the overlay, as always */ }
+    // Kept for the launcher's "Meeting ongoing" (resumeMeetingSurface): a
+    // switch in Settings mid-meeting does not move this meeting.
+    this.meetingSurface = startPlan.overlayHidden ? 'notepad' : 'overlay';
+
     // ─── WINDOW SWAP BEFORE STATE BROADCAST ───────────────────────────────
     // Switch to the overlay BEFORE flipping `isMeetingActive` to true. If we
     // broadcast meeting-state-changed:{isActive:true} while the launcher is
@@ -6570,22 +8144,101 @@ export class AppState {
     // before the renderer's follow-up setWindowMode('overlay') hides it —
     // visible as a flash. Switching first means the launcher hides before
     // the state event arrives, so the user only ever sees the overlay.
-    this.windowHelper.setWindowMode('overlay');
+    this.windowHelper.setWindowMode('overlay', undefined, { hidden: startPlan.overlayHidden });
 
     const meetingGeneration = ++this._meetingGeneration;
     this.isMeetingActive = true;
     this.autoAnswerUsage.meetingStarted();
+    try { this.trainingUploader().meetingStarted(); } catch { /* sharing is never a blocker */ }
+    // Auto Answer switched on from before it became Pro-or-sharing (2026-11-13),
+    // or a licence that has since lapsed: it stays paused (isAutoAnswerActive
+    // is false) and the overlay asks once, at the start of this meeting, to
+    // share or upgrade. Nothing is uploaded unless the user agrees.
+    try {
+      if (this._autoAnswerEnabled && !this.getAutoAnswerAccess().allowed) {
+        setTimeout(() => this._broadcastToAllWindows('auto-answer:access-required', { reason: 'meeting_start' }), 1500);
+      }
+    } catch { /* a prompt, never a blocker */ }
+    // A Pro mode switched off, or the résumé the trial's end removed, while
+    // nothing was on screen to say so (services/proStandDownNotice.ts): the
+    // overlay says it at the start of every meeting until it is closed.
+    // Pro back in the meantime (a pack's included): forgotten instead.
+    try {
+      const { readProStandDownNotice, clearProStandDownNotice } = require('./services/proStandDownNotice') as typeof import('./services/proStandDownNotice');
+      const { isProOrTrialActive } = require('./services/proAccess') as typeof import('./services/proAccess');
+      const sm = SettingsManager.getInstance();
+      const notice = readProStandDownNotice(sm);
+      if (notice && isProOrTrialActive()) {
+        clearProStandDownNotice(sm);
+        // An overlay already holding it takes it down too.
+        this._broadcastToAllWindows('pro:stand-down-notice', null);
+      } else if (notice) setTimeout(() => this._broadcastToAllWindows('pro:stand-down-notice', notice), 1500);
+    } catch { /* a notice, never a blocker */ }
+    // Load the Auto Answer decider before the first question, so that decision
+    // is not the one waiting on a ~0.5 s model load (no-op when off or absent).
+    try { if (this.isAutoAnswerActive()) this.autoAnswerDecider().warmUp(); } catch { /* optional */ }
+    // A Pro pack is sold as meeting hours: report this meeting's time, whatever
+    // transcribes it (services/packs/PackMeetingClock.ts). No-op without a
+    // Natively API key, and one request per meeting for a key that is not a pack.
+    try { this.packMeetingClock().meetingStarted(); } catch (e) { console.warn('[Main] pack clock not started:', (e as Error)?.message); }
     // The user's name as a transcription hint, before any STT connects (sttContextTerms.ts).
     try { setSttContextTerms(nameTerms(this.currentUserName())); } catch { /* a hint, never a blocker */ }
-    try { require('./services/FunnelTelemetry').funnelTelemetry.meetingStarted(this.intelligenceManager.getAnswerCount()); } catch { /* analytics never blocks a meeting */ }
+    // The user's dictionary (Settings > Audio) beside it, for every provider with a vocabulary input.
+    try { setSttDictionaryTerms(getUserDictionary()); } catch { /* a hint, never a blocker */ }
+    // The transcript goes to disk as it grows, so a quit or crash mid-meeting
+    // is recovered at the next launch (services/meeting/LiveMeetingJournal.ts).
+    try { this.intelligenceManager.beginLiveMeeting(undefined, { surface: this.meetingSurface, resume: resumeBase }); } catch (e) { console.warn('[Main] live meeting journal unavailable:', (e as Error)?.message); }
+    // The notes window's page belongs to this meeting now; someone who keeps
+    // the window open gets it back, without it taking focus. A resume keeps
+    // the meeting's notes on the page.
+    try {
+      this.liveNotes.meetingStarted(resumeBase ? { meetingId: resumeBase.meetingId, text: resumeBase.userNotes ?? '' } : undefined);
+      this.notesWindowHelper.reopenForMeeting(startPlan.openNotes);
+    } catch (e) { console.warn('[Main] notes window not reopened:', (e as Error)?.message); }
+    this.transcriptionPause.setPaused(false);
+    this.audioLevelMeter.reset();
+    this.meetingAutoStop.start({ ambientChat: this._ambientChatEnabled, undetectable: this.isUndetectable });
+    // A "meeting detected" offer still up (panel, notification, countdown) is answered.
+    try { require('./services/meetingDetection/wireMeetingDetection').getMeetingOffers()?.clear('meeting started'); } catch { /* nothing offered */ }
+    // A dictation still recording lets go of the microphone: the meeting owns it now.
+    try { require('./services/dictation/wireDictation').cancelDictation(); } catch { /* no dictation */ }
+    // Gap recovery for cloud transcription; a local model has no connection to lose.
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const provider = CredentialsManager.getInstance().getSttProvider();
+      if (provider !== 'none' && !LOCAL_STT_PROVIDERS.has(provider)) this.sttGap.startMeeting();
+      else this.sttGap.endMeeting();
+    } catch { /* recovery is extra; the meeting runs without it */ }
+    // What it opened on, and whether the notepad is up from the start (a notepad
+    // meeting, or the user left it open), for the notepad's demand (2026-11-01).
+    try { require('./services/FunnelTelemetry').funnelTelemetry.meetingStarted(this.intelligenceManager.getAnswerCount(), this.meetingSurface, startPlan.openNotes || this.notesWindowHelper.isVisible(), !!resumeBase); } catch { /* analytics never blocks a meeting */ }
+    // No AI set up: the free trial starts by itself. Below the funnel line on
+    // purpose, so `meeting_started.ai` still says what the meeting began with.
+    // Fire and forget: the overlay is told when it starts or cannot.
+    try { this.autoStartTrialForMeeting?.(); } catch { /* a trial never blocks a meeting */ }
     this.broadcastMeetingState()
-    if (metadata) {
+    if (resumeBase) {
+      // The saved meeting's title and calendar link: already linked, so no
+      // new link and no "last time" lookup (it would find this very meeting).
+      this.intelligenceManager.setMeetingMetadata({
+        ...resumeMetadata(resumeBase, isDefaultMeetingTitle),
+        resumedFrom: resumeBase.meetingId,
+        // Retention "never" still holds for the new part (MeetingPersistence.mustNotPersist).
+        ...(metadata?.doNotPersist === true ? { doNotPersist: true } : {}),
+      });
+    } else if (metadata) {
       this.intelligenceManager.setMeetingMetadata(metadata);
       // Which calendar event this is (title, attendees, 1:1 speaker names,
       // follow-up recipients). Decides at once from the cached list; never
       // delays the start. See services/calendar/SessionCalendarLinker.ts.
       linkSessionToCalendar(metadata, () => this.isMeetingActive);
+      // "Last time" for a recurring meeting: looked up after the start, never
+      // delaying it (services/assist/AssistService.noteMeetingStarted).
+      try { getAssistService()?.noteMeetingStarted(metadata, () => this.isMeetingActive && this._meetingGeneration === meetingGeneration); } catch { /* a recap never blocks a start */ }
     }
+    // Zoom / Teams read-only signals: who speaks, the meeting ID, mute, a shared screen.
+    // A resume's metadata is the session's own (set above), not the start request.
+    this.startDesktopCallSpeakers(resumeBase ? null : (metadata ?? null), meetingGeneration);
     // Every meeting gets its own conversation history, whether or not a mode
     // is active (the dynamic-action session id below exists only WITH a mode,
     // and without one every meeting shared one history — 2026-09-24).
@@ -6631,8 +8284,10 @@ export class AppState {
       });
     } catch { /* non-fatal */ }
 
-    // Emit session reset to clear UI state immediately
-    this.sendToWindow(this.getWindowHelper().getOverlayWindow(), 'session-reset');
+    // Emit session reset to clear UI state immediately. A resume hands the
+    // overlay the saved meeting's answers, so its chat carries on where it
+    // stopped (meetingResume.resumedChatFrom; renderer src/lib/resumedChat.mjs).
+    this.sendToWindow(this.getWindowHelper().getOverlayWindow(), 'session-reset', resumeBase ? { resumedChat: resumedChatFrom(resumeBase.usage) } : undefined);
     this.sendToWindow(this.getWindowHelper().getLauncherWindow(), 'session-reset');
 
     // LOCAL-MODEL WARMUP: if the active model is a local Ollama model, warm + pin
@@ -6709,10 +8364,23 @@ export class AppState {
           // meeting starts without it.
           console.warn('[Main] Meeting starting WITHOUT audio capture — Ambient AI Chat is ON (Settings > General). Transcript, summary and usage will be empty for this meeting.');
         }
+        this.setMeetingWithoutAudio(this._ambientChatEnabled);
         if (!this._ambientChatEnabled) {
+          // Voice labels follow Settings › Audio as it is NOW, not as it was
+          // when these (reused) providers were built (applyVoiceLabels). FIRST,
+          // before anything below can start a stream: the meeting is already
+          // active, so reconfigureAudio() starts the channels itself, and a
+          // label change on a live stream restarts it and can lose the
+          // meeting's opening words. A provider that does not exist yet gets
+          // the setting when it is built.
+          this.applyVoiceLabels(this.googleSTT, 'interviewer');
+          this.applyVoiceLabels(this.googleSTT_User, 'user');
+
           // Check for audio configuration preference
           if (metadata?.audio) {
-            await this.reconfigureAudio(metadata.audio.inputDeviceId, metadata.audio.outputDeviceId);
+            // Follow the meeting app's microphone when the setting is on and no device is pinned (no-op otherwise).
+            const followedInput = this.followedInputDeviceId(metadata.audio.inputDeviceId);
+            await this.reconfigureAudio(followedInput, metadata.audio.outputDeviceId);
             if (!isCurrentMeeting()) {
               abortStaleAudioInit();
               return;
@@ -6764,6 +8432,8 @@ export class AppState {
         // export.
         this.startDefaultOutputWatcher();
         this.startSckReprobeWatcher();
+        this.startDefaultInputWatcher();
+        this.startOutputRouteMismatchWatcher();
 
         if (this._verboseLogging) {
           const requestedInput = metadata?.audio?.inputDeviceId || 'default';
@@ -6805,8 +8475,145 @@ export class AppState {
     return this._meetingLifecycle.stop(() => this.endMeetingTransition());
   }
 
+  /**
+   * The Zoom / Teams desktop call, read from the app's window while the
+   * meeting runs (services/meetingDetection/desktopCallSpeakers.ts). Read-only:
+   * nothing here presses, opens, types or focuses anything in the other app.
+   * Each read gives:
+   *   - who speaks, so the saved transcript names the other side's lines (the
+   *     same roster the Meet page fills; used at save only with "Speaker
+   *     labels" on). The session takes the call's key when no tab gave one.
+   *   - the meeting ID when the window shows it: listed as a live meeting, so
+   *     calendar linking picks the right one of overlapping events;
+   *   - the user's own name there, for "Me" when the calendar gives none;
+   *   - whether the user is muted ("Follow the meeting app's mute");
+   *   - whether someone else is sharing a screen ("Snapshot shared screens").
+   * macOS reads need the Accessibility permission, never asked for here.
+   */
+  private startDesktopCallSpeakers(metadata: any, generation: number): void {
+    this.desktopCallSpeakers?.stop();
+    this.desktopCallSpeakers = null;
+    this.screenShareContext?.stop();
+    this.screenShareContext = null;
+    liveMeetings.set(DESKTOP_CALL_LIVE_SOURCE, null);
+    const settings = SettingsManager.getInstance();
+    meetingMuteSync.setEnabled(settings.get('followMeetingMute') ?? true);
+    meetingMuteSync.setMeetingActive(true);
+    if (this._ambientChatEnabled) return;
+    const current = () => generation === this._meetingGeneration && this.isMeetingActive;
+    // The session's metadata, made on first use: a meeting started without any
+    // (the "Start Natively?" notification passes none) still keeps what the
+    // window shows and the shared screens in its saved notes.
+    const liveMeta = (): any => {
+      if (metadata && typeof metadata === 'object') return metadata;
+      const existing = this.intelligenceManager.liveMeetingMetadata();
+      if (existing && typeof existing === 'object') return (metadata = existing);
+      metadata = {};
+      this.intelligenceManager.setMeetingMetadata(metadata);
+      return metadata;
+    };
+    try {
+      const userData = app.getPath('userData');
+      clearScreenShareFrames(userData);
+      this.screenShareContext = new ScreenShareContext({
+        // Off while Undetectable is on: automatic capture can bring up the OS's
+        // own capture notices (macOS's recording prompts, a capture border on
+        // Windows), which Undetectable must never risk.
+        enabled: () => SettingsManager.getInstance().get('screenShareSnapshots') === true && !nativePromptsBlocked(() => this.isUndetectable),
+        capture: (title) => captureShareFrame(title, userData),
+        describe: async (imagePath, hint) => {
+          const { transcribeScreenForMemory } = require('./services/screen/screenTranscription');
+          // Automatic frames stay off the user's Codex / Antigravity quota.
+          return transcribeScreenForMemory([imagePath], hint, { allowOAuthRecord: false });
+        },
+        remove: (file) => fs.rm(file, { force: true }, () => {}),
+        onEntries: (entries) => {
+          if (current()) liveMeta().sharedScreens = entries;
+        },
+      });
+    } catch (e: any) {
+      console.warn('[Main] shared-screen snapshots unavailable:', e?.message);
+    }
+    let muteSource: MuteSource | null = null;
+    const onFacts = (report: DesktopCallReport | null) => {
+      if (!current()) return;
+      if (report && (report.selfName || report.meetingKey || report.participantCount !== null)) {
+        const meta = liveMeta();
+        if (report.selfName) meta.callSelfName = report.selfName;
+        if (report.meetingKey) meta.callMeetingKey = report.meetingKey;
+        if (report.participantCount !== null) meta.callParticipantCount = report.participantCount;
+      }
+      // The app's own recording indicator, saved with the meeting (read-only).
+      if (report && report.recording !== null) liveMeta().callRecording = report.recording;
+      // The meeting the window names, as a live meeting: SessionCalendarLinker
+      // links the event whose link is this one, whatever else overlaps it.
+      liveMeetings.set(DESKTOP_CALL_LIVE_SOURCE, report?.meetingKey ? [{
+        key: report.meetingKey,
+        provider: report.app,
+        via: 'app',
+        title: report.app === 'zoom' ? 'Zoom' : 'Microsoft Teams',
+        audible: true,
+        seenAt: report.at,
+        rosterKey: report.rosterKey,
+      }] : null);
+      if (report) {
+        muteSource = report.app === 'zoom' ? 'zoom-app' : 'teams-app';
+        meetingMuteSync.report(muteSource, report.selfMuted);
+      } else if (muteSource) {
+        meetingMuteSync.clear(muteSource);
+      }
+      this.screenShareContext?.update(report ? { app: report.app, share: report.share, at: report.at } : null);
+    };
+    try {
+      const native = loadNativeModule() as any;
+      const dumpDir = process.env.NATIVELY_DUMP_CALL_TREE === '1' && !app.isPackaged
+        ? path.join(app.getPath('userData'), 'call-tree-dumps')
+        : null;
+      const speakers = new DesktopCallSpeakers({
+        platform: process.platform,
+        native,
+        self: { pid: process.pid, execPath: process.execPath },
+        selfNames: () => {
+          const name = this.currentUserName();
+          return name ? [name] : [];
+        },
+        onCall: (key) => {
+          if (!current()) return;
+          const meta = liveMeta();
+          if (!meta.callKey) meta.callKey = key;
+        },
+        onFacts,
+        // Development only: records the trees a real call produces, to pin as
+        // test fixtures (they hold participants' names; never in a packaged build).
+        dump: dumpDir
+          ? (appName, platform, tree) => {
+              fs.mkdirSync(dumpDir, { recursive: true });
+              fs.writeFileSync(path.join(dumpDir, `${appName}-${platform}-${Date.now()}.json`), JSON.stringify(tree, null, 1));
+            }
+          : undefined,
+      });
+      speakers.start();
+      this.desktopCallSpeakers = speakers;
+    } catch (e: any) {
+      console.warn('[Main] desktop call reading unavailable:', e?.message);
+    }
+  }
+
+  /** Stops the desktop call reader and what hangs off it (mute, live meeting, snapshots). */
+  private stopDesktopCallSpeakers(): void {
+    this.desktopCallSpeakers?.stop();
+    this.desktopCallSpeakers = null;
+    this.screenShareContext?.stop();
+    this.screenShareContext = null;
+    liveMeetings.set(DESKTOP_CALL_LIVE_SOURCE, null);
+    meetingMuteSync.setMeetingActive(false);
+  }
+
   private async endMeetingTransition(): Promise<void> {
     cancelSessionCalendarLink();
+    // No more speaking reports once Stop is pressed; the save closes what was open.
+    // The mic is live again (no meeting-app mute outside a meeting).
+    this.stopDesktopCallSpeakers();
     // Idempotency guard: a double-click on Stop, or a Stop racing with a
     // global-shortcut reset, can deliver two endMeeting() calls within ms of
     // each other. Without this, both invocations would run the synchronous
@@ -6819,9 +8626,11 @@ export class AppState {
       await this._pendingTeardown?.catch((): void => {});
       return;
     }
+    this.setMeetingWithoutAudio(false);
 
     this.cancelAutoAnswer();
     this.autoAnswerUsage.meetingEnded();
+    this.meetingAutoStop.end();
     try { require('./services/FunnelTelemetry').funnelTelemetry.meetingEnded(this.intelligenceManager.getAnswerCount()); } catch { /* analytics never blocks a meeting */ }
     // Cover the window between here and `_pendingTeardown` assignment, during which
     // the new in-flight-audio-init await below yields the event loop.
@@ -6840,6 +8649,10 @@ export class AppState {
         properties: { modeTemplateType: am?.templateType },
       });
     } catch { /* non-fatal */ }
+    // The "Last time" recap goes with the meeting (services/assist).
+    try { getAssistService()?.noteMeetingEnded(); } catch { /* nothing showing */ }
+    // A paused meeting ends unpaused (the notepad's Pause, transcriptionPause.ts).
+    this.transcriptionPause.setPaused(false);
 
     // Reset Mouse Passthrough so the next meeting overlay starts fresh and focusable
     if (this.overlayMousePassthrough) {
@@ -6859,7 +8672,10 @@ export class AppState {
     // centerAndShowWindow pattern) — the user often stops transcription while
     // the proctored test continues, and an activating show would blur the
     // test page. Normal mode is unchanged (active show + focus).
-    this.windowHelper.setWindowMode('launcher', this.isUndetectable ? true : undefined);
+    //
+    // The notepad open at Stop (2026-10-31): its notes are written now, so it
+    // stays in front and the launcher waits until it is closed (onClosedByUser).
+    this.windowHelper.setWindowMode('launcher', this.isUndetectable ? true : undefined, { hidden: this.notesWindowHelper.isVisible() });
 
     // ─── CLEAR THE OVERLAY TREE WHILE IT IS HIDDEN ─────────────────────────
     // The overlay BrowserWindow is PERSISTENT — created once with show:false
@@ -6887,6 +8703,9 @@ export class AppState {
     // for the cold-start / crash-recovery path where endMeeting never ran; on
     // the normal Stop→Start path it is now a no-op (state already clean).
     this.sendToWindow(this.getWindowHelper().getOverlayWindow(), 'session-reset');
+    // The overlay drops this meeting's audio warnings as it ends; nothing armed
+    // for them may clear a warning in the next one.
+    this._captureRecovery.reset();
 
     // ─── UX STATE FLIP — SYNCHRONOUS ───────────────────────────────────────
     // Now flip the UX-facing meeting flag and broadcast. The launcher's
@@ -6895,6 +8714,8 @@ export class AppState {
     this.isMeetingActive = false;
     this._meetingGeneration++;
     this._isDraining = true;
+    this.sttGap.endMeeting();
+    try { void this.packMeetingClock().meetingEnded(); } catch (e) { console.warn('[Main] pack clock not stopped:', (e as Error)?.message); }
     this.broadcastMeetingState();
 
     // ─── ABORT + AWAIT IN-FLIGHT AUDIO INIT (before any capture teardown) ───
@@ -6965,11 +8786,23 @@ export class AppState {
     // there's no active capture to rebind.
     this.stopDefaultOutputWatcher();
     this.stopSckReprobeWatcher();
+    this.stopDefaultInputWatcher();
 
     // Tell STT to mark the audio stream as ended; trailing finals will arrive
     // over the next ~150ms while we're already returning to the renderer.
     this.googleSTT?.finalize?.();
     this.googleSTT_User?.finalize?.();
+    // Natively Pro: the server asks its provider for the last finals now
+    // (a sentence spoken just before Stop was otherwise lost whole).
+    for (const s of [this.googleSTT, this.googleSTT_User]) if (s instanceof NativelyProSTT) s.finish();
+    // A failover stand-in carrying a channel (audio/sttFailover.ts) gets the
+    // same: told the audio is over, and waited for (bounded, per provider)
+    // before the providers stop and the transcript is saved. Resolves at once
+    // when no stand-in runs, so a normal Stop saves as promptly as before.
+    const standInDrain = Promise.all([
+      this._sttFailover.system?.drain(),
+      this._sttFailover.mic?.drain(),
+    ]).then((): void => undefined, (): void => undefined);
 
     // ─── BACKGROUND: STT drain + meeting save + RAG embed ────────────────
     // Note: `isMeetingActive` was already flipped to false synchronously above
@@ -7013,6 +8846,16 @@ export class AppState {
         // 1. Grace window for STT trailing finals (Google/Soniox/Deepgram all
         //    reply to finalize() within 100–200ms). 250ms is conservative.
         await new Promise(resolve => setTimeout(resolve, 250));
+        // 1a. A REST provider (Groq: ~10 s chunks, issue #698) answers only
+        //     after its upload: wait for one in flight or queued, up to 5 s.
+        //     Natively Pro waits for the server's `finished` (finish() above;
+        //     it gives up by itself after NATIVELY_FINISH_WAIT_MS).
+        const restStts = [this.googleSTT, this.googleSTT_User].filter((s): s is RestSTT | NativelyProSTT => s instanceof RestSTT || s instanceof NativelyProSTT);
+        for (const deadline = Date.now() + 5_000; Date.now() < deadline && restStts.some((s) => s.hasPendingWork());) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        // 1b. A stand-in's last words (no wait when none was running).
+        await standInDrain;
 
         // 2. Tear down STT sockets now that finals have arrived.
         this.googleSTT?.stop();
@@ -7022,6 +8865,10 @@ export class AppState {
         //    intelligenceManager.stopMeeting itself runs LLM in background.
         const stopResult = await this.intelligenceManager.stopMeeting();
         const meetingId = stopResult?.meetingId ?? null;
+        // The notes window says its notes are going into the meeting notes.
+        try { this.liveNotes.meetingEnded(meetingId); } catch { /* the window keeps its text */ }
+        // The first-run guide's step 5 opens exactly this meeting (services/firstRunGuideStore.ts).
+        try { applyGuideEvent({ type: 'meeting_saved', meetingId }); } catch (e) { console.warn('[Main] guide not told about the saved meeting:', (e as Error)?.message); }
 
         // 5. RAG cleanup — same logic as before, just inside the BG IIFE.
         if (meetingId) {
@@ -7112,7 +8959,18 @@ export class AppState {
   }
 
   private setupIntelligenceEvents(): void {
-    const mainWindow = this.getMainWindow.bind(this)
+    // Where answers go: the OVERLAY, in every window mode (2026-11-06). Only the
+    // overlay's interface (NativelyInterface) listens on any channel below.
+    // They followed getMainWindow(), which is the launcher whenever the window
+    // mode is 'launcher' — so a What to answer pressed then (from the phone,
+    // or the overlay's own key handler) showed "Thinking" in the overlay and
+    // the answer went to the launcher, which drops it: the card never filled.
+    // A meeting's start resets the overlay (session-reset), so an answer left
+    // in it while it was hidden never carries into the next meeting.
+    const answerWindow = (): BrowserWindow | null => {
+      const overlay = this.windowHelper.getOverlayWindow();
+      return overlay && !overlay.isDestroyed() ? overlay : this.getMainWindow();
+    }
 
     // Sprint 9: time-batched IPC token sends.
     //
@@ -7153,7 +9011,7 @@ export class AppState {
       // done the work the queued one was going to do, so the next queueBatch
       // must be able to arm a fresh immediate rather than be dropped.
       batchFlushScheduled = false;
-      const win = mainWindow();
+      const win = answerWindow();
       if (!win) { tokenBatches.clear(); return; }
       for (const [kind, items] of tokenBatches.entries()) {
         if (items.length > 0) {
@@ -7182,6 +9040,11 @@ export class AppState {
     // answer, trailing tokens) — the latter would clobber the just-finalized
     // row with appended text from a pending setImmediate batch.
     const flushBatchesBeforeFinal = flushBatchesNow;
+
+    // The paired phone gets every answer the overlay gets, streamed as it is
+    // written: Auto Answer, the buttons, coaching cards, corrected code.
+    // Before, only the button IPC handlers published, once finished.
+    wireLiveAnswersToPhone(this.intelligenceManager, () => PhoneMirrorService.getInstance())
 
     // Forward intelligence events to renderer
     this.intelligenceManager.on('assist_update', (insight: string) => {
@@ -7228,7 +9091,7 @@ export class AppState {
       // (fallback paths, code-hint, brainstorm) that don't compute it.
       flushBatchesBeforeFinal();
       this.autoAnswerUsage.answerShown();
-      const win = mainWindow()
+      const win = answerWindow()
       // emittedAt (2026-07-31): WTA supersession is generation-relative only —
       // a slow generation stays "current" through any number of manual turns
       // and mode switches, so a minutes-old answer appeared with no marker of
@@ -7251,23 +9114,25 @@ export class AppState {
     // coding scaffold ended with no final answer (superseded/declined/errored).
     // Tell the renderer to drop the open scaffold row. Flush pending token
     // batches first so a late scaffold batch can't re-mount the row afterwards.
-    this.intelligenceManager.on('suggested_answer_discard', (reason: string) => {
+    // The generation id rides along so the overlay ignores a late discard from
+    // a replaced run instead of clearing the newer answer (F-CTX-09, 2026-11-13).
+    this.intelligenceManager.on('suggested_answer_discard', (reason: string, generationId?: number) => {
       this.autoAnswerUsage.stopAwaitingAnswer();
       flushBatchesBeforeFinal();
-      const win = mainWindow()
-      this.sendToWindow(win, 'intelligence-suggested-answer-discard', { reason })
+      const win = answerWindow()
+      this.sendToWindow(win, 'intelligence-suggested-answer-discard', { reason, ...(typeof generationId === 'number' ? { generationId } : {}) })
     })
 
     // Verified code execution (background): a ✓ badge when the shown code passed
     // its executed test cases, and a NEW corrected message when it failed and a
     // re-verified fix was produced. Both arrive AFTER the answer was shown.
     this.intelligenceManager.on('code_verified', (info: { question: string; passed: number; total: number; language: string }) => {
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-code-verified', info)
     })
     this.intelligenceManager.on('code_correction', (info: { question: string; answer: string; note: string; reVerified: boolean }) => {
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-code-correction', info)
     })
 
@@ -7279,7 +9144,7 @@ export class AppState {
       // Sprint 9: flush any pending batched tokens first so the renderer
       // sees them before the coaching card swap.
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-negotiation-coaching', { payload })
     })
 
@@ -7290,14 +9155,14 @@ export class AppState {
 
     this.intelligenceManager.on('refined_answer', (answer: string, intent: string) => {
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-refined-answer', { answer, intent })
 
     })
 
     this.intelligenceManager.on('recap', (summary: string) => {
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-recap', { summary })
     })
 
@@ -7308,7 +9173,7 @@ export class AppState {
 
     this.intelligenceManager.on('clarify', (clarification: string) => {
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-clarify', { clarification })
     })
 
@@ -7319,7 +9184,7 @@ export class AppState {
 
     this.intelligenceManager.on('follow_up_questions_update', (questions: string) => {
       flushBatchesBeforeFinal();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-follow-up-questions-update', { questions })
     })
 
@@ -7328,22 +9193,49 @@ export class AppState {
       queueBatch('follow_up_questions', { token });
     })
 
+    // The live helpers (What did I miss?, Define, Sound smart) are shown in
+    // the row of the action they read like: Recap's card or Clarify's line
+    // (llm/liveHelpers.ts liveHelperDisplayKind). Same batching, same finals.
+    this.intelligenceManager.on('live_helper_token', (token: string, action: LiveHelperAction) => {
+      queueBatch(liveHelperDisplayKind(action), { token });
+    })
+
+    this.intelligenceManager.on('live_helper', (text: string, action: LiveHelperAction) => {
+      flushBatchesBeforeFinal();
+      const win = answerWindow()
+      if (liveHelperDisplayKind(action) === 'clarify') this.sendToWindow(win, 'intelligence-clarify', { clarification: text })
+      else this.sendToWindow(win, 'intelligence-recap', { summary: text })
+    })
+
+    // The user's own buttons (llm/customButtons.ts) are shown in Recap's card,
+    // like Define and What did I miss?.
+    this.intelligenceManager.on('custom_button_token', (token: string) => {
+      queueBatch('recap', { token });
+    })
+
+    this.intelligenceManager.on('custom_button', (text: string) => {
+      flushBatchesBeforeFinal();
+      this.sendToWindow(answerWindow(), 'intelligence-recap', { summary: text })
+    })
+
     this.intelligenceManager.on('manual_answer_started', () => {
-      // The hotkey/click commits whatever Auto Answer was offering — and,
-      // inside the feedback window, says the automatic answer missed.
+      // MODE 5 (submit-manual-question): an answer to a question the caller
+      // supplies, not to the speech heard. Inside the feedback window it says
+      // the automatic answer missed; Auto Answer keeps what it heard (unlike
+      // onManualWhatToAnswer). No renderer calls it today.
       this.simpleAutoAnswer.onManualAnswerStarted();
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-manual-started')
     })
 
     this.intelligenceManager.on('manual_answer_result', (answer: string, question: string) => {
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-manual-result', { answer, question })
 
     })
 
     this.intelligenceManager.on('mode_changed', (mode: string) => {
-      const win = mainWindow()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-mode-changed', { mode })
       // A candidate parked because the engine was busy may now dispatch.
       if (mode === 'idle') this.simpleAutoAnswer.onEngineIdle()
@@ -7351,7 +9243,11 @@ export class AppState {
 
     this.intelligenceManager.on('error', (error: Error, mode: string) => {
       console.error(`[IntelligenceManager] Error in ${mode}:`, error)
-      const win = mainWindow()
+      // Words that arrived before the failure go first, as for a final answer.
+      // Sent after it, they opened a new row under the failure line that
+      // nothing ever closed.
+      flushBatchesBeforeFinal()
+      const win = answerWindow()
       this.sendToWindow(win, 'intelligence-error', { error: error.message, mode })
     })
   }
@@ -7400,6 +9296,39 @@ export class AppState {
     return verdict;
   }
 
+  // The notepad's mic picker (2026-10-20): each switch rebuilds the native
+  // mic capture (CoreAudio on macOS, WASAPI on Windows), so they run one at a
+  // time, as reconfigureSttProvider's do.
+  private _inputSwitchChain: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Switch the running meeting's microphone (the notepad's transcript panel).
+   * Outside a meeting nothing runs: the next meeting reads the same saved
+   * choice. The output side keeps its current device.
+   */
+  public switchMeetingInputDevice(deviceId: string | null): Promise<boolean> {
+    if (deviceId !== null && (typeof deviceId !== 'string' || !deviceId || deviceId.length > 512 || isInternalCaptureDevice(deviceId))) {
+      return Promise.resolve(false);
+    }
+    const run = async (): Promise<boolean> => {
+      if (!this.isMeetingActive) return false;
+      // An Ambient AI Chat meeting captures nothing. reconfigureAudio builds
+      // and starts both captures (and the pre-warmed speech engines), so a
+      // mic pick here began recording a meeting the user chose to keep
+      // unrecorded. The renderer has saved the choice for the next meeting,
+      // as outside one.
+      if (this._meetingWithoutAudio) {
+        console.log('[Main] Meeting mic switch skipped: this meeting runs without audio (Ambient AI Chat).');
+        return false;
+      }
+      await this.reconfigureAudio(deviceId, this._lastRequestedOutputDeviceId);
+      return true;
+    };
+    const next = this._inputSwitchChain.then(run, run);
+    this._inputSwitchChain = next.catch(() => undefined);
+    return next;
+  }
+
   public setRecognitionLanguage(key: string): void {
     console.log(`[AppState] Setting recognition language to: ${key}`);
     const { CredentialsManager } = require('./services/CredentialsManager');
@@ -7413,8 +9342,8 @@ export class AppState {
     //   ElevenLabsStreaming  language_code omitted
     //   NvidiaNimStreaming   null → the model's own multi default
     //   SonioxStreaming      no hint + enable_language_identification
-    //   LocalWhisperSTT      auto-detect (and self-normalises for Nemotron,
-    //                        which has no auto mode — see modelLanguageSupport)
+    //   LocalWhisperSTT      auto-detect (Nemotron: its own Auto prompt,
+    //                        NEMOTRON_AUTO_LANG_ID — see languageTable.ts)
     //   RestSTT              language form-field omitted
     // Collapsing here silently answered "Auto Detect" with English on all of
     // them, and — now that getSttLanguage() defaults to 'auto' — would have
@@ -7442,6 +9371,11 @@ export class AppState {
   // second AppState — duplicate IPC registrations, repeated init, death spiral.
   public static peekInstance(): AppState | null {
     return AppState.instance;
+  }
+
+  /** The notes window's text and phase (services/meeting/liveNotesSession.ts). */
+  public getLiveNotes(): LiveNotesSession {
+    return this.liveNotes;
   }
 
   // Getters and Setters
@@ -7523,29 +9457,6 @@ export class AppState {
   }
 
   // Window management methods
-  public setupOllamaIpcHandlers(): void {
-    ipcMain.handle('get-ollama-models', async () => {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2000); // 2s timeout for detection
-
-        const response = await fetch('http://localhost:11434/api/tags', {
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (response.ok) {
-          const data = await response.json();
-          // data.models is an array of objects: { name: "llama3:latest", ... }
-          return data.models.map((m: any) => m.name);
-        }
-        return [];
-      } catch (error) {
-        // console.warn("Ollama detection failed:", error);
-        return [];
-      }
-    });
-  }
 
   public createWindow(): void {
     this.windowHelper.createWindow()
@@ -7561,7 +9472,7 @@ export class AppState {
     }
   }
 
-  public toggleMainWindow(): void {
+  public toggleMainWindow(onCurrentDisplay = false): void {
     console.log(
       "Screenshots: ",
       this.screenshotHelper.getScreenshotQueue().length,
@@ -7573,8 +9484,18 @@ export class AppState {
 
     if (mode === 'launcher') {
       // In launcher mode, just physically hide/show the window
-      this.windowHelper.toggleMainWindow();
+      this.windowHelper.toggleMainWindow(onCurrentDisplay);
     } else {
+      // Restore an independently hidden overlay without collapsing its UI.
+      // Normal Cmd+B collapse/expand still belongs to the renderer, which
+      // also cancels its pending hide timer when it expands again.
+      if (onCurrentDisplay && !this.windowHelper.isVisible() && this.windowHelper.isOverlayExpanded()) {
+        this.windowHelper.toggleMainWindow(onCurrentDisplay);
+        return;
+      }
+      if (onCurrentDisplay && !this.windowHelper.isOverlayExpanded()) {
+        this.windowHelper.prepareShortcutRestore();
+      }
       // In overlay mode, send toggle-expand IPC to expand/collapse the UI
       const targetWindow = this.windowHelper.getOverlayWindow();
       this.sendToWindow(targetWindow, 'toggle-expand');
@@ -7595,6 +9516,109 @@ export class AppState {
     this.setView("queue")
   }
 
+  /**
+   * Presentation-mirror hide (#630): the same hide and restore a screenshot
+   * uses, without the capture. Restores without focus.
+   */
+  public hideWindowsForMirroring(): ScreenshotCaptureSession {
+    const session = this.createScreenshotCaptureSession('full', false);
+    this.hideWindowsForScreenshot(session);
+    return session;
+  }
+
+  public restoreWindowsAfterMirroring(session: ScreenshotCaptureSession): void {
+    this.restoreWindowsAfterScreenshot(session);
+  }
+
+  /**
+   * A window opened by itself while mirrored and was hidden again. Restore the
+   * later state (its window mode: a meeting that started mid-mirror comes back
+   * as the overlay) and keep the main window and notepad if either hide saw them.
+   */
+  public mergeMirroringHides(earlier: ScreenshotCaptureSession, later: ScreenshotCaptureSession): ScreenshotCaptureSession {
+    return {
+      ...later,
+      wasMainWindowVisible: earlier.wasMainWindowVisible || later.wasMainWindowVisible,
+      wasNotesVisible: earlier.wasNotesVisible || later.wasNotesVisible,
+      wasStealthTypingActive: earlier.wasStealthTypingActive || later.wasStealthTypingActive,
+    };
+  }
+
+  /** Whether a window hideWindowsForMirroring() would hide is on screen. */
+  public isAnyMirrorHideableWindowVisible(): boolean {
+    const shown = (win: BrowserWindow | null | undefined) => !!win && !win.isDestroyed() && win.isVisible();
+    return this.windowHelper.isVisible()
+      || shown(this.settingsWindowHelper.getSettingsWindow())
+      || shown(this.modelSelectorWindowHelper.getWindow())
+      || this.notesWindowHelper.isVisible();
+  }
+
+  /**
+   * Toggle Visibility and the tray's Show (#630). The presentation-mirror
+   * guard first restores whatever it hid (main window, notepad, Settings),
+   * through the screenshot restore; `show` runs only when the main window is
+   * still hidden after that. Running the toggle on a just-restored window
+   * would hide it again.
+   *
+   * The first press of a mirror then tells the user, in the window just
+   * shown, that the screen is mirrored and Natively is on the other display
+   * too. Without that it vanished and came back with no word on why.
+   */
+  /**
+   * Show or Hide from the phone mirror (#667): the same toggle as Toggle
+   * Visibility (Cmd+B / Ctrl+B) and the tray's Toggle Window, mirror reveal
+   * included. The phone sends the state it wants, so a repeat or a stale
+   * label does nothing (services/phoneVisibility.ts).
+   */
+  public setVisibilityFromPhone(visible: boolean, requestId?: string): void {
+    this.phoneVisibility?.request(visible, requestId);
+  }
+
+  private revealAfterMirrorHide(show: () => void): void {
+    const reveal = presentationMirrorGuard?.noteUserReveal();
+    if (!(reveal?.restored && this.windowHelper.isVisible())) show();
+    if (reveal?.firstWhileMirrored && this.windowHelper.isVisible()) {
+      this.sendMirrorNotice('shown-while-mirrored');
+    }
+  }
+
+  /**
+   * The windows the presentation-mirror guard hides and restores (#630), so
+   * the ones mirrorShowGate holds off a mirrored screen: launcher, overlay and
+   * its pill and toggle, Settings, the model selector and the notepad.
+   */
+  public isMirrorGuardedWindow(win: GateableWindow): boolean {
+    const guarded = [
+      this.windowHelper.getLauncherWindow(),
+      this.windowHelper.getOverlayWindow(),
+      this.windowHelper.getPillWindow(),
+      this.windowHelper.getToggleWindow(),
+      this.settingsWindowHelper.getSettingsWindow(),
+      this.modelSelectorWindowHelper.getWindow(),
+      this.notesWindowHelper.getWindow(),
+    ];
+    return guarded.some((w) => !!w && (w as unknown) === win);
+  }
+
+  /**
+   * The presentation-mirror notices (#630), shown by the main window:
+   *   - 'shown-after-mirror': the mirror ended and the windows the guard hid
+   *     are back. Only then: during the mirror the notice would be on the
+   *     projector too.
+   *   - 'shown-while-mirrored': the user showed Natively while mirrored, so it
+   *     is on the projector anyway; the notice says so, and how to hide it.
+   */
+  public sendMirrorNotice(kind: 'shown-after-mirror' | 'shown-while-mirrored'): void {
+    const win = this.windowHelper.getCurrentWindowMode() === 'overlay'
+      ? this.windowHelper.getOverlayWindow()
+      : this.windowHelper.getLauncherWindow();
+    if (win && !win.isDestroyed()) win.webContents.send('stealth:mirror-notice', kind);
+  }
+
+  public isScreenshotCaptureInProgress(): boolean {
+    return this.screenshotCaptureInProgress;
+  }
+
   private createScreenshotCaptureSession(
     captureKind: ScreenshotCaptureKind,
     restoreFocus: boolean
@@ -7608,6 +9632,7 @@ export class AppState {
       windowMode: this.windowHelper.getCurrentWindowMode(),
       wasSettingsVisible: !!settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.isVisible(),
       wasModelSelectorVisible: !!modelSelectorWindow && !modelSelectorWindow.isDestroyed() && modelSelectorWindow.isVisible(),
+      wasNotesVisible: this.notesWindowHelper.isVisible(),
       overlayBounds: this.windowHelper.getLastOverlayBounds(),
       overlayDisplayId: this.windowHelper.getLastOverlayDisplayId(),
       restoreWithoutFocus: process.platform === 'darwin' || !restoreFocus,
@@ -7652,19 +9677,25 @@ export class AppState {
   }
 
   private getTargetDisplayForFullScreenshot(session: ScreenshotCaptureSession): Electron.Display {
+    const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    let overlayDisplay: Electron.Display = cursorDisplay;
     if (session.windowMode === 'overlay' && session.overlayBounds) {
-      return screen.getDisplayMatching(session.overlayBounds);
+      overlayDisplay = screen.getDisplayMatching(session.overlayBounds);
+    } else {
+      overlayDisplay = this.getDisplayById(session.overlayDisplayId) ?? cursorDisplay;
     }
 
-    const lastOverlayDisplay = this.getDisplayById(session.overlayDisplayId);
-    if (lastOverlayDisplay) {
-      return lastOverlayDisplay;
-    }
-
-    return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    // Settings › Overlay › Screenshot screen. With three monitors the overlay's
+    // screen is often not the one the question is on (customer, 2026-10-29).
+    const preference = parseScreenshotDisplayPreference(SettingsManager.getInstance().get('screenshotDisplay'));
+    return resolveScreenshotDisplay(preference, screen.getAllDisplays(), overlayDisplay, cursorDisplay);
   }
 
   private hideWindowsForScreenshot(session: ScreenshotCaptureSession): void {
+    if (session.wasNotesVisible) {
+      this.notesWindowHelper.hide(false);
+    }
+
     if (session.wasModelSelectorVisible) {
       this.modelSelectorWindowHelper.hideWindow();
     }
@@ -7706,6 +9737,10 @@ export class AppState {
       }
     }
 
+    if (session.wasNotesVisible) {
+      this.notesWindowHelper.open({ activate: false });
+    }
+
     // LAST, and the ordering is forced in BOTH directions:
     //   - start() refuses on win32 unless the overlay is already visible, so it
     //     cannot run before the main-window restore above;
@@ -7738,6 +9773,9 @@ export class AppState {
 
     const session = this.createScreenshotCaptureSession(captureKind, restoreFocus);
     this.screenshotCaptureInProgress = true;
+    // The phone mirror's Show / Hide button ignores this hide, and a tap
+    // during it waits for the restore (#667).
+    this.phoneVisibility?.holdStart();
 
     try {
       this.hideWindowsForScreenshot(session);
@@ -7755,6 +9793,7 @@ export class AppState {
         this.restoreWindowsAfterScreenshot(session);
       } finally {
         this.screenshotCaptureInProgress = false;
+        this.phoneVisibility?.holdEnd();
       }
     }
   }
@@ -7775,6 +9814,7 @@ export class AppState {
   private async captureScreenAndProcess(): Promise<void> {
     const screenshotPath = await this.takeScreenshot(false);
     const preview = await this.getImagePreview(screenshotPath);
+    guideScreenshotTaken();
     // Ensure the window is visible so the user can see the response without stealing focus
     this.showMainWindow(true);
     // win.focus() can cause macOS to re-activate the app. Re-hide the dock
@@ -7787,6 +9827,112 @@ export class AppState {
       path: screenshotPath,
       preview,
     });
+  }
+
+  /** ⌘/Ctrl+Y formula screenshots for answers already on their way (#645). */
+  private readonly formulaScreenshots = new FormulaScreenshotHandoff();
+
+  /**
+   * The ⌘/Ctrl+Y page text arrived without `count` formulas the page draws only
+   * as SVG (issue #645: HackerRank's MathJax output has no text at all). Take a
+   * screenshot of the page for them, without starting an answer: attached in
+   * the overlay, or handed to the answer request that already claimed it.
+   */
+  private async attachScreenshotForFormulas(count: number, shot: FormulaShot): Promise<void> {
+    const overlay = () => this.windowHelper?.getOverlayWindow?.() ?? this.getMainWindow();
+    try {
+      const screenshotPath = await this.takeScreenshot(false);
+      guideScreenshotTaken();
+      const preview = shot.claimed ? '' : await this.getImagePreview(screenshotPath);
+      // Decided after the last await: a claim can arrive during either one.
+      const inOverlay = shot.deliverToOverlay();
+      if (inOverlay) {
+        // No preview yet when a claim was made and then released by its timeout.
+        this.sendToWindow(overlay(), 'screenshot-attached', {
+          path: screenshotPath,
+          preview: preview || await this.getImagePreview(screenshotPath),
+        });
+      }
+      shot.settle([screenshotPath]);
+      this.sendToWindow(overlay(), PAGE_CAPTURE_FALLBACK_CHANNEL, describeUnreadableFormulas(count));
+      console.log(`[Main] Page had ${count} unreadable formula(s) — screenshot ${inOverlay ? 'attached in the overlay' : 'handed to the waiting answer'}`);
+    } catch (err: any) {
+      shot.settle(null);
+      this.sendToWindow(overlay(), PAGE_CAPTURE_FALLBACK_CHANNEL, describeUnreadableFormulas(count, 'failed', process.platform));
+      console.warn('[Main] Screenshot for unreadable formulas failed:', err?.message || err);
+    }
+  }
+
+  /**
+   * Save the images the extension drew of the page's formulas with no text
+   * and attach them: in the overlay, or handed to the answer request that
+   * already claimed them (⌘/Ctrl+Y). A popup capture has no `shot`.
+   */
+  public async attachFormulaImages(
+    images: Array<{ data: Buffer; ext: 'jpg' | 'png' | 'webp'; formulas?: [number, number] }>,
+    unreadable: number,
+    shot?: FormulaShot,
+  ): Promise<void> {
+    const overlay = () => this.windowHelper?.getOverlayWindow?.() ?? this.getMainWindow();
+    try {
+      // Kept apart from the screenshot queue, so these never push out the user's own.
+      const paths = await this.screenshotHelper.addFormulaImages(images);
+      // Decided after the last await: a claim can arrive during the writes.
+      const inOverlay = shot ? shot.deliverToOverlay() : true;
+      shot?.settle(paths);
+      if (inOverlay) {
+        // The overlay replaces an earlier capture's formula images with these.
+        const formulaCapture = crypto.randomUUID();
+        for (const imagePath of paths) {
+          let preview = '';
+          try {
+            preview = await this.getImagePreview(imagePath);
+          } catch {
+            // Only the thumbnail; the answer reads the file.
+          }
+          this.sendToWindow(overlay(), 'screenshot-attached', { path: imagePath, preview, formulaCapture });
+        }
+      }
+      this.sendToWindow(overlay(), PAGE_CAPTURE_FALLBACK_CHANNEL, describeFormulaImage(unreadable));
+      console.log(`[Main] Formula image(s) from the extension: ${paths.length}, ${inOverlay ? 'attached in the overlay' : 'handed to the waiting answer'}`);
+    } catch (err: any) {
+      shot?.settle(null);
+      this.sendToWindow(overlay(), PAGE_CAPTURE_FALLBACK_CHANNEL, describeUnreadableFormulas(Math.max(1, unreadable), 'not-taken'));
+      console.warn('[Main] Saving the formula image failed:', err?.message || err);
+    }
+  }
+
+  /**
+   * The automatic capture's image of the formulas with no text (#645), saved
+   * and handed to the answer that pulled the capture. Never attached in the
+   * overlay: that answer has already copied its attachments, and in the tray
+   * the images would ride the next question. Opened before the first await,
+   * so the answer request, sent right after, finds it while the files are
+   * written. No screenshot when there is no image: the page is not on screen.
+   */
+  public async handFormulaImagesToAnswer(
+    images: Array<{ data: Buffer; ext: 'jpg' | 'png' | 'webp'; formulas?: [number, number] }>,
+    unreadable: number,
+  ): Promise<void> {
+    const shot = this.formulaScreenshots.open({ maxAgeMs: AUTO_FORMULA_IMAGE_MAX_AGE_MS });
+    try {
+      const paths = await this.screenshotHelper.addFormulaImages(images);
+      shot.settle(paths);
+      console.log(`[Main] Formula image(s) from the automatic capture: ${paths.length} for this answer${unreadable ? `, ${unreadable} formula(s) in none` : ''}`);
+    } catch (err: any) {
+      shot.settle(null);
+      console.warn('[Main] Saving the automatic capture\'s formula image failed:', err?.message || err);
+    }
+  }
+
+  /** `imagePaths` for an answer request carrying `pageText`, with its capture's formula screenshot when needed. */
+  public withFormulaScreenshot(pageText: string | undefined, imagePaths: string[] | undefined): Promise<string[] | undefined> {
+    return this.formulaScreenshots.addTo(pageText, imagePaths);
+  }
+
+  /** `pageText` with each formula marker no image in `imagePaths` shows made [formula not captured]. */
+  public formulaTextFor(pageText: string, imagePaths: string[] | undefined): string {
+    return markMissingFormulas(pageText, imagePaths, (p) => this.screenshotHelper.formulaRangeOf(p));
   }
 
   public async takeSelectiveScreenshot(restoreFocus: boolean = true): Promise<string> {
@@ -7831,12 +9977,68 @@ export class AppState {
   }
 
   /**
+   * Attach an OS-clipboard image to the overlay tray (issue #351).
+   * Empty clipboard → `{ empty: true }`. Otherwise saves via addExternalImage
+   * and broadcasts `screenshot-attached` like a normal capture.
+   */
+  public async attachClipboardImage(): Promise<{ empty: true } | { success: true; path: string }> {
+    const img = clipboard.readImage()
+    if (!img || img.isEmpty()) return { empty: true }
+    const png = img.toPNG()
+    if (!png || png.length === 0) return { empty: true }
+    const imagePath = await this.screenshotHelper.addExternalImage(Buffer.from(png), 'png', {
+      namePrefix: OVERLAY_PASTE_IMAGE_PREFIX,
+    })
+    await this.sendAttachedImage(imagePath)
+    return { success: true, path: imagePath }
+  }
+
+  /**
+   * Attach a local image file (Finder/Explorer drag-drop) to the overlay tray
+   * (issue #351). The path must already look like a still image; bytes are
+   * copied into the screenshot queue so the original file can move or delete.
+   */
+  public async attachLocalImageFile(filePath: string): Promise<{ success: true; path: string }> {
+    if (!imageExtFromPath(filePath)) throw new Error('Unsupported image type')
+    // A dropped file is read whole into memory, so a folder or a huge file
+    // named .png stops here.
+    const stat = await fs.promises.stat(filePath)
+    if (!stat.isFile()) throw new Error('Not a file')
+    if (stat.size > OVERLAY_ATTACH_IMAGE_MAX_BYTES) throw new Error('Image too large')
+    const data = await fs.promises.readFile(filePath)
+    // The bytes decide, not the name: a HEIC or a PDF renamed .png would fail
+    // the thumbnail and every vision request later.
+    const ext = imageExtFromBytes(data)
+    if (!ext) throw new Error('Not a PNG, JPEG or WebP image')
+    const imagePath = await this.screenshotHelper.addExternalImage(data, ext, {
+      namePrefix: OVERLAY_DROP_IMAGE_PREFIX,
+    })
+    await this.sendAttachedImage(imagePath)
+    return { success: true, path: imagePath }
+  }
+
+  /**
    * Attach an image to the next answer the way a capture taken on this machine
    * is (the overlay lists it and sends it with its next request), and remember
    * it for the phone's next typed question. Returns whether a meeting surface
-   * received it.
+   * received it. Only the phone comes here, so the attachment is quiet: the
+   * overlay lists it without showing itself on the desktop the phone is
+   * standing in for.
    */
   public async attachImageToMeeting(imagePath: string): Promise<boolean> {
+    const delivered = await this.sendAttachedImage(imagePath, { quiet: true })
+    this.phoneImages.push({ path: imagePath, at: Date.now(), used: false })
+    if (this.phoneImages.length > 5) this.phoneImages = this.phoneImages.slice(-5)
+    return delivered
+  }
+
+  /**
+   * List an image on the launcher's and overlay's trays so the next answer
+   * sends it. A pasted or dropped image (#351) stops here: phoneImages holds
+   * what the phone sent, and a phone question must not carry a desktop paste.
+   * `quiet` adds it to the trays without the overlay showing itself.
+   */
+  private async sendAttachedImage(imagePath: string, opts: { quiet?: boolean } = {}): Promise<boolean> {
     let preview = ''
     try {
       preview = await this.getImagePreview(imagePath)
@@ -7848,13 +10050,12 @@ export class AppState {
     let delivered = false
     for (const win of [helper.getLauncherWindow(), helper.getOverlayWindow()]) {
       if (!win || sent.has(win.id)) continue
-      if (this.sendToWindow(win, 'screenshot-attached', { path: imagePath, preview })) {
+      const payload = opts.quiet ? { path: imagePath, preview, quiet: true } : { path: imagePath, preview }
+      if (this.sendToWindow(win, 'screenshot-attached', payload)) {
         sent.add(win.id)
         delivered = true
       }
     }
-    this.phoneImages.push({ path: imagePath, at: Date.now(), used: false })
-    if (this.phoneImages.length > 5) this.phoneImages = this.phoneImages.slice(-5)
     return delivered
   }
 
@@ -7877,6 +10078,10 @@ export class AppState {
     path: string
   ): Promise<{ success: boolean; error?: string }> {
     return this.screenshotHelper.deleteScreenshot(path)
+  }
+
+  public getScreenshotDirectories(): string[] {
+    return this.screenshotHelper.getScreenshotDirectories()
   }
 
   // New methods to move the window
@@ -7967,13 +10172,13 @@ export class AppState {
       {
         label: 'Show Natively',
         click: () => {
-          this.centerAndShowWindow()
+          this.revealAfterMirrorHide(() => this.centerAndShowWindow())
         }
       },
       {
         label: `Toggle Window (${displayToggle})`,
         click: () => {
-          this.toggleMainWindow()
+          this.revealAfterMirrorHide(() => this.toggleMainWindow(true))
         }
       },
       {
@@ -7986,6 +10191,7 @@ export class AppState {
           try {
             const screenshotPath = await this.takeScreenshot()
             const preview = await this.getImagePreview(screenshotPath)
+            guideScreenshotTaken()
             const mainWindow = this.getMainWindow()
             this.sendToWindow(mainWindow, 'screenshot-taken', {
               path: screenshotPath,
@@ -8058,7 +10264,11 @@ export class AppState {
     this.settingsWindowHelper.setContentProtection(state)
     this.modelSelectorWindowHelper.setContentProtection(state)
     this.cropperWindowHelper.setContentProtection(state)
+    this.notesWindowHelper.setContentProtection(state)
     foreignWindowCaptureGuard?.sync(state)
+    presentationMirrorGuard?.sync(state)
+    // A meeting already running: its inactivity stop follows (a stop shows the launcher).
+    try { this.meetingAutoStop.setUndetectable(state) } catch { /* auto-stop never blocks stealth */ }
 
     // Content-protection re-assertion loop (Final Round StealthService pattern):
     // setContentProtection is silently undoable (activation-policy flips,
@@ -8072,6 +10282,7 @@ export class AppState {
       this.windowHelper.syncOverlayInteractionPolicy();
       this.settingsWindowHelper.syncActivationPolicy();
       this.modelSelectorWindowHelper.syncActivationPolicy();
+      this.notesWindowHelper.syncActivationPolicy();
       // The tray must follow undetectable state on Windows too. On macOS the
       // _enforceDockState loop hides the tray alongside the dock and restores
       // both on the way out — but that loop returns immediately off darwin, and
@@ -8325,6 +10536,7 @@ export class AppState {
     this.settingsWindowHelper.reassertContentProtection();
     this.modelSelectorWindowHelper.reassertContentProtection();
     this.cropperWindowHelper.reassertContentProtection();
+    this.notesWindowHelper.reassertContentProtection();
   }
 
   public getUndetectable(): boolean {
@@ -8490,10 +10702,77 @@ export class AppState {
     return this._ambientChatEnabled;
   }
 
+  public isMeetingWithoutAudio(): boolean {
+    return this._meetingWithoutAudio;
+  }
+
+  private setMeetingWithoutAudio(withoutAudio: boolean): void {
+    if (this._meetingWithoutAudio === withoutAudio) return;
+    this._meetingWithoutAudio = withoutAudio;
+    this.sendToMeetingSurfaces('meeting-audio-capture', { withoutAudio });
+  }
+
   public setAmbientChatEnabled(enabled: boolean): void {
     this._ambientChatEnabled = enabled;
     SettingsManager.getInstance().set('ambientChatEnabled', enabled);
     console.log(`[AppState] ambientChatEnabled set to ${enabled}`);
+    if (!enabled) void this.startAudioForMeetingWithoutAudio();
+  }
+
+  /**
+   * Ambient AI Chat turned off during a meeting that started with it on (the
+   * overlay's "Turn on mic"): give the meeting the capture its start skipped,
+   * on the devices the meeting asked for, as the meeting start would. Queued
+   * behind any mic switch so a double click cannot build the pipeline twice.
+   * startCaptureChannels clears _meetingWithoutAudio, which drops the overlay's
+   * "Mic is off" banner.
+   * ponytail: desktop-call speaker labels stay off for the rest of this meeting
+   * (startDesktopCallSpeakers runs only at meeting start); they return next meeting.
+   */
+  private startAudioForMeetingWithoutAudio(): Promise<unknown> {
+    const run = async (): Promise<void> => {
+      if (!this.isMeetingActive || !this._meetingWithoutAudio) return;
+      const generation = this._meetingGeneration;
+      const current = () => generation === this._meetingGeneration && this.isMeetingActive && this._meetingWithoutAudio;
+      if (!(await ensureMacMicrophoneAccess('ambient chat off'))) {
+        this.sendAudioCaptureFailed({
+          channel: 'mic',
+          message: formatPermissionMessage('mic-denied'),
+          titleKey: permissionTitleKey('mic-denied'),
+          attempt: 0,
+          maxAttempts: 0,
+          terminal: true,
+          stuck: false,
+        });
+        return;
+      }
+      if (!current()) return;
+      console.log('[Main] Ambient AI Chat turned off mid-meeting — starting mic/system audio capture.');
+      // ponytail: the speech engines pre-warmed at launch are reused and keep
+      // the voice labels last applied to them (applyVoiceLabels runs only at
+      // meeting start); a Settings › Audio label change since launch waits for
+      // the next meeting.
+      // setupSystemAudioPipeline alone opens the system defaults; build the
+      // captures on the meeting's devices first (as reconfigureSttProvider does).
+      const meetingAudio = this._meetingAudioRequest;
+      if (meetingAudio && !this.systemAudioCapture && !this.microphoneCapture) {
+        await this.reconfigureAudio(
+          this.followedInputDeviceId(meetingAudio.inputDeviceId),
+          meetingAudio.outputDeviceId,
+          { start: false },
+        );
+      }
+      if (current()) await this.setupSystemAudioPipeline();
+      if (current()) {
+        this.startCaptureChannels('ambientChatOff');
+      } else if (!this.isMeetingActive) {
+        // Stop landed during the setup: release what it built for nobody.
+        this.releaseOrphanedRebuild();
+      }
+    };
+    const next = this._inputSwitchChain.then(run, run);
+    this._inputSwitchChain = next.catch((err) => console.error('[Main] Starting audio after Ambient AI Chat off failed:', err));
+    return this._inputSwitchChain;
   }
 
   public getStealthShortcutGuardEnabled(): boolean {
@@ -8528,6 +10807,51 @@ export class AppState {
    * the store is degraded (R-15); the in-memory flag is left untouched in that
    * case so memory, disk and the renderer's toggle cannot disagree.
    */
+  /** Who may run Auto Answer now (autoAnswerAccess.ts): Pro/trial, or free + current sharing consent. */
+  public getAutoAnswerAccess(): AutoAnswerAccess {
+    const { autoAnswerAccess } = loadAutoAnswerPremium();
+    let proOrTrial = false;
+    try {
+      const { isProOrTrialActive } = require('./services/proAccess') as typeof import('./services/proAccess');
+      proOrTrial = isProOrTrialActive();
+    } catch { /* no licence module: treated as free */ }
+    return autoAnswerAccess({ proOrTrial, consent: SettingsManager.getInstance().get('autoAnswerTrainingConsent') });
+  }
+
+  /** False in builds without the premium submodule: Auto Answer is not part of them. */
+  public isAutoAnswerAvailable(): boolean {
+    return loadAutoAnswerPremium().available;
+  }
+
+  /** The toggle is on AND the user may run Auto Answer. Everything that acts on Auto Answer asks this. */
+  public isAutoAnswerActive(): boolean {
+    if (!this._autoAnswerEnabled) return false;
+    // Asked on every transcript segment: the licence/trial check reads the
+    // trial clock (which can write the credential store), so the answer is
+    // held for 5 s. A consent change clears it at once.
+    const now = Date.now();
+    if (this._autoAnswerAccessMemo && now - this._autoAnswerAccessMemo.at < 5_000) return this._autoAnswerAccessMemo.allowed;
+    let allowed = false;
+    try { allowed = this.getAutoAnswerAccess().allowed; } catch { allowed = false; }
+    this._autoAnswerAccessMemo = { at: now, allowed };
+    return allowed;
+  }
+  private _autoAnswerAccessMemo: { at: number; allowed: boolean } | null = null;
+
+  /** Record (or, with null, withdraw) the user's agreement to share Auto Answer meeting transcripts. */
+  public setAutoAnswerTrainingConsent(granted: boolean): boolean {
+    const { newTrainingConsent } = loadAutoAnswerPremium();
+    const persisted = SettingsManager.getInstance().set('autoAnswerTrainingConsent', granted ? newTrainingConsent() : null);
+    if (!persisted) return false;
+    this._autoAnswerAccessMemo = null;
+    // Withdrawn and not Pro: the next decision is already refused by
+    // isAutoAnswerActive(); drop anything already armed too.
+    if (!granted && !this.getAutoAnswerAccess().allowed) this.cancelAutoAnswer();
+    try { if (!granted) this.trainingUploader().withdraw(); else void this.trainingUploader().flush(); } catch { /* best effort */ }
+    console.log(`[AppState] autoAnswerTrainingConsent ${granted ? 'granted' : 'withdrawn'}`);
+    return true;
+  }
+
   public setAutoAnswerEnabled(enabled: boolean): boolean {
     const persisted = SettingsManager.getInstance().set('autoAnswerEnabled', enabled);
     if (!persisted) {
@@ -8538,6 +10862,7 @@ export class AppState {
     // Drop anything already armed: turning the toggle off mid-meeting must not
     // let one more auto-answer land a second later.
     if (!enabled) this.cancelAutoAnswer();
+    else if (this.isMeetingActive) { try { if (this.isAutoAnswerActive()) this.autoAnswerDecider().warmUp(); } catch { /* optional */ } }
     console.log(`[AppState] autoAnswerEnabled set to ${enabled}`);
     return true;
   }
@@ -8567,6 +10892,12 @@ export class AppState {
 
   public applyInitialDisguise(): void {
     this._applyDisguise(this.disguiseMode);
+  }
+
+  /** Windows: the taskbar ID (and so icon and grouping) of one window. */
+  public applyTaskbarIdentity(win: BrowserWindow, mode = this.disguiseMode): void {
+    if (process.platform !== 'win32' || win.isDestroyed()) return;
+    win.setAppDetails({ appId: appUserModelIdForDisguise(mode, app.isPackaged) });
   }
 
   // Attach (idempotently) a page-title-updated guard to a window: while
@@ -8611,6 +10942,7 @@ export class AppState {
       { label: 'settings', win: this.settingsWindowHelper.getSettingsWindow() },
       { label: 'model-selector', win: this.modelSelectorWindowHelper.getWindow() },
       { label: 'cropper', win: this.cropperWindowHelper.getCropperWindow() },
+      { label: 'notes', win: this.notesWindowHelper.getWindow() },
     ];
   }
 
@@ -8664,8 +10996,16 @@ export class AppState {
     // is the installer shortcut's ID so the running window groups with a
     // pinned Natively instead of adding a second button; each disguise keeps
     // its own ID so it never groups with the real app. See windowsTaskbarPolicy.
+    //
+    // The disguise ID goes on each window (setAppDetails), never on the app:
+    // Electron stamps the APP's ID onto "<exe product name>.lnk" whenever a
+    // notification shows — the installer's own Natively.lnk — so a reminder
+    // while disguised would re-point the real shortcut at the disguise. And
+    // app.setAppUserModelId never reaches a window already on the taskbar,
+    // which kept its old icon after a live switch.
     if (isWin) {
-      app.setAppUserModelId(appUserModelIdForDisguise(mode));
+      app.setAppUserModelId(appUserModelIdForDisguise('none', app.isPackaged));
+      for (const win of BrowserWindow.getAllWindows()) this.applyTaskbarIdentity(win, mode);
     }
 
     // 4. Update Icons
@@ -8742,6 +11082,15 @@ export class AppState {
       this.sendToWindow(cropperWin, 'disguise-changed', mode);
     }
 
+    // The notes window is created lazily, maybe after the last disguise apply.
+    const notesWin = this.notesWindowHelper.getWindow();
+    if (notesWin) {
+      this.guardWindowTitle(notesWin);
+      this.guardWindowProtection(notesWin);
+      notesWin.setTitle(appName.trim());
+      this.sendToWindow(notesWin, 'disguise-changed', mode);
+    }
+
     // Cancel any stale forceUpdate timeouts from previous disguise changes
     for (const timer of this._disguiseTimers) {
       clearTimeout(timer);
@@ -8783,6 +11132,7 @@ export class AppState {
       this.windowHelper.getOverlayWindow(),
       this.settingsWindowHelper.getSettingsWindow(),
       this.modelSelectorWindowHelper.getWindow(),
+      this.notesWindowHelper.getWindow(),
     ];
     const sent = new Set<number>();
     for (const win of windows) {
@@ -8846,6 +11196,7 @@ if (agentUserData) {
 
 // Skipping the lock is what lets an agent instance run beside the developer's.
 const gotSingleInstanceLock = agentUserData ? true : app.requestSingleInstanceLock();
+_startupLogLock = gotSingleInstanceLock ? 'held' : 'lost';
 logStartupPhase('single-instance-lock', {
   gotLock: gotSingleInstanceLock,
   agentMode: Boolean(agentUserData),
@@ -8881,8 +11232,30 @@ async function initializeApp() {
   // content protection, even in undetectable mode. https goes to the default
   // browser (the 'open-external' rule); everything else is dropped. Registered
   // before whenReady so it covers every window. See utils/windowOpenPolicy.ts.
+  //
+  // Nor may a renderer move its own window to another page (audit 2026-12-02):
+  // a link with no target in an AI answer loaded the website inside the
+  // launcher with the preload attached, so the outside page got
+  // window.electronAPI. 'will-navigate' keeps every window on the app's own
+  // document and sends an https link to the default browser the same way;
+  // 'will-redirect' is refused outright.
   app.on('web-contents-created', (_event, contents) => {
     contents.setWindowOpenHandler(({ url }) => {
+      sendLinkOutside(url, 'window.open');
+      return { action: 'deny' };
+    });
+    contents.on('will-navigate', (event, url) => {
+      if (isSameDocumentNavigation(contents.getURL(), url)) return;
+      event.preventDefault();
+      sendLinkOutside(url, 'navigation');
+    });
+    contents.on('will-redirect', (event, url) => {
+      if (isSameDocumentNavigation(contents.getURL(), url)) return;
+      event.preventDefault();
+      console.warn('[Main] Blocked redirect', { protocol: url.split(':')[0] });
+    });
+
+    function sendLinkOutside(url: string, what: 'window.open' | 'navigation'): void {
       if (shouldOpenExternally(url)) {
         // Through the funnel service, so a checkout link opened this way leaves
         // tagged and counted exactly like one sent through 'open-external'.
@@ -8895,10 +11268,9 @@ async function initializeApp() {
           .then((opened: boolean) => { if (!opened) console.warn('[Main] openExternal failed'); })
           .catch(() => { /* already reported */ });
       } else {
-        console.warn('[Main] Blocked window.open', { protocol: url.split(':')[0] });
+        console.warn(`[Main] Blocked ${what}`, { protocol: url.split(':')[0] });
       }
-      return { action: 'deny' };
-    });
+    }
   });
 
   // Attach the window-title guard to EVERY BrowserWindow at creation time, so
@@ -8924,6 +11296,7 @@ async function initializeApp() {
       const appState = AppState.peekInstance();
       appState?.guardWindowTitle(win);
       appState?.guardWindowProtection(win);
+      appState?.applyTaskbarIdentity(win);
     } catch (err) {
       console.error('[Main] browser-window-created title guard failed:', err);
     }
@@ -8956,7 +11329,10 @@ async function initializeApp() {
       console.warn(
         `[Lifecycle] previous session ended unexpectedly: ` +
         `pid=${prev.pid} lastEvent=${prev.lastEvent} reason=${prev.quitReason ?? 'unknown'} ` +
-        `startedAt=${prev.startedAt} lastEventAt=${prev.lastEventAt}`
+        `startedAt=${prev.startedAt} lastEventAt=${prev.lastEventAt}` +
+        (prev.lastIncident ? ` lastIncident=${prev.lastIncident.event}@${prev.lastIncident.at}` : '') +
+        // 2026-11-16: what the crash report sends about it, so the log and the report agree.
+        ` report=${JSON.stringify(summarizeRunEnd(prev, app.getVersion())?.props ?? null)}`
       );
     }
   } catch (err) {
@@ -9029,6 +11405,29 @@ async function initializeApp() {
       process.title = disguiseAppName(normalizeDisguiseMode(SettingsManager.getInstance().get('disguiseMode')), process.platform);
       if (app.dock) app.dock.hide();  // app.dock is macOS-only (undefined elsewhere); darwin gated at 7445
     }
+  }
+
+  // 2b. "Open Natively when you log in" is on by default for fresh installs,
+  // written to the OS once; after that the Settings toggle owns it. The marker
+  // is persisted BEFORE the login item is written, so a store that refuses
+  // writes can't re-enable it on every launch. See utils/openAtLoginDefault.ts.
+  try {
+    const settings = SettingsManager.getInstance();
+    const decision = decideOpenAtLoginDefault({
+      platform: process.platform,
+      state: settings.get('openAtLoginDefault'),
+      freshInstall: settings.isFreshInstall(),
+      isPackaged: app.isPackaged,
+      inApplicationsFolder: process.platform === 'darwin' ? app.isInApplicationsFolder() : false,
+      isPortable: process.platform === 'win32' && !!process.env.PORTABLE_EXECUTABLE_FILE,
+    });
+    const persisted = decision.nextState === null || settings.set('openAtLoginDefault', decision.nextState);
+    if (decision.enable && persisted) {
+      setOpenAtLogin(app, process.platform, true, app.getPath('exe'));
+      console.log('[Startup] Open at login turned on (fresh-install default)');
+    }
+  } catch (err) {
+    console.warn('[Startup] Open-at-login default skipped:', err);
   }
 
   // 3. Initialize Managers
@@ -9539,6 +11938,16 @@ if (process.env.THINKING_MATRIX === '1') {
     }
   }
 
+  // Main's own calendar refresh (CalendarManager.refreshInBackground): the
+  // reminders no longer depend on the Launcher's renderer asking for the list.
+  const refreshCalendarInBackground = (reason: 'resume' | 'unlock') => {
+    try {
+      void require('./services/CalendarManager').CalendarManager.getInstance().refreshInBackground(reason);
+    } catch (err) {
+      console.warn(`[Main] calendar refresh on ${reason} failed (non-fatal):`, err);
+    }
+  };
+
   // System sleep/wake handling. macOS invalidates CoreAudio AggregateDevice
   // handles on sleep — without this the Process Tap silently stops delivering
   // buffers on resume and the user sits in front of a frozen transcript with
@@ -9549,6 +11958,15 @@ if (process.env.THINKING_MATRIX === '1') {
     const { powerMonitor } = require('electron') as typeof import('electron');
     powerMonitor.on('resume', () => {
       console.log('[Main] powerMonitor: system resumed from sleep.');
+      // The Pro pack meeting clock accrues again from now; the sleep is not billed.
+      appState.packClockResume();
+      // A laptop closed for days may come back with a licence that lapsed,
+      // was refunded or was cancelled meanwhile: ask the server.
+      try {
+        triggerLicenceRecheck('resume');
+      } catch (err) {
+        console.warn('[Main] licence re-check on resume failed (non-fatal):', err);
+      }
       // Tell the Provider Performance Profile that the next few turns are not
       // representative: a machine coming back from sleep re-associates Wi-Fi,
       // re-opens TLS sessions and re-warms DNS, and a first-token measurement
@@ -9580,9 +11998,13 @@ if (process.env.THINKING_MATRIX === '1') {
       } catch (err) {
         console.error('[Main] revalidateShortcuts on resume threw:', err);
       }
+      // Calendar reminders: their timers stood still in sleep. Re-planned at
+      // once, then the list refreshed (not while Undetectable is on).
+      refreshCalendarInBackground('resume');
     });
     powerMonitor.on('suspend', () => {
       console.log('[Main] powerMonitor: system suspending. Captures will be recreated on resume if a meeting is active.');
+      appState.packClockSuspend();
     });
     // Unlocking the session is another moment the OS may have dropped global
     // shortcut registrations (a lock can outlast a short sleep that never fired
@@ -9596,6 +12018,7 @@ if (process.env.THINKING_MATRIX === '1') {
       } catch (err) {
         console.error('[Main] revalidateShortcuts on unlock-screen threw:', err);
       }
+      refreshCalendarInBackground('unlock');
     });
   } catch (err) {
     console.warn('[Main] powerMonitor unavailable — sleep/wake recovery disabled:', err);
@@ -9641,6 +12064,10 @@ if (process.env.THINKING_MATRIX === '1') {
   // Photos and screenshots sent from the phone join the screenshot queue and
   // attach to the next answer, like a capture taken on this machine.
   PhoneMirrorService.getInstance().setPhoneImageHandler((image) => appState.receivePhoneImage(image));
+  // A popup capture's formula images (#645); ⌘/Ctrl+Y gets them from its request.
+  PhoneMirrorService.getInstance().setFormulaImageHandler((images, unreadable) => {
+    void appState.attachFormulaImages(images, unreadable);
+  });
   // Answers reach the phone rendered as the overlay renders them: markdown,
   // tables, math and the [[GIST]] chip.
   PhoneMirrorService.getInstance().setAnswerRenderer(renderPhoneAnswer);
@@ -9660,6 +12087,65 @@ if (process.env.THINKING_MATRIX === '1') {
   // its calendar event by the meeting link itself (services/meetingDetection).
   const meetingDetectionOn = SettingsManager.getInstance().get('meetingDetectionEnabled') ?? true;
   wireExtensionMeetingTabs(PhoneMirrorService.getInstance(), meetingDetectionOn);
+
+  // The assist features (services/assist/AssistService.ts): Brief me, the
+  // daily brief and You owe, the catch-up after back-to-back meetings, and the
+  // "Last time" recap when a recurring meeting starts. Local reads; the one
+  // model call (talking points) runs only on the user's button, through the
+  // provider routing the notes use, and only when the notes may go there.
+  configureAssistService({
+    // Gmail (Settings › Connectors): recent threads with the attendees, when connected and allowed. [] otherwise.
+    recentEmails: (emails) => require('./services/outputs/gmailIpc').gmailBriefContext(emails),
+    loadMeetings: (sinceMs) => {
+      try { return require('./db/DatabaseManager').DatabaseManager.getInstance().getMeetingsWithNotesSince(sinceMs, 400); } catch { return []; }
+    },
+    kvGet: (key) => {
+      try { return require('./db/DatabaseManager').DatabaseManager.getInstance().getAppState(key); } catch { return null; }
+    },
+    kvSet: (key, value) => {
+      try { require('./db/DatabaseManager').DatabaseManager.getInstance().setAppState(key, value); } catch { /* kept for this run only */ }
+    },
+    identity: () => {
+      let email: string | undefined;
+      let calendarName: string | undefined;
+      try {
+        const status = require('./services/CalendarManager').CalendarManager.getInstance().getConnectionStatus();
+        email = status?.email;
+        calendarName = status?.name;
+      } catch { /* no calendar */ }
+      return buildUserIdentity({ names: [appState.getCurrentUserName(), calendarName], emails: [email] });
+    },
+    setting: (key) => (SettingsManager.getInstance() as any).get(key),
+    meetingActive: () => appState.getIsMeetingActive(),
+    modelAllowed: () => {
+      try {
+        const scopes = SettingsManager.getInstance().get('providerDataScopes') as { post_call_summary?: boolean } | undefined;
+        const llm = appState.processingHelper?.getLLMHelper?.();
+        return notesMayUseModel(scopes, !!llm?.isUsingOllama?.());
+      } catch { return false; }
+    },
+    generateTalkingPoints: async (system, user, shape, validate) => {
+      const llm = appState.processingHelper?.getLLMHelper?.();
+      if (!llm) return null;
+      const { generateStructured, NOTE_CALL_TIMEOUT_MS } = require('./services/meeting/generateStructured');
+      const result = await generateStructured({
+        schemaName: 'meeting brief talking points',
+        jsonShapeHint: shape,
+        systemPrompt: system,
+        userContent: user,
+        validate,
+        llmHelper: llm,
+        disableRepairRetry: true,
+        callOpts: { timeoutMs: NOTE_CALL_TIMEOUT_MS },
+      });
+      return result.ok && Array.isArray(result.data) ? result.data : null;
+    },
+    broadcast: (channel, payload) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        try { if (!w.isDestroyed()) w.webContents.send(channel, payload); } catch { /* window going away */ }
+      }
+    },
+  });
 
   // Starts a meeting the way the Launcher's button does (saved devices,
   // retention, the mic-permission recovery) when a notification asks: the
@@ -9693,8 +12179,59 @@ if (process.env.THINKING_MATRIX === '1') {
     },
     requestStart: requestMeetingStart,
     notify: electronNotify,
+    closeNotification: closeDetectedNotification,
+    // The launcher's "meeting detected" panel (App.tsx MeetingOfferToast). It
+    // shows whenever the launcher is on screen; the notification is skipped
+    // only while the user is looking at the launcher.
+    showPanel: (offer) => {
+      const launcher = appState.getWindowHelper().getLauncherWindow();
+      if (launcher && hasLiveRenderer(launcher)) launcher.webContents.send('meeting:offer', offer);
+    },
+    launcherFocused: () => {
+      const launcher = appState.getWindowHelper().getLauncherWindow();
+      return !!launcher && hasLiveRenderer(launcher) && launcher.isVisible() && !launcher.isMinimized() && launcher.isFocused();
+    },
+    autoStart: () => SettingsManager.getInstance().get('meetingAutoStartEnabled') === true,
+    lastTimeLine: (event) => require('./services/meeting/recurringMeetings').lastTimeNotificationLine(event),
   });
   registerMeetingDetection(meetingDetector, PhoneMirrorService.getInstance());
+
+  // Dictation (Settings › Audio, off by default): its shortcut records the
+  // mic, transcribes it with the user's speech provider, tidies it with their
+  // model and puts it on the clipboard. Refused while a meeting runs.
+  try {
+    const { wireDictation, registerDictation } = require('./services/dictation/wireDictation');
+    const dictationWiring = {
+      platform: process.platform,
+      appVersion: app.getVersion(),
+      isEnabled: () => SettingsManager.getInstance().get('dictationEnabled') === true,
+      isMeetingActive: () => appState.getIsMeetingActive(),
+      promptsBlocked: () => nativePromptsBlocked(() => appState.getUndetectable()) || appState.getDisguise() !== 'none',
+      llm: () => appState.processingHelper?.getLLMHelper?.() ?? null,
+      inputDeviceId: () => appState.getLastInputDeviceId(),
+      accelerator: () => KeybindManager.getInstance().getKeybind('dictation:toggle') ?? '',
+    };
+    registerDictation(wireDictation(dictationWiring), dictationWiring);
+  } catch (err) {
+    console.warn('[Main] Dictation unavailable:', (err as Error)?.message);
+  }
+
+  // A meeting still running when the app quits (or Windows ends the session,
+  // or macOS shuts down) is written to disk for the next launch to recover and
+  // write notes for; no notes are generated during the quit itself
+  // (services/meeting/LiveMeetingJournal.ts). Between those moments the
+  // transcript reaches disk at least every 15 s anyway.
+  registerQuitFlush({
+    platform: process.platform,
+    app: app as any,
+    powerMonitor: (() => { try { return require('electron').powerMonitor; } catch { return null; } })(),
+    existingWindows: () => BrowserWindow.getAllWindows() as any,
+    flush: (endedBy) => {
+      // Notes typed after a meeting ended reach that meeting's copy too.
+      try { appState.getLiveNotes().flushEndedSave(); } catch { /* best effort */ }
+      return appState.getIntelligenceManager().flushLiveMeeting(endedBy);
+    },
+  });
   meetingDetector.setEnabled(meetingDetectionOn);
 
   // One-time macOS screen recording permission prompt.
@@ -9749,7 +12286,7 @@ if (process.env.THINKING_MATRIX === '1') {
           // system audio at all, so a denied Screen Recording grant is moot —
           // skip the banner rather than warning about a capability the app
           // isn't going to use.
-          const screenCapability = await resolveMacScreenCaptureCapability('startup permission check');
+          const screenCapability = await resolveMacSystemAudioCapability('startup permission check');
           if (screenCapability.effectiveDenied) {
             // Returning user who previously denied — show the banner immediately at startup
             // so they know system audio won't work before they even start a meeting.
@@ -9809,6 +12346,66 @@ if (process.env.THINKING_MATRIX === '1') {
     }, 800);
   }
 
+  // Undetectable while the screen is mirrored to a projector or another
+  // display (#630, presentationMirrorGuard.ts): the windows are hidden until
+  // the mirror ends or the user presses Toggle Visibility. Polled while
+  // Undetectable is on; display changes and window shows check at once.
+  // mirrorShowGate holds a window that opens by itself (a meeting starting)
+  // before it reaches the screen; the show check is the fallback.
+  try {
+    // Deferred a tick: a show handler runs inside the show path, which still
+    // has its own visibility bookkeeping to finish.
+    let checkQueued = false;
+    const queueMirrorCheck = () => {
+      if (checkQueued) return;
+      checkQueued = true;
+      setTimeout(() => {
+        checkQueued = false;
+        presentationMirrorGuard?.check();
+      }, 0);
+    };
+    const mirrorShowGate = createMirrorShowGate({
+      isGuarded: (win) => appState.isMirrorGuardedWindow(win),
+      shouldHold: () => presentationMirrorGuard?.shouldHoldShow() ?? false,
+      onHeld: queueMirrorCheck,
+      log: (message) => console.log(message),
+    });
+    presentationMirrorGuard = createPresentationMirrorGuard({
+      readMirrorState: () => {
+        const { loadNativeModule } = require('./audio/nativeModuleLoader');
+        const fn = loadNativeModule()?.getDisplayMirrorState;
+        return typeof fn === 'function' ? fn() : null;
+      },
+      isUndetectable: () => appState.getUndetectable(),
+      anyWindowVisible: () => appState.isAnyMirrorHideableWindowVisible(),
+      isBusy: () => appState.isScreenshotCaptureInProgress(),
+      hideAll: () => appState.hideWindowsForMirroring(),
+      restore: (session) => appState.restoreWindowsAfterMirroring(session),
+      merge: (earlier, later) => appState.mergeMirroringHides(earlier, later),
+      releaseHeld: () => mirrorShowGate.releaseAll(),
+      onShownAfterMirror: () => appState.sendMirrorNotice('shown-after-mirror'),
+      // Never what keeps the process alive at quit.
+      setInterval: (fn, ms) => {
+        const handle = setInterval(fn, ms);
+        handle.unref?.();
+        return handle;
+      },
+      clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+      log: (message) => console.log(message),
+    });
+    const watchShow = (win: BrowserWindow) => {
+      mirrorShowGate.install(win);
+      win.on('show', queueMirrorCheck);
+    };
+    BrowserWindow.getAllWindows().forEach(watchShow);
+    app.on('browser-window-created', (_event, win) => watchShow(win));
+    screen.on('display-added', queueMirrorCheck);
+    screen.on('display-removed', queueMirrorCheck);
+    presentationMirrorGuard.sync(appState.getUndetectable());
+  } catch (e) {
+    console.error('[Main] Failed to start the presentation mirror guard:', e);
+  }
+
   // Undetectable also covers the process's non-BrowserWindow windows: file
   // pickers, message boxes, tooltips, popups (foreignWindowCaptureGuard.ts).
   try {
@@ -9834,15 +12431,50 @@ if (process.env.THINKING_MATRIX === '1') {
     console.error('[Main] Failed to start the foreign-window capture guard:', e);
   }
 
+  // Notes saved before the GitHub #662 fix can hold a model's "empty" reply
+  // ("empty summary array.", "None"). Cleaned once, off the boot path, after the
+  // originals are backed up to userData/backups (placeholderNotesMigration).
+  setTimeout(() => {
+    try {
+      const { runPlaceholderNotesMigration } = require('./services/meeting/placeholderNotesMigration');
+      const { SettingsManager } = require('./services/SettingsManager');
+      const settings = SettingsManager.getInstance();
+      const db = DatabaseManager.getInstance();
+      const changed: string[] = runPlaceholderNotesMigration({
+        isDone: () => settings.get('placeholderNotesCleaned') === true,
+        markDone: () => { settings.set('placeholderNotesCleaned', true); },
+        listSummaries: () => db.listMeetingSummaries(),
+        replaceDetailedSummary: (id: string, detailed: any) => db.replaceDetailedSummary(id, detailed),
+        rekeyNotesRating: (id: string, fromHash: string, toHash: string) => db.rekeyNotesRating(id, fromHash, toHash),
+        backup: (rows: Array<{ id: string; summaryJson: string }>) => {
+          const dir = path.join(app.getPath('userData'), 'backups');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, `placeholder-notes-${Date.now()}.json`), JSON.stringify(rows, null, 1));
+        },
+      });
+      if (changed.length) console.log(`[Main] Removed "empty" placeholders from the saved notes of ${changed.length} meeting(s).`);
+    } catch (e: any) {
+      console.warn('[Main] Placeholder notes cleanup skipped:', e?.message);
+    }
+  }, 9000);
+
   // Initialize CalendarManager
   try {
     const { CalendarManager } = require('./services/CalendarManager');
     const calMgr = CalendarManager.getInstance();
     // Reminders are system notifications (with a chime): their own OS window,
-    // outside content protection. Checked when each one fires, not when it is
-    // scheduled, since the mode can change during the wait.
-    calMgr.setNotificationSuppressor(() => nativePromptsBlocked(() => appState.getUndetectable()));
+    // outside content protection, saying "Natively". Not while Undetectable or
+    // a disguise is on (as meeting detection and dictation), and no Start while
+    // a Natively meeting runs. Checked when each one fires, not when it is
+    // scheduled, since either can change during the wait.
+    calMgr.setNotificationSuppressor(
+      () => nativePromptsBlocked(() => appState.getUndetectable()) || appState.getDisguise() !== 'none',
+      () => appState.getIsMeetingActive(),
+    );
     calMgr.init();
+    // Re-fetched every few minutes by main itself (none while Undetectable:
+    // no calendar traffic then, like the Launcher's poll).
+    calMgr.startBackgroundRefresh(() => nativePromptsBlocked(() => appState.getUndetectable()));
 
     // The Launcher card and Settings › Calendar follow the connection wherever it changes.
     require('./services/calendar/calendarConnectionBroadcast').broadcastCalendarConnection(calMgr, () => BrowserWindow.getAllWindows());
@@ -9890,9 +12522,61 @@ if (process.env.THINKING_MATRIX === '1') {
       appState.centerAndShowWindow();
     });
 
+    // The reminder's "Running late": the launcher opens the draft for this
+    // event (App -> Launcher -> assist/AssistToday.tsx). Nothing is sent.
+    calMgr.on('reminder-draft-requested', (event: any) => {
+      showLauncherForReminderDraft({
+        launcher: appState.getWindowHelper().getLauncherWindow(),
+        meetingActive: appState.getIsMeetingActive(),
+        undetectable: appState.getUndetectable(),
+        centerAndShow: () => appState.centerAndShowWindow(),
+        reassertStealth: () => appState.reassertUndetectableStealth(),
+      }, event);
+    });
+
     console.log('[Main] CalendarManager initialized');
   } catch (e) {
     console.error('[Main] Failed to initialize CalendarManager:', e);
+  }
+
+  // Meetings left in the old "Natively" profile folder come across to this one
+  // (db/legacyMeetingImport.ts: 2.9.2 moved the folder and the old app, still
+  // installed, keeps writing to the old name). Packaged only: a dev or agent
+  // instance has its own folder on purpose. Off the boot path: it opens a
+  // second database on the main process.
+  if (app.isPackaged) {
+    const legacyImportTimer = setTimeout(() => {
+      try {
+        const { importLegacyProfiles } = require('./db/legacyMeetingImport');
+        // Batches land a few milliseconds apart; the list re-reads once per burst.
+        let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+        const notifyMeetingsChanged = () => {
+          if (notifyTimer) return;
+          notifyTimer = setTimeout(() => {
+            notifyTimer = null;
+            BrowserWindow.getAllWindows().forEach((w) => { if (!w.isDestroyed()) w.webContents.send('meetings-updated'); });
+          }, 200);
+        };
+        importLegacyProfiles({
+          platform: process.platform,
+          appDataDir: app.getPath('appData'),
+          userDataDir: app.getPath('userData'),
+          dest: DatabaseManager.getInstance().getDb(),
+          onBatch: notifyMeetingsChanged,
+          log: (message: string) => console.log(message),
+        }).then((results: Array<{ imported: number }>) => {
+          // The copied meetings have a transcript and no search index yet. The
+          // import left the request in the database; this only saves waiting
+          // for the next launch.
+          if (results.some((r) => r.imported > 0)) appState.getRAGManager()?.scheduleChunkBackfill();
+        }).catch((e: any) => {
+          console.warn('[Main] Old-profile meeting import skipped:', e?.message || e);
+        });
+      } catch (e: any) {
+        console.warn('[Main] Old-profile meeting import skipped:', e?.message || e);
+      }
+    }, 3000);
+    legacyImportTimer.unref?.();
   }
 
   // Recover unprocessed meetings (persistence check)
@@ -9901,6 +12585,40 @@ if (process.env.THINKING_MATRIX === '1') {
   });
 
   logStartupPhase('initializeApp:complete');
+  try { require('./utils/lifecycleTracker').LifecycleTracker.getInstance().markStartedUp(); } catch { /* best-effort */ }
+
+  // Refresh each keyed provider's model catalogue once it is older than its TTL
+  // (LiveModelCatalogService.ttlFor), off the launch path, then re-check hourly:
+  // an app left running for days otherwise kept its launch-time catalogue. The
+  // check is TTL-gated, so most ticks make no network call. Both timers are
+  // cleared on quit so they never start network calls mid-shutdown.
+  const runCatalogRefresh = () => {
+    try {
+      const { LiveModelCatalogService } = require('./services/LiveModelCatalogService');
+      LiveModelCatalogService.getInstance().refreshAllConfiguredProviders().catch((err: any) => {
+        console.warn('[Main] Background live model catalog refresh encountered error:', err?.message);
+      });
+    } catch (e: any) {
+      console.warn('[Main] Could not initiate background live model catalog refresh:', e?.message);
+    }
+  };
+  const catalogRefreshTimer = setTimeout(runCatalogRefresh, 15000);
+  // Hourly; mirrors LiveModelCatalogService.BACKGROUND_CHECK_MS without a
+  // second require outside the try above.
+  const catalogRefreshInterval = setInterval(runCatalogRefresh, 60 * 60 * 1000);
+  catalogRefreshInterval.unref?.();
+  app.once('before-quit', () => {
+    clearTimeout(catalogRefreshTimer);
+    clearInterval(catalogRefreshInterval);
+  });
+
+  // The local MCP server (Settings › Connections): back on only if the user left
+  // it on. Off the launch path; stopped in will-quit.
+  const mcpStartTimer = setTimeout(() => {
+    try { require('./services/outputs/outputsIpc').startMcpServerIfEnabled(); } catch { /* optional */ }
+  }, 4000);
+  mcpStartTimer.unref?.();
+  app.once('before-quit', () => clearTimeout(mcpStartTimer));
 
   maybeForceDevPermissionBanner(appState);
 
@@ -9990,6 +12708,9 @@ if (process.env.THINKING_MATRIX === '1') {
       const { disposeExtensions } = require('./services/extensions/appWiring');
       void disposeExtensions();
     } catch { /* teardown must never block a quit */ }
+    // The local MCP server: drop its connections and stop listening. Its server is
+    // unref'd, so even an unfinished close never holds the quit on either system.
+    try { require('./services/outputs/outputsIpc').stopMcpServerOnQuit(); } catch { /* never blocks a quit */ }
     appState.stopNativeOomTraceSampling();
     nativeOomTrace.stop('will-quit');
     stopAppManagedHindsight('will-quit');
@@ -10169,26 +12890,50 @@ if (process.env.THINKING_MATRIX === '1') {
 
   // Local embedding workers must be idle before the process exits (2026-09-22):
   // quitting while one was inside a native ONNX call aborted the app with
-  // SIGABRT (see LocalEmbeddingProvider.shutdownForQuit). Deferred ONCE, only
-  // when a worker still owes a reply, and bounded so a wedged worker cannot
-  // hold the quit hostage. Same code path on macOS and Windows: both run the
-  // worker on a Node worker_thread that process exit tears down.
+  // SIGABRT (see LocalEmbeddingProvider.shutdownForQuit). Deferred ONCE and
+  // bounded so a wedged worker cannot hold the quit hostage. Same code path on
+  // macOS and Windows: both run the worker on a Node worker_thread that
+  // process exit tears down.
+  //
+  // 2026-10-14: the same is true of EVERY ONNX worker, not only the embedder —
+  // local STT (a quit during a meeting lands mid-inference almost by
+  // definition), a model download in its final load, the reranker, the router.
+  // Process exit stops a worker thread exactly as terminate() does. So the
+  // quit is now deferred whenever any of them is alive: the embedder first
+  // finishes the batch it owes (losing it loses indexed chunks), then every
+  // live worker is asked to exit and the quit waits until they have. An idle
+  // worker is gone in milliseconds; a busy one when its current native call
+  // returns. If one outlasts the bound the quit goes ahead anyway.
   let localEmbeddingQuitDrainStarted = false;
   const LOCAL_EMBEDDING_QUIT_DRAIN_MS = 5_000;
+  // A worker reads the stop request only once its current native call returns.
+  // Measured per call on an M4 (2026-10-14): Whisper Medium encoder ~4.3 s,
+  // Large v3 Turbo 8-11 s, both on 4 threads; slower machines take longer, and
+  // loading a large model is one call too. Quitting before it returns aborts
+  // the app, so the bound covers the slowest model this app offers. Idle
+  // workers exit in milliseconds, so an ordinary quit is not slowed.
+  const ONNX_WORKER_QUIT_WAIT_MS = 15_000;
   /** True when the quit was deferred; before-quit returns and re-runs on app.quit(). */
   const deferQuitForLocalEmbeddingDrain = (event: Electron.Event): boolean => {
     if (localEmbeddingQuitDrainStarted) return false;
     localEmbeddingQuitDrainStarted = true;
     try {
       const { LocalEmbeddingProvider } = require('./rag/providers/LocalEmbeddingProvider');
-      if (!LocalEmbeddingProvider.hasInFlightWorkForQuit()) return false;
+      const { liveOnnxWorkerCount, retireAllOnnxWorkers } = require('./utils/onnxWorkerShutdown');
+      if (!LocalEmbeddingProvider.hasInFlightWorkForQuit() && liveOnnxWorkerCount() === 0) return false;
       event.preventDefault();
       appState.setQuitting(true);
       const startedAt = Date.now();
-      console.log('[Main] Quit deferred: waiting for the local embedding worker to finish its current batch...');
+      console.log(`[Main] Quit deferred: stopping ${liveOnnxWorkerCount()} local model worker(s) before exit...`);
       void LocalEmbeddingProvider.shutdownAllForQuit(LOCAL_EMBEDDING_QUIT_DRAIN_MS)
         .then((outcomes: string[]) => console.log(`[Main] Local embedding workers stopped for quit in ${Date.now() - startedAt}ms: ${outcomes.join(', ')}`))
         .catch((e: unknown) => console.warn('[Main] Local embedding quit drain failed; quitting anyway:', e))
+        .then(() => retireAllOnnxWorkers(ONNX_WORKER_QUIT_WAIT_MS))
+        .then((r: { asked: number; stillAlive: number }) => {
+          if (r.asked > 0) console.log(`[Main] Local model workers stopped for quit in ${Date.now() - startedAt}ms: ${r.asked - r.stillAlive}/${r.asked} exited`);
+          if (r.stillAlive > 0) console.warn(`[Main] ${r.stillAlive} local model worker(s) still inside a native call at the quit deadline; quitting anyway.`);
+        })
+        .catch((e: unknown) => console.warn('[Main] Local model worker quit stop failed; quitting anyway:', e))
         .finally(() => app.quit());
       return true;
     } catch (e) {
@@ -10217,6 +12962,8 @@ if (process.env.THINKING_MATRIX === '1') {
     try {
       appState.stopDefaultOutputWatcherForShutdown?.();
       appState.disposeAutoAnswerForShutdown?.();
+      // The Chromium capture fallback's hidden window, if one was made.
+      require('./audio/fallback/captureHost').disposeCaptureHost();
     } catch (e) {
       console.error('[main] Failed to stop DefaultOutputWatcher during shutdown:', e);
     }
@@ -10224,6 +12971,7 @@ if (process.env.THINKING_MATRIX === '1') {
     // A meeting still running when the app quits never reaches endMeeting, so
     // its funnel end is recorded here: written to the queue file synchronously
     // and sent at the next launch. Does nothing when no meeting is running.
+    // (Its transcript is written for recovery by registerQuitFlush, above.)
     try { require('./services/FunnelTelemetry').funnelTelemetry.meetingEnded(appState.getIntelligenceManager().getAnswerCount()); } catch { /* analytics never blocks a quit */ }
 
     // 2026-07-08: TRUNCATE the SQLite WAL file early in shutdown.
@@ -10412,6 +13160,6 @@ initializeApp().catch((err) => {
   // gate renders its own dialog and exits from its dedicated handler, so skip
   // it here and let that path own the user-facing message.
   if (!isNativeArchGateCrash(err)) {
-    terminateAfterFatalError('initializeApp-failed', 1);
+    terminateAfterFatalError('initializeApp-failed', 1, err);
   }
 })

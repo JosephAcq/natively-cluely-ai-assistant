@@ -156,7 +156,7 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     await h.ft.tick();
     const sent = h.posts.flatMap((p) => p.events);
     assert.deepEqual(sent.map((e) => e.event_type), ['app_first_run', 'app_active_day']);
-    assert.deepEqual(sent[1].props, { days_since_install: 0, has_own_ai: true, has_api_key: false, has_pro: false, meetings_total: 0 });
+    assert.deepEqual(sent[1].props, { days_since_install: 0, has_own_ai: true, has_api_key: false, has_pro: false, meetings_total: 0, surface: 'overlay' });
     for (const e of sent) {
       assert.equal(e.install_id, h.installId());
       assert.equal(e.entitlement, 'byok');
@@ -207,18 +207,36 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     h.ft.meetingStarted();
     const events = h.queue().map((e) => [e.event_type, e.props]);
     assert.deepEqual(events, [
-      ['meeting_started', { first: true, ai: 'own' }],
-      ['meeting_ended', { minutes: 0, first: true }],
-      ['meeting_started', { first: false, ai: 'own' }],
+      ['meeting_started', { first: true, ai: 'own', surface: 'overlay' }],
+      ['meeting_ended', { minutes: 0, first: true, surface: 'overlay', notepad_open: false, notes_typed: false, asks: 0, recipes: 0 }],
+      ['meeting_started', { first: false, ai: 'own', surface: 'overlay' }],
     ]);
     assert.equal(h.state().meetings, 2);
+  });
+
+  test('a Resume (2026-11-02) is reported as one, never first, and not counted as another meeting', async () => {
+    const h = load({ packaged: true });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    await h.ft.tick(); // a new install
+    h.ft.meetingStarted(0, 'notepad', true, true); // the very first start is a resume
+    h.ft.meetingEnded();
+    h.ft.meetingStarted(0, 'notepad');               // then a new meeting
+    h.ft.meetingEnded();
+    const events = h.queue().map((e) => [e.event_type, e.props]);
+    assert.deepEqual(events, [
+      ['meeting_started', { first: false, ai: 'own', surface: 'notepad', resumed: true }],
+      ['meeting_ended', { minutes: 0, first: false, resumed: true, surface: 'notepad', notepad_open: true, notes_typed: false, asks: 0, recipes: 0 }],
+      ['meeting_started', { first: true, ai: 'own', surface: 'notepad' }],
+      ['meeting_ended', { minutes: 0, first: true, surface: 'notepad', notepad_open: true, notes_typed: false, asks: 0, recipes: 0 }],
+    ], 'resumed only on the resume, so other meetings send what they always did');
+    assert.equal(h.state().meetings, 1, 'the resume continued a meeting; only the new one counts');
   });
 
   test('an install that upgraded into this code never has a "first" meeting', () => {
     const h = load({ packaged: true, state: { firstRunSent: true, lastActiveDay: '', meetings: 0 } });
     h.ft.setSnapshotResolver(() => SNAPSHOT);
     h.ft.meetingStarted();
-    assert.deepEqual(h.queue()[0].props, { first: false, ai: 'own' });
+    assert.deepEqual(h.queue()[0].props, { first: false, ai: 'own', surface: 'overlay' });
   });
 
   test('a key entry carries how long ago the trial started and the own-keys exit happened', () => {
@@ -233,10 +251,21 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     assert.equal(h.queue().at(-1).props.kind, 'pro_licence');
   });
 
+  // A tagged checkout link goes to Dodo by way of heynatively.com/checkout,
+  // which adds the affiliate referral (checkoutLinks.mjs viaWebsiteCheckout).
+  // Returns the Dodo link it carries.
+  const throughWebsite = (opened) => {
+    const hop = new URL(opened);
+    assert.equal(hop.origin + hop.pathname, 'https://heynatively.com/checkout');
+    const to = new URL(hop.searchParams.get('to'));
+    assert.equal(to.origin + to.pathname, PRO_LINK);
+    return to;
+  };
+
   test('a checkout link is tagged with this install; other links and odd surfaces are handled', () => {
     const h = load({ packaged: true });
     const tagged = h.ft.tagOutgoingUrl(PRO_LINK, 'quota_banner');
-    const url = new URL(tagged.url);
+    const url = throughWebsite(tagged.url);
     assert.equal(url.searchParams.get('metadata_install_id'), h.installId());
     assert.equal(url.searchParams.get('metadata_surface'), 'quota_banner');
     assert.deepEqual([tagged.checkout, tagged.product, tagged.surface], [true, 'api_pro', 'quota_banner']);
@@ -251,7 +280,7 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     const openedUrls = [];
     const ok = await h.ft.openOutgoing(PRO_LINK, 'other', async (u) => { openedUrls.push(u); });
     assert.equal(ok, true);
-    const url = new URL(openedUrls[0]);
+    const url = throughWebsite(openedUrls[0]);
     assert.equal(url.searchParams.get('metadata_install_id'), h.installId());
     assert.equal(url.searchParams.get('metadata_surface'), 'other');
     assert.equal(url.searchParams.get('metadata_product'), 'api_pro');
@@ -289,7 +318,11 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
   test('the window-open handler sends https links through that opener, on every window', () => {
     const src = fs.readFileSync(path.join(ROOT, 'electron/main.ts'), 'utf8');
     const a = src.indexOf("app.on('web-contents-created'");
-    const block = src.slice(a, src.indexOf("return { action: 'deny' };", a));
+    // The hook's whole body: since 2026-12-02 the window-open handler and the
+    // will-navigate guard both hand links to one sendLinkOutside below them.
+    const block = src.slice(a, src.indexOf("app.on('browser-window-created'", a));
+    assert.match(block, /setWindowOpenHandler\(\(\{ url \}\) => \{\s*sendLinkOutside\(url, 'window\.open'\);\s*return \{ action: 'deny' \};/);
+    assert.match(block, /event\.preventDefault\(\);\s*sendLinkOutside\(url, 'navigation'\);/);
     assert.match(block, /if \(shouldOpenExternally\(url\)\) \{/);
     assert.match(block, /funnelTelemetry\.openOutgoing\(url, 'other', open\)/);
     assert.match(block, /const open = \(target: string\) => shell\.openExternal\(target\);/);
@@ -370,6 +403,73 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     });
   });
 
+  // ── The notepad (2026-11-01) ───────────────────────────────────────────────
+
+  test('a notepad meeting says so, and its end carries what was done in the notepad, as counts', () => {
+    const h = load({ packaged: true, state: { firstRunSent: true } });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    h.ft.meetingStarted(0, 'notepad');
+    h.ft.notepadUsed('notes_typed');
+    h.ft.notepadUsed('notes_typed');           // every keystroke: still one yes
+    h.ft.notepadUsed('ask');
+    h.ft.notepadUsed('ask');
+    h.ft.notepadUsed('recipe', { recipe: 'what-did-i-miss' });
+    h.ft.meetingEnded(0);
+    const started = h.queue().find((e) => e.event_type === 'meeting_started');
+    const ended = h.queue().find((e) => e.event_type === 'meeting_ended');
+    assert.equal(started.props.surface, 'notepad');
+    assert.deepEqual(ended.props, { minutes: 0, first: false, answers: 0, surface: 'notepad', notepad_open: true, notes_typed: true, asks: 2, recipes: 1 });
+    // Once per action, recipe and phase a day; the recipe goes as its id with "_".
+    const used = h.queue().filter((e) => e.event_type === 'notepad_used').map((e) => e.props);
+    assert.deepEqual(used, [
+      { action: 'notes_typed', phase: 'live' },
+      { action: 'ask', phase: 'live' },
+      { action: 'recipe', phase: 'live', recipe: 'what_did_i_miss' },
+    ]);
+  });
+
+  test('an overlay meeting with the notepad opened partway counts it as open', () => {
+    const h = load({ packaged: true, state: { firstRunSent: true } });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    h.ft.meetingStarted(0, 'overlay', false);
+    h.ft.notepadUsed('opened');
+    h.ft.meetingEnded(0);
+    const ended = h.queue().find((e) => e.event_type === 'meeting_ended');
+    assert.equal(ended.props.surface, 'overlay');
+    assert.equal(ended.props.notepad_open, true);
+    assert.equal(ended.props.asks, 0);
+  });
+
+  test('notepad_used: unknown actions and recipes are refused; after Stop it is the ended phase; a switch reports only a change', () => {
+    const h = load({ packaged: true, state: { firstRunSent: true } });
+    assert.equal(h.ft.notepadUsed('typed_a_secret'), 'invalid');
+    assert.equal(h.ft.notepadUsed('recipe', { recipe: 'not-a-recipe' }), 'invalid');
+    assert.equal(h.ft.notepadUsed('notes_copied', { phase: 'ended' }), 'queued');
+    assert.equal(h.ft.notepadUsed('notes_copied', { phase: 'ended' }), 'duplicate');
+    assert.equal(h.ft.notepadUsed('opened'), 'queued', 'no meeting running: the idle phase');
+    assert.equal(h.ft.meetingSurfaceSet('overlay', 'overlay'), 'duplicate');
+    assert.equal(h.ft.meetingSurfaceSet('overlay', 'notepad'), 'queued');
+    const rows = h.queue().map((e) => [e.event_type, e.props]);
+    assert.deepEqual(rows, [
+      ['notepad_used', { action: 'notes_copied', phase: 'ended' }],
+      ['notepad_used', { action: 'opened', phase: 'idle' }],
+      ['meeting_surface_set', { to: 'notepad' }],
+    ]);
+  });
+
+  test('notepad_used is off with Usage statistics off, and in an unpackaged build', () => {
+    assert.equal(load({ packaged: true, settings: { telemetryEnabled: false } }).ft.notepadUsed('opened'), 'disabled');
+    assert.equal(load({ packaged: false }).ft.notepadUsed('opened'), 'disabled');
+  });
+
+  test('the daily snapshot says what a meeting opens on this install', async () => {
+    const h = load({ packaged: true, settings: { meetingSurface: 'notepad' } });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    await h.ft.tick();
+    const day = h.posts.flatMap((p) => p.events).find((e) => e.event_type === 'app_active_day');
+    assert.equal(day.props.surface, 'notepad');
+  });
+
   // ── Registering the install ────────────────────────────────────────────────
 
   test('an install registers once, keeps its token on disk, and does not register again', async () => {
@@ -448,7 +548,9 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     assert.match(src, /const FIRST_TICK_MS = 30_000;/);
     assert.match(src, /const first = setTimeout\(\(\) => \{ void this\.tick\(\); \}, FIRST_TICK_MS\);/);
     assert.match(src, /yieldFn: \(\) => new Promise<void>\(\(resolve\) => \{ setImmediate\(resolve\); \}\),/);
-    assert.match(src, /shouldPause: \(\) => this\.meetingStartedAt !== null,/);
+    // A meeting holds the puzzle back, unless a crash report waits (2026-12-07): then it rests between slices.
+    assert.match(src, /shouldPause: \(\) => this\.meetingStartedAt !== null && !this\.crashReportWaiting,/);
+    assert.match(src, /restMs: \(\) => \(this\.meetingStartedAt !== null \? INSTALL_MEETING_REST_MS : 0\),/);
     assert.ok(!/worker_threads|new Worker\(/.test(src));
   });
 
@@ -458,5 +560,46 @@ describe('FunnelTelemetry', { skip: HAVE_BUILD ? false : 'run `npm run build:ele
     h.ft.track('trial_expired');
     const files = fs.readdirSync(h.userData).filter((f) => f.startsWith('funnel_'));
     assert.deepEqual(files.sort(), ['funnel_queue.json', 'funnel_state.json']);
+  });
+
+  // ── What to answer presses (2026-11-19) ────────────────────────────────────
+  // "No answer and no failure" in ~20% of meetings with a press: each press is
+  // now counted by what it gave, and a press still running at the end says so.
+
+  test('meeting_ended counts presses by what they gave, and a press still running as waiting', () => {
+    const h = load({ packaged: true, state: { firstRunSent: true } });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    const t0 = Date.now();
+    h.ft.meetingStarted(0, 'overlay');
+    h.ft.answerPressStarted()('answered');
+    h.ft.answerPressStarted()('empty');
+    h.ft.answerPressStarted()('message');
+    const fail = h.ft.answerPressStarted(); fail('failed'); fail('answered'); // a second call changes nothing
+    h.ft.answerPressStarted(t0 - 42_000);          // never finishes before the end
+    h.ft.meetingEnded(1);
+    const ended = h.queue().find((e) => e.event_type === 'meeting_ended');
+    assert.equal(ended.props.presses, 5);
+    assert.equal(ended.props.presses_answered, 1);
+    assert.equal(ended.props.presses_empty, 1);
+    assert.equal(ended.props.presses_message, 1);
+    assert.equal(ended.props.presses_failed, 1);
+    assert.equal(ended.props.presses_waiting, 1);
+    assert.ok(ended.props.wait_secs >= 42 && ended.props.wait_secs < 60, `wait_secs ${ended.props.wait_secs}`);
+  });
+
+  test('a meeting with no press keeps its old shape; a press outside a meeting or finishing after it counts nowhere', () => {
+    const h = load({ packaged: true, state: { firstRunSent: true } });
+    h.ft.setSnapshotResolver(() => SNAPSHOT);
+    h.ft.answerPressStarted()('answered');           // no meeting
+    h.ft.meetingStarted(0, 'overlay');
+    const late = h.ft.answerPressStarted();
+    h.ft.meetingEnded(0);
+    h.ft.meetingStarted(0, 'overlay');
+    late('answered');                                // finished in the next meeting
+    h.ft.meetingEnded(0);
+    const ended = h.queue().filter((e) => e.event_type === 'meeting_ended');
+    assert.equal(ended[0].props.presses, 1);
+    assert.equal(ended[0].props.presses_waiting, 1);
+    assert.equal('presses' in ended[1].props, false, 'the second meeting had no press of its own');
   });
 });

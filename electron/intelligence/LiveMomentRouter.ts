@@ -24,6 +24,7 @@ import {
   type SpeakabilityTarget,
 } from '../llm';
 import type { ExtractedQuestion } from '../llm/transcriptQuestionExtractor';
+import { getRegisteredAnswerLength } from '../llm/answerLength';
 import type { ActiveModeInfo } from '../llm/modeProfiles';
 
 export type LiveMomentAction =
@@ -95,7 +96,7 @@ function actionForAnswerType(answerType: AnswerType, isRefinement: boolean): Liv
   if (answerType === 'lecture_answer') return 'LECTURE_OR_NOTES';
   if (answerType === 'follow_up_answer') return isRefinement ? 'FOLLOW_UP_OR_REFINEMENT' : 'DIRECT_ANSWER';
   if (answerType === 'general_meeting_answer') return 'MEETING_MEMORY_OR_RECAP';
-  if (answerType === 'project_link_answer' || answerType === 'source_code_evidence_answer' || answerType === 'ethical_usage_answer') return 'DIRECT_ANSWER';
+  if (answerType === 'project_link_answer' || answerType === 'source_code_evidence_answer') return 'DIRECT_ANSWER';
   if (answerType === 'unknown_answer') return 'PASSIVE_OR_UNCLEAR';
   return 'DIRECT_ANSWER';
 }
@@ -122,7 +123,10 @@ export function routeLiveMoment(input: LiveMomentRouteInput): LiveMomentDecision
   const explicitCodingContract = detectExplicitCodingContract(question);
   const refinement = isRefinementFollowUp(question);
   const codingContinuation = isCodingContinuation(question);
-  const target = classifyTargetSpeakability(plan.answerType, plan.answerStyle, question);
+  const target = classifyTargetSpeakability(plan.answerType, plan.answerStyle, question, {
+    documentOpenQuestion: plan.documentOpenQuestion,
+    answerLength: plan.documentOpenQuestion ? getRegisteredAnswerLength() : undefined,
+  });
   const action = actionForAnswerType(plan.answerType, refinement);
 
   return {

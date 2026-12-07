@@ -25,6 +25,14 @@ export const CHECKOUT_PRODUCT_BY_DODO_ID = Object.freeze({
   pdt_0NcM7rC2kAb69TFKsZnUU: 'api_ultra',
   pdt_0NbHo6EnXlNPqNcZ14OTi: 'pro_lifetime',
   pdt_0NcM4QBwy0CDcPV9CXaNP: 'pro_yearly',
+  pdt_0NrMWrUcsLyeGzOKbTBvg: 'api_standard_yearly',
+  pdt_0NrMWybuENVytnwJcQqPi: 'api_pro_yearly',
+  pdt_0NrMWz1alVbZKPXvGjxz2: 'api_max_yearly',
+  pdt_0NrMWzLKdFcSU6HozUl55: 'api_ultra_yearly',
+  pdt_0NrMWztmLVYzyt4L9SQJd: 'pack_light',
+  pdt_0NrMX0EGK6xaJYhsWRIla: 'pack_heavy',
+  pdt_0NtIl4rC1vZobRVHwTyl2: 'api_unlimited',
+  pdt_0NtIl4uSV1Y2lelM73ie2: 'api_unlimited_yearly',
 });
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -74,4 +82,29 @@ export function tagCheckoutUrl(url, ctx = {}) {
   if (typeof ctx.surface === 'string' && SURFACE.test(ctx.surface)) add('metadata_surface', ctx.surface);
   if (info.product) add('metadata_product', info.product);
   return { url: out.toString(), checkout: true, product: info.product };
+}
+
+/** The website's checkout hop (natively-website functions/checkout.js). */
+export const WEBSITE_CHECKOUT = 'https://heynatively.com/checkout';
+
+/**
+ * Send a checkout link through the website on its way to Dodo.
+ *
+ * Someone who clicks an affiliate's link, installs Natively and buys from
+ * inside the app never passes the website's checkout buttons, so the
+ * affiliate was not credited. heynatively.com/checkout runs in the browser the
+ * link opens in, which is where the affiliate's link was clicked: it reads the
+ * referral the Affonso pixel left there, adds it as `metadata_affonso_referral`
+ * and redirects to the Dodo link unchanged otherwise. It follows Dodo checkout
+ * links only and sends anything else to /pricing.
+ *
+ * Anything that is not a checkout link, or is already going through the
+ * website, comes back unchanged.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+export function viaWebsiteCheckout(url) {
+  if (!parseCheckoutUrl(url)) return url;
+  return `${WEBSITE_CHECKOUT}?to=${encodeURIComponent(url)}`;
 }

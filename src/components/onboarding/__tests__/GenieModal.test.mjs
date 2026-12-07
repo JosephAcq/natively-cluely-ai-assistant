@@ -290,7 +290,6 @@ const POPUPS = {
   'components/UpdateModal.tsx': 'Update',
   'components/ReviewModal.tsx': 'Review',
   'components/SupportToaster.tsx': 'Support',
-  'components/trial/TrialPromoToaster.tsx': 'Trial promo',
   'components/trial/FreeTrialModal.tsx': 'Trial ended',
   'components/NativelyQuotaBanner.tsx': 'Quota notice',
   'components/HindsightStatusBanner.tsx': 'Long-term memory notice',
@@ -326,13 +325,10 @@ test('onboarding toasters resume once a closing Settings / manager card has gone
 });
 
 test('popups the host unmounts on dismiss report from onClosed, not before the genie', () => {
-  for (const file of ['components/SupportToaster.tsx', 'components/trial/TrialPromoToaster.tsx',
+  for (const file of ['components/SupportToaster.tsx',
     'components/ReviewModal.tsx', 'components/trial/FreeTrialModal.tsx']) {
     assert.ok(code(file).includes('onClosed='), file);
   }
-  const host = code('components/onboarding/OrchestratedToasterHost.tsx');
-  const trial = host.slice(host.indexOf('<TrialPromoToaster'), host.indexOf("case 'quiet_window'"));
-  assert.ok(!trial.includes("onDismiss('trial_promo')()"), 'the trial toaster reports its own dismiss');
 });
 
 test('Update stays mounted so its close can play', () => {
@@ -463,8 +459,10 @@ test('pictures never go through an image URL: the launcher CSP blocks blob: imag
   assert.ok(!/createObjectURL|revokeObjectURL|url\("\$\{/.test(snaps + hook), 'no blob or url() pictures');
   assert.ok(snaps.includes("const bitmap = await createImageBitmap(new Blob([png as BlobPart], { type: 'image/png' }));"));
   assert.ok(hook.includes("band.appendChild(pictureSlice(snap, r0, h, height, radius));"), 'strips are canvases');
-  const harness = read('../genieHarness.html');
-  assert.ok(harness.includes('Content-Security-Policy'), 'the harness meets the same rules as the app');
+  if (existsSync(resolve(SRC, '../genieHarness.html'))) {
+    const harness = read('../genieHarness.html');
+    assert.ok(harness.includes('Content-Security-Policy'), 'the harness meets the same rules as the app');
+  }
 });
 
 // ─── Notices in the corner ──────────────────────────────────────
@@ -529,6 +527,7 @@ test('pictures: a card whose content is new each time keeps none', () => {
   // A see-through (Liquid Glass) card keeps none either: a picture bakes in the
   // backdrop from when it was taken, so the next open would pour out a stale one.
   assert.ok(code('components/HindsightStatusBanner.tsx').includes('keepPictures={false}'), 'long-term memory notice (glass)');
+  assert.ok(code('components/onboarding/PlansToaster.tsx').includes('keepPictures={false}'), 'Natively Plans card (glass)');
   assert.ok(code('components/trial/FreeTrialModal.tsx').includes('keepPictures={false}'), 'trial usage');
 });
 
@@ -542,10 +541,7 @@ test('pictures: a card showing one of several things is keyed by which', () => {
 });
 
 test('pictures: a card that opens reset keeps only its untouched picture', () => {
-  assert.ok(code('components/ReviewModal.tsx').includes('keepPictures={step === "review" && rating === 0 && hoverRating === 0 && !text}'));
-  // The trial promo is remounted fresh for every showing: a picture of it
-  // starting, or of a failed start's message, is never what the next one shows.
-  assert.ok(code('components/trial/TrialPromoToaster.tsx').includes('keepPictures={!starting && !message}'));
+  assert.ok(code('components/ReviewModal.tsx').includes('keepPictures={step === "review" && rating === DEFAULT_RATING && hoverRating === 0 && !text}'));
 });
 
 test('pictures (premium): the Natively API card has one picture per variant', { skip: !existsSync(resolve(SRC, '../premium/src/NativelyApiPromoToaster.tsx')) && 'premium not checked out' }, () => {

@@ -86,7 +86,8 @@ describe('generateJudgeVerdict ladder', () => {
   test('a superseded verdict aborts the rung in flight: the signal reaches every provider call', () => {
     assert.match(JUDGE, /opts: \{ signal\?: AbortSignal \}/);
     assert.match(JUDGE, /abortSignal: signal/, 'Gemini');
-    assert.ok((JUDGE.match(/\{ signal \}/g) || []).length >= 4, 'Groq, OpenAI, DeepSeek and Claude pass the signal');
+    // `maxRetries: 0` rides along since 2026-12-02 (JudgeSkipsRefusedKeys2026_12_02).
+    assert.ok((JUDGE.match(/\{ signal(?:, maxRetries: 0)? \}/g) || []).length >= 4, 'Groq, OpenAI, DeepSeek and Claude pass the signal');
   });
 });
 
@@ -94,6 +95,9 @@ describe('main.ts host wiring', () => {
   test('the controller signal is forwarded to generateJudgeVerdict', () => {
     const MAIN = read('electron/main.ts');
     assert.match(MAIN, /judgeCandidate: async \(req, signal\) =>/);
-    assert.match(MAIN, /generateJudgeVerdict\(buildJudgePrompt\(req\), \{ signal \}\)/);
+    // The prompt comes from the premium module (electron/premium/autoAnswer.ts) and is
+    // counted for the savings card before it is sent.
+    assert.match(MAIN, /const prompt = autoAnswer\.buildJudgePrompt\(req\);/);
+    assert.match(MAIN, /generateJudgeVerdict\(prompt, \{ signal \}\)/);
   });
 });

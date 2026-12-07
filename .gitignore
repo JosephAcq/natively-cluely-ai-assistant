@@ -91,7 +91,15 @@ dist/
 
 # Compiled Apple Speech helper. Built explicitly for local development and
 # injected per target architecture during electron-builder afterPack.
-/resources/apple-speech/corespeechd-asr
+/resources/apple-speech/Natively-asr
+
+# Compiled Parakeet Neural Engine helper (Apple Silicon), the license notices
+# copied beside it, its SwiftPM build tree, and the FluidAudio source it is
+# compiled from. Fetched and built by scripts/build-parakeet-ane.js, never
+# committed.
+/resources/parakeet-ane/
+/native/parakeet-ane/.build/
+/native/parakeet-ane/FluidAudio/
 
 # husky auto-generated machinery — only the user-facing hook files
 # (e.g. .husky/pre-commit) are committed.
@@ -218,6 +226,9 @@ native-module/*.node
 # previous artifact aside before rebuilding (see the win32 branch there). The
 # leftover is deleted once nothing holds it — usually on the next build.
 native-module/*.node.stale-*
+# A module that fails a link check is kept beside as .rejected-<time> for
+# inspection (checkOrReject in build-native.js).
+native-module/*.node.rejected-*
 
 .github/RepoGuide.md
 
@@ -506,6 +517,9 @@ docs/*
 # The local embedding model benchmark (2026-09-21/22): code comments across
 # electron/rag cite its sections (bundled-model choice, catalog recipes, caps).
 !docs/local-embedding-benchmark.md
+# Outlook calendar's Azure app registration steps (2026-10-15): scripts/lib/microsoft-calendar-client.cjs,
+# build-electron.js and the release workflow point here for the client ID.
+!docs/microsoft-calendar-setup.md
 # Per-release notes are published artifacts (linked from the README), not scratch notes.
 !docs/releases/
 !docs/releases/**
@@ -696,6 +710,7 @@ agent-browser.json
 # Dev harnesses, benchmark datasets, and prototype docs
 /actionCardHarness.html
 /aboutSettingsHarness.html
+/unlockProHarness.html
 /aiProvidersTablistHarness.html
 /CLUELY_FONTS.md
 /CLUELY_MEETING_DETECTION.md
@@ -720,3 +735,6 @@ agent-browser.json
 /spotlightArrowsHarness.html
 /thinkingDotHarness.html
 /trialCardHarness.html
+
+# Auto Answer decider graph: a paid, private download (userData), never in the repo or installer
+resources/models/auto-answer-decider/*.onnx

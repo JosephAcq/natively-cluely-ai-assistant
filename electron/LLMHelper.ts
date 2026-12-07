@@ -1,3 +1,4 @@
+import { nativelyApiBase } from './services/nativelyApiBase'
 import { GoogleGenAI, ThinkingLevel } from "@google/genai"
 import Groq from "groq-sdk"
 import OpenAI from "openai"
@@ -6,7 +7,6 @@ import fs from "fs"
 import os from "os"
 import path from "path"
 import { createHash, randomUUID } from "crypto"
-import sharp from "sharp"
 import { ModelVersionManager, ModelFamily, TextModelFamily } from './services/ModelVersionManager'
 import {
   HARD_SYSTEM_PROMPT, GROQ_SYSTEM_PROMPT, OPENAI_SYSTEM_PROMPT, CLAUDE_SYSTEM_PROMPT,
@@ -29,8 +29,34 @@ import { getVisionCapabilityStore, normalizeVisionBaseURL, storedVisionAnswer, s
 import { VisionProbe, VISION_PROBE_QUESTION, VISION_PROBE_SYSTEM } from "./llm/visionProbe"
 import { parseOpenRouterVision } from "./llm/providerVisionData"
 import { trimUserContentToFit, userContentRoomChars } from "./llm/localContextTrim"
-import { getModelCapabilities, selectPromptTier, estimateTokens, truncateTranscriptToFit, getOpenAiMaxOutput, getOpenAiReasoningEffort, claudeAcceptsSamplingParams, claudeThinkingParam, type OpenAiReasoningEffort, type PromptTier, type ModelCapabilities } from "./llm/modelCapabilities"
+import { getModelCapabilities, ollamaRequestContext, selectPromptTier, estimateTokens, truncateTranscriptToFit, getOpenAiMaxOutput, getOpenAiReasoningEffort, claudeAcceptsSamplingParams, claudeThinkingParam, type OpenAiReasoningEffort, type PromptTier, type ModelCapabilities } from "./llm/modelCapabilities"
 import { GeminiPromptCache } from "./llm/GeminiPromptCache"
+import {
+  OPENCODE_ANTHROPIC_BASE,
+  OPENCODE_GOOGLE_BASE,
+  OPENCODE_MAX_OUTPUT_TOKENS,
+  OPENCODE_MESSAGES_FALLBACK_TOKENS,
+  OPENCODE_OPENAI_BASE,
+} from './llm/opencode/constants'
+import {
+  opencodeFastReasoningEffort,
+  opencodeMetaForRoute,
+  opencodePresetMeta,
+  opencodeRoutes,
+  resolveOpencodeFamily,
+  type OpencodeRouteChoice,
+} from './llm/opencode/catalog'
+import { probeOpencodeGoAccess } from './llm/opencode/probe'
+import type { OpencodeApiFamily, OpencodeGoAccess, OpencodeModelMeta } from './llm/opencode/types'
+import {
+  OPENCODE_EMPTY_ANSWER,
+  opencodeError,
+  opencodeGoOnlyError,
+  opencodeGoRefused,
+  opencodePaygWantsGo,
+  opencodeRejectsOutputCap,
+  opencodeRejectsReasoning,
+} from './llm/opencode/errors'
 import { filterOllamaGenerationModels } from "./llm/ollamaGenerationModels"
 import {
   runStreamingVisionFallback,
@@ -45,7 +71,8 @@ import {
   DEFAULT_TEXT_FALLBACK_CONFIG,
   type TextStreamProvider,
 } from "./llm/textStreamFallback"
-import { isPermanentKeyError } from "./llm/providerErrorClassifier"
+import { isPermanentKeyError, PROVIDERS_EXHAUSTED_CODE } from "./llm/providerErrorClassifier"
+import { guardProviderOpen, ProviderCircuitBreaker, sdkRetryOptions, TurnCallBudget } from "./llm/providerCallBudget"
 import { telemetryService } from "./services/telemetry/TelemetryService"
 import {
   ollamaVisionFromShow,
@@ -58,7 +85,16 @@ import { assertProviderDataScopes, getDeniedDataScopes, routeWithScopeFallback, 
 // Outbound-scope vocabulary shared with Context Intelligence V3. ONE mapping of
 // SourceType → privacy toggle: a second copy here is how the two layers would
 // drift into disagreeing about what a `<evidence source_type="RESUME">` block is.
+import type { PromptAssemblyResult } from "./premium/contracts"
 import { applyEnvScopeDenials, sourceTypesForScopes, dataScopeForSourceType, dataScopesForEvidenceMarkup, scopeLabels, DENY_PROVIDER_SCOPES_ENV } from "./context-intelligence/policies/provider-scope-policy"
+// Premium Profile Intelligence blocks (F-BND-04 / A5 D7, 2026-11-13). The
+// legacy scope regexes key on `<candidate_` / `<user_context`; these premium
+// blocks (the target job, salary estimate, company dossier, pivots, mock hints,
+// culture map, negotiation state, the résumé JIT request) matched nothing, so a
+// "Profile & history" denial sent them anyway. All are derived from the
+// user's profile, so all are `profile_history`.
+const PREMIUM_PROFILE_BLOCK_RE = /<(?:target_job|target_job_context|salary_intelligence|company_research|gap_pivot_scripts|mock_question_hint|culture_alignment|live_negotiation_state|profile_jit_evidence_request)\b/i;
+const PREMIUM_PROFILE_BLOCK_STRIP_RE = /<(target_job|target_job_context|salary_intelligence|company_research|gap_pivot_scripts|mock_question_hint|culture_alignment|live_negotiation_state|profile_jit_evidence_request)\b[\s\S]*?<\/\1>\s*/gi;
 // Screen-understanding enforcement (private_vision / vision_only). Lives in
 // LLMHelper so EVERY screenshot-bearing path is covered, not the one IPC
 // handler that used to read the enum.
@@ -71,18 +107,20 @@ import type { TranscriptTurn } from "./llm/transcriptCleaner"
 import { applyCurlVariables, getByPath, injectImageIntoMessages, flattenStructuredJsonAnswer, blockedInfrastructureHost } from './utils/curlUtils';
 import { getImageOptimizer } from './services/screen/ImageOptimizer';
 import { isPhoneImagePath, visionImageEdge } from './utils/phoneImage';
+import { NATIVELY_API_JPEG, isPngOrJpeg, preparedJpeg } from './services/screen/preparedJpeg';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
 import { TRIAL_SENTINEL_KEY } from './config/constants';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { emitNativelyPlanLimit, nativelyLimitErrorMessage } from './llm/nativelyPlanLimitEvents';
+import { interactiveSeedFor } from './llm/interactiveSeed';
+import { GeminiStreamCutError, isGeminiSdkStreamCut } from './llm/geminiStreamCut';
 import axios from 'axios';
 import { createProviderRateLimiters, RateLimiter } from './services/RateLimiter';
 import { chatGptCompatibleModel, CodexCliConfig, CodexCliService, codexSignedOutMessage, DEFAULT_CODEX_CLI_CONFIG, getCodexAuthStatus } from './services/CodexCliService';
 import { AntigravityService } from './services/AntigravityService';
 import { GROQ_PRIMARY_MODEL, groqFallbackFor, isGroqModelGone, groqReasoningParams } from './llm/groqModels';
 import { DirectAssistError } from './direct-assist/errors';
-import { DIRECT_ASSIST_CURRENT_TURN_SPEECH_MARKER } from './direct-assist/requestBuilder';
+import { DIRECT_ASSIST_CURRENT_TURN_SPEECH_MARKER, NATIVELY_API_MESSAGE_CHAR_CAP } from './direct-assist/requestBuilder';
 import { DIRECT_ASSIST_LADDER_INELIGIBLE_PROVIDERS } from './direct-assist/types';
 import type {
   DirectAssistDispatchRequest,
@@ -90,8 +128,7 @@ import type {
   DirectAssistRung,
   DirectAssistSelection,
 } from './direct-assist/types';
-const execAsync = promisify(exec);
-const NATIVELY_API_URL = (process.env.NATIVELY_API_URL || 'https://api.natively.software').replace(/\/+$/, '');
+const NATIVELY_API_URL = nativelyApiBase();
 
 function nowMs(): number {
   try {
@@ -155,13 +192,17 @@ const GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
 const GROQ_MODEL = GROQ_PRIMARY_MODEL
 import { GROQ_VISION_MODEL, isRetiredModelId as isRetiredGroqModelId } from './llm/groqModels'
 import { DEEPSEEK_DEFAULT_MODEL, deepseekWireModel, isDeepseekModelId } from './llm/deepseekModels'
+import { isOpenAiModelId } from './llm/openaiModels'
 import {
+  AGENTROUTER_DEFAULT_MODEL,
   AGENTROUTER_JUDGE_MODEL,
   agentRouterError,
   agentRouterProtocolFor,
+  agentRouterReasoningEffort,
   agentRouterWireModel,
   isAgentRouterClaudeWireModel,
   isAgentRouterModelId,
+  pickAgentRouterModel,
 } from './llm/agentRouter'
 import { createAgentRouterClients } from './llm/agentRouterClients'
 import { stripLeadingReasoningBlock } from './llm/reasoningTagFilter'
@@ -208,11 +249,40 @@ const CLAUDE_MODEL = "claude-sonnet-4-6"
 // judge budget for the ladder beneath. The variance here is real and the deeper
 // lever is prompt size: JUDGE_PROMPT_RULES alone is 7420 chars of the ~12.2k
 // total, so trimming the boilerplate would buy more than any timeout tuning.
+/**
+ * A non-streaming Natively answer that may be long (chatWithGemini: the
+ * follow-up email, the suggestion path). The server lets a JSON DeepSeek
+ * answer run up to 30 s (natively-api DEEPSEEK_JSON_CAP_MS) so a long one is
+ * not thrown away; generateWithNatively's 8 s default hung up first. Live,
+ * 10-12 Nov: 180 requests in 50 h cancelled at 7.8-7.9 s while DeepSeek was
+ * still writing (body read aborted), paid for and lost; a Natively-only user
+ * has no other provider for chatWithGemini to fall back to.
+ */
+export const NATIVELY_LONG_TEXT_TIMEOUT_MS = 30_000
 const FAST_MODEL_JUDGE_RUNG_TIMEOUT_MS = 1800
 /** OpenRouter's judge model: the small tier Natively's decision route also runs. */
 export const OPENROUTER_JUDGE_MODEL = 'openrouter/google/gemini-3.1-flash-lite'
 /** The judge's LAST model rung (the gateway, else Natively) may use most of the controller's 2.5 s. */
 const LAST_JUDGE_RUNG_TIMEOUT_MS = 2300
+/**
+ * How long the Auto Answer judge skips one of the user's own keys after the
+ * provider refused it for good (invalid key, no credits: isPermanentKeyError).
+ * Live 2026-12-02: an invalid Gemini key and an OpenAI key with no credits
+ * cost ~3.5 s on EVERY question (the OpenAI SDK retries a 429 twice), so the
+ * 1.9 s judge deadline passed before the Natively rung was reached. Not for the
+ * session: credits can be added without re-entering the key.
+ */
+export const JUDGE_DEAD_KEY_SKIP_MS = 10 * 60_000
+/** The judge's own-key rungs, as judgeDeadKeys names them. */
+export type JudgeKeyRung = 'gemini' | 'groq' | 'openai' | 'deepseek' | 'claude'
+const JUDGE_KEY_RUNGS = Object.freeze(['gemini', 'groq', 'openai', 'deepseek', 'claude'] as const)
+/** A refused key out of credit (billing / quota / 402), else refused as a key. Only called on isPermanentKeyError. */
+export function ownKeyRefusalReason(err: unknown): 'no_credit' | 'invalid' {
+  const status = Number((err as { status?: unknown })?.status);
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+  return status === 402 || /billing|insufficient[_ ]?(?:credit|quota|funds|balance)|no credits?|out of credits?|payment required|\b402\b|exceeded your current quota/.test(msg)
+    ? 'no_credit' : 'invalid';
+}
 /**
  * First-token budgets for the Gemini TEXT cascade, per rung.
  *
@@ -230,8 +300,9 @@ const LAST_JUDGE_RUNG_TIMEOUT_MS = 2300
 export const GEMINI_TEXT_TTFT_MS = Object.freeze({ flashLite: 2_500, flash: 5_000, pro: 10_000 })
 // Ceiling for a fast call made with no caller signal (the preferFast callers).
 const FAST_MODEL_DEFAULT_TIMEOUT_MS = 8000
-// Codex's measured first token is 1.7-2.0 s (gpt-5.5; see DEFAULT_CODEX_CLI_CONFIG),
-// before a single token of reply. A fast rung with a smaller budget cannot be
+// Codex's measured first token was 1.7-2.0 s (gpt-5.5, 2026-09-11). gpt-5.6-luna,
+// the default since gpt-5.5 was refused (see DEFAULT_CODEX_CLI_CONFIG), measured
+// 0.9-1.1 s on a one-line prompt; a real answer prompt is far longer. A fast rung with a smaller budget cannot be
 // met on Codex — the judge rung (1.8 s) and the query rewrite (1.5 s) would
 // spend their whole budget and then fall through anyway — so a Codex
 // Background Model skips them and they run their own ladders at once.
@@ -240,10 +311,10 @@ const CODEX_FAST_MIN_BUDGET_MS = 3000
 // Background Model: resolveFastModelFamily() does not return it, so the picker
 // cannot offer it and callFastModel never sees it.
 type FastModelFamily = 'openai' | 'groq' | 'gemini' | 'deepseek' | 'claude' | 'codex' | 'natively'
-  | 'openrouter' | 'litellm' | 'nvidia_nim' | 'ninerouter' | 'fluxion' | 'agentrouter'
+  | 'openrouter' | 'litellm' | 'nvidia_nim' | 'ninerouter' | 'fluxion' | 'agentrouter' | 'opencode'
 // Background Model families on an endpoint the user supplies — the same set
 // activeModelIsUserEndpoint() names for an Active Model.
-const FAST_PICK_USER_ENDPOINT_FAMILIES: ReadonlySet<FastModelFamily> = new Set(['litellm', 'nvidia_nim', 'openrouter', 'fluxion', 'ninerouter', 'agentrouter'])
+const FAST_PICK_USER_ENDPOINT_FAMILIES: ReadonlySet<FastModelFamily> = new Set(['litellm', 'nvidia_nim', 'openrouter', 'fluxion', 'ninerouter', 'agentrouter', 'opencode'])
 /** Per-call overrides for streamWithAgentRouter (the fast-model seam's small cap and temperature 0). */
 type AgentRouterCallOptions = { maxTokens?: number; temperature?: number }
 const OPENAI_JUDGE_MODEL = "gpt-5.5"
@@ -436,6 +507,22 @@ const INTERACTIVE_CONNECT_TIMEOUT_MS = 4_000;
 const DIRECT_ASSIST_CONNECT_TIMEOUT_MS = 15_000;
 const DIRECT_ASSIST_VISION_CONNECT_TIMEOUT_MS = 30_000;
 
+// Live screenshot turns on the Natively API (2026-11-26). The API writes its
+// SSE headers together with the first token, so INTERACTIVE_CONNECT_TIMEOUT_MS
+// on this request measures image upload + the vision model's first token, not
+// a connect: 2.1-4.0s measured, and over 4s often enough that the 4s timer
+// killed a healthy request, the retry was killed the same way, and 8s of the
+// 13s turn were gone with no answer. The request is no longer killed at 4s.
+// If it has not produced a token by NATIVELY_VISION_HEDGE_MS, an identical
+// request starts beside it and whichever answers first is shown; the other is
+// cancelled. A request that fails outright starts the copy at once. The copy
+// replaces the old second attempt, so a turn still sends at most two.
+const NATIVELY_VISION_HEDGE_MS = 4_000;
+// With a working spare provider behind it, the pair is given up at 9s so the
+// spare still has ~4s of the 13s turn (LIVE_TOTAL_HARD_TIMEOUT_MS). With no
+// spare, the turn's own ceiling is the only limit.
+const NATIVELY_VISION_TTFT_WITH_SPARE_MS = 9_000;
+
 // First-useful-token budget for the Natively gateway on the TEXT path. Larger than
 // the shared 2.5s text default because the gateway's server-side fallback chain can
 // land on MiniMax (first token 3.3-7.7s); a 2.5s cap aborts it before it speaks.
@@ -479,7 +566,11 @@ const MIN_USEFUL_RUNG_MS = 3_000;
 // run-to-run variance and keeps the race winner's STYLE consistent with the
 // primary. Vision/multimodal temps are left untouched.
 const INTERACTIVE_TEMPERATURE = 0.2; // "very low" per report; avoids degenerate-0 loops some models show
-const INTERACTIVE_SEED = 7;          // fixed seed where the SDK supports it (Groq/DeepSeek; Gemini via config). NOT sent to OpenAI: reasoning models (gpt-5/o-series) reject non-default seed/temperature with a 400.
+// Fixed seed where the SDK supports it (Groq/DeepSeek; Gemini via config), as
+// interactiveSeedFor's BASE: an identical prompt sent again within minutes (a
+// retry after a hang or an empty answer) gets the next seed, so one prompt
+// that makes a model hang cannot hang on every retry. NOT sent to OpenAI:
+// reasoning models (gpt-5/o-series) reject non-default seed/temperature with a 400.
 
 // Canned-fallback phrases that mean the model gave up entirely, not phrases
 // that might legitimately appear inside a real answer. Matched only when the
@@ -693,6 +784,44 @@ export class LLMHelper {
   // separate client for the same reason: credentials, outbound scopes and
   // telemetry stay provider-specific.
   private _ninerouterClient: OpenAI | null = null
+  // OpenCode fronts FOUR wire protocols behind one key, so it needs one client
+  // per SDK surface: OpenAI (chat.completions AND responses) and Anthropic
+  // (messages). Gemini is a raw fetch — see streamOpencodeGenerateContent.
+  private _opencodeOpenAIClient: OpenAI | null = null
+  private _opencodeAnthropicClient: Anthropic | null = null
+  private opencodeApiKey: string | null = null
+  // Cold-start metadata: the presets, so a selected preset dispatches even
+  // before the first catalogue fetch lands. Replaced wholesale by setOpencodeConfig.
+  private opencodeModelMeta: Record<string, OpencodeModelMeta> = opencodePresetMeta()
+  /**
+   * Whether the saved key has OpenCode Go, as Go's usage endpoint answered it
+   * (probeOpencodeGoAccess) — never inferred from a chat error. Set by the
+   * catalogue fetch (ipcHandlers) and by a re-read when a route refusal says
+   * it may be stale; persisted through the listener; reset with the key. Read
+   * through opencodeGoAccessNow(): a bare-prototype harness never runs this.
+   */
+  private opencodeGoAccess: OpencodeGoAccess = 'unknown'
+  private opencodeGoAccessListener: ((access: OpencodeGoAccess, apiKey: string) => void) | null = null
+  /** Last usage-endpoint read, so a burst of refused turns asks once, not per turn. */
+  private opencodeGoProbe: { key: string; at: number; result: Promise<OpencodeGoAccess>; unknown?: boolean } | null = null
+  /**
+   * Stable per-process session id for OpenCode's Go tier.
+   *
+   * Go REQUIRES `x-opencode-session` on every request ("Request is missing
+   * x-opencode-session and cannot be routed efficiently", measured live
+   * 2026-11-19) and asks clients to identify themselves with their own user
+   * agent. One id per process is the documented contract — stable for routing
+   * and prompt caching, not per request.
+   *
+   * Lazy on purpose: a bare-prototype harness never runs field initializers,
+   * and an `undefined` header is exactly the 400 this exists to prevent.
+   */
+  private opencodeSession: string | null = null
+  // Per-baseUrl clients. A Go key serves the same model on a different base
+  // (`.../inference/go/...`); reusing the primary client would send a Go id to
+  // the pay-as-you-go endpoint and answer 402 "Insufficient balance".
+  private _opencodeOpenAIClients: Map<string, OpenAI> | undefined
+  private _opencodeAnthropicClients: Map<string, Anthropic> | undefined
 
   private get client(): GoogleGenAI | null { return this.isProviderDisabled('gemini') ? null : this._client }
   private set client(v: GoogleGenAI | null) { this._client = v }
@@ -731,6 +860,14 @@ export class LLMHelper {
   // returning null is what actually stops a switched-off 9Router being called.
   private get ninerouterClient(): OpenAI | null { return this.isProviderDisabled('ninerouter') ? null : this._ninerouterClient }
   private set ninerouterClient(v: OpenAI | null) { this._ninerouterClient = v }
+  // These two getters ARE the disabled-provider guard for OpenCode, for the
+  // reason the Fluxion pair above spells out: PROVIDER_LABEL_FAMILY's entry is
+  // only a backstop, and returning null here is what actually stops a
+  // switched-off OpenCode from being called.
+  private get opencodeOpenAIClient(): OpenAI | null { return this.isProviderDisabled('opencode') ? null : this._opencodeOpenAIClient }
+  private set opencodeOpenAIClient(v: OpenAI | null) { this._opencodeOpenAIClient = v }
+  private get opencodeAnthropicClient(): Anthropic | null { return this.isProviderDisabled('opencode') ? null : this._opencodeAnthropicClient }
+  private set opencodeAnthropicClient(v: Anthropic | null) { this._opencodeAnthropicClient = v }
 
   /**
    * The user's switched-off providers, read LIVE on every question.
@@ -752,6 +889,22 @@ export class LLMHelper {
 
   private isProviderDisabled(family: string): boolean {
     return isProviderFamilyDisabled(family, this.getDisabledProviderFamilies());
+  }
+
+  /**
+   * An automatically chosen AgentRouter model (judge, structured ladder),
+   * checked against the fetched catalogue LIVE, like the disabled list above:
+   * AgentRouter retires models between releases, and a fixed id that is gone
+   * 503s on every call. See pickAgentRouterModel.
+   */
+  private agentRouterAutoModel(wanted: string): string {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const rows = CredentialsManager.getInstance().getCloudFetchedModels?.('agentrouter');
+      return pickAgentRouterModel(wanted, Array.isArray(rows) ? rows.map((m: any) => m?.id) : []);
+    } catch {
+      return wanted;
+    }
   }
 
   /** Error text for "nothing left to try", which reads very differently when
@@ -874,6 +1027,23 @@ export class LLMHelper {
   // no DB write, so it costs nothing per request.
   private deepseekPermanentlyDead: boolean = false;
 
+  /**
+   * The user's own keys the provider refused for good on a judge rung or a
+   * fast-model call (callFastModel), until when they are skipped
+   * (JUDGE_DEAD_KEY_SKIP_MS). Cleared by that provider's key setter.
+   * Lazily created: suites build this class without running field initialisers.
+   */
+  private judgeDeadKeys?: Map<JudgeKeyRung, number>;
+  /** Own-key refusals so far (noteJudgeKeyRefused): the judge sees whether its fast pick was refused. */
+  private ownKeyRefusals?: number;
+  /** Refused own keys already reported (onOwnKeyRefused): once per key, again after its setter runs. */
+  private ownKeyRefusalReported?: Set<JudgeKeyRung>;
+  /**
+   * Set by main: one of the user's own keys was refused for good. The overlay
+   * says so (overlay/ownKeyRefusedCopy.mjs); before, the app skipped it in silence.
+   */
+  public onOwnKeyRefused: ((info: { provider: JudgeKeyRung; reason: 'no_credit' | 'invalid' }) => void) | null = null;
+
   // One-shot log flag — `DeepSeek permanently disabled…` only fires the first
   // time the chain skips after the breaker trips. Without this, every chat
   // for the rest of the session would emit the same warning line.
@@ -952,7 +1122,7 @@ export class LLMHelper {
       const c: any = this.activeCurlProvider;
       return `curl:${c.id}:${c.curlCommand ? String(c.curlCommand).length : ''}`;
     }
-    if (this.isLiteLLMModel(this.currentModelId) || this.isNvidiaNimModel(this.currentModelId) || this.isOpenRouterModel(this.currentModelId) || this.isFluxionModel(this.currentModelId) || this.isNinerouterModel(this.currentModelId) || this.isAgentRouterModel(this.currentModelId)) {
+    if (this.isLiteLLMModel(this.currentModelId) || this.isNvidiaNimModel(this.currentModelId) || this.isOpenRouterModel(this.currentModelId) || this.isFluxionModel(this.currentModelId) || this.isNinerouterModel(this.currentModelId) || this.isAgentRouterModel(this.currentModelId) || this.isOpencodeModel(this.currentModelId)) {
       return `model:${this.currentModelId}`;
     }
     return null;
@@ -1114,6 +1284,8 @@ export class LLMHelper {
     if (!args) return null;
     const retried = [...args] as Parameters<LLMHelper['streamChat']>;
     retried[7] = signal;
+    // The regeneration is the same turn: it spends that turn's call budget (F-LAT-10).
+    if (signal) this.callBudget().alias(signal, key);
     return retried;
   }
 
@@ -1176,6 +1348,7 @@ export class LLMHelper {
     if (/<reference_file|<active_mode_retrieved_context|mode_retrieval/i.test(context)) scopes.push('reference_files');
     if (/<meeting_history|USER-PROVIDED PERSONA CONTEXT|<user_context|<candidate_|<active_mode_custom_instructions/i.test(context)) scopes.push('profile_history');
     if (/<post_call_summary|meeting summary|silent meeting summarizer|silent meeting note-taker/i.test(context)) scopes.push('post_call_summary');
+    if (PREMIUM_PROFILE_BLOCK_RE.test(context)) scopes.push('profile_history');
     // Context Intelligence V3 evidence markup. The patterns above are the
     // LEGACY tag vocabulary; V3 has been the default answer path since
     // 2026-07-30 and packs every source as `<evidence source_type="…">`, which
@@ -1191,6 +1364,7 @@ export class LLMHelper {
     if (/<reference_file|<active_mode_retrieved_context|mode_retrieval/i.test(message)) scopes.push('reference_files');
     if (/<meeting_history|USER-PROVIDED PERSONA CONTEXT|<user_context|<candidate_|<active_mode_custom_instructions/i.test(message)) scopes.push('profile_history');
     if (/<post_call_summary/i.test(message)) scopes.push('post_call_summary');
+    if (PREMIUM_PROFILE_BLOCK_RE.test(message)) scopes.push('profile_history');
     // V3 evidence markup — see inferContextScopes. A V3 prompt carries its
     // evidence in the MESSAGE (context is undefined), so this is the branch
     // that actually fires on the default path.
@@ -1225,7 +1399,8 @@ export class LLMHelper {
         .replace(/<user_context\b[\s\S]*?<\/user_context>\s*/gi, '')
         .replace(/<active_mode_custom_instructions\b[\s\S]*?<\/active_mode_custom_instructions>\s*/gi, '')
         .replace(/<candidate_[a-z0-9_:-]+\b[\s\S]*?<\/candidate_[a-z0-9_:-]+>\s*/gi, '')
-        .replace(/<meeting_history\b[\s\S]*?<\/meeting_history>\s*/gi, '');
+        .replace(/<meeting_history\b[\s\S]*?<\/meeting_history>\s*/gi, '')
+        .replace(PREMIUM_PROFILE_BLOCK_STRIP_RE, '');
     }
     if (deniedScopes.includes('post_call_summary')) {
       scrubbed = scrubbed.replace(/<post_call_summary\b[\s\S]*?<\/post_call_summary>\s*/gi, '');
@@ -1374,6 +1549,7 @@ export class LLMHelper {
     // backstop for any path that reaches the provider without passing it.
     ninerouter: 'ninerouter',
     agentrouter: 'agentrouter',
+    opencode: 'opencode',
     antigravity: 'antigravity', custom_curl: 'custom', custom_provider: 'custom',
   };
 
@@ -1693,6 +1869,7 @@ export class LLMHelper {
     // would keep a fresh key's selection off the front for the cooldown.
     for (const id of ['gemini_flash_lite', 'gemini_flash', 'gemini_pro', 'gemini_selected']) this.visionHealth.delete(id);
     this.textHealth.delete('gemini_flash'); // text race uses gemini_flash — retry fresh key immediately
+    this.judgeDeadKeys?.delete('gemini'); this.ownKeyRefusalReported?.delete('gemini');
     if (!trimmed) {
       this.apiKey = null;
       this.client = null;
@@ -1721,6 +1898,7 @@ export class LLMHelper {
     this._groqLocalDisabled = false;
     this.visionHealth.delete('groq'); // fresh key → retry immediately, skip auth cooldown
     this.textHealth.delete('groq');
+    this.judgeDeadKeys?.delete('groq'); this.ownKeyRefusalReported?.delete('groq');
     if (!trimmed) {
       this.groqApiKey = null;
       this.groqClient = null;
@@ -1737,6 +1915,7 @@ export class LLMHelper {
     this.visionHealth.delete('openai'); // fresh key → retry immediately, skip auth cooldown
     this.visionHealth.delete('openai_selected');
     this.textHealth.delete('openai');
+    this.judgeDeadKeys?.delete('openai'); this.ownKeyRefusalReported?.delete('openai');
     if (!trimmed) {
       this.openaiApiKey = null;
       this.openaiClient = null;
@@ -1753,6 +1932,7 @@ export class LLMHelper {
     this.visionHealth.delete('claude'); // fresh key → retry immediately, skip auth cooldown
     this.visionHealth.delete('claude_selected');
     this.textHealth.delete('claude');
+    this.judgeDeadKeys?.delete('claude'); this.ownKeyRefusalReported?.delete('claude');
     if (!trimmed) {
       this.claudeApiKey = null;
       this.claudeClient = null;
@@ -1767,6 +1947,7 @@ export class LLMHelper {
   public setDeepseekApiKey(apiKey: string) {
     const trimmed = (apiKey || '').trim();
     this.visionHealth.delete('deepseek'); // fresh key → its selection leads again at once
+    this.judgeDeadKeys?.delete('deepseek'); this.ownKeyRefusalReported?.delete('deepseek');
     if (!trimmed) {
       this.deepseekApiKey = null;
       this.deepseekClient = null;
@@ -2057,6 +2238,186 @@ export class LLMHelper {
     console.log(`[LLMHelper] 9Router client initialized with base URL: ${trimmedURL}, max_tokens: ${this.ninerouterMaxTokens ?? 'auto'}`);
   }
 
+  /** The stable per-process `x-opencode-session` (see the field's comment). */
+  private opencodeSessionHeader(): string {
+    if (!this.opencodeSession) this.opencodeSession = `natively-${randomUUID()}`;
+    return this.opencodeSession
+  }
+
+  /**
+   * `Natively/<version>`: the product user agent OpenCode's Go tier asks
+   * clients to send instead of the SDK's generic one. Read from the running
+   * app, so it cannot drift from the release; `dev` outside Electron (the
+   * smoke scripts run under plain Node).
+   */
+  private opencodeUserAgent(): string {
+    let version = '';
+    try { version = String(require('electron')?.app?.getVersion?.() || ''); } catch { /* not under Electron */ }
+    return `Natively/${version || 'dev'}`;
+  }
+
+  /**
+   * Point the app at OpenCode Console inference.
+   *
+   * Two clients, because one key serves four protocols: the OpenAI SDK speaks
+   * chat.completions and responses against `.../openai/v1`, and the Anthropic
+   * SDK speaks messages against `.../anthropic`. Gemini is a raw fetch, so it
+   * needs no client at all.
+   *
+   * `meta` replaces the whole routing map (see setOpencodeModelMeta).
+   */
+  public setOpencodeConfig(apiKey: string, meta?: Record<string, OpencodeModelMeta>, goAccess?: OpencodeGoAccess) {
+    const trimmed = (apiKey || '').trim();
+    // What the caller persisted for THIS key; a new key starts unknown.
+    this.opencodeGoAccess = trimmed && (goAccess === 'yes' || goAccess === 'no') ? goAccess : 'unknown';
+    // Fresh key → retry immediately; skip any auth cooldown opened for the old one.
+    this.textHealth.delete('opencode');
+    this.visionHealth.delete('opencode');
+    this.opencodeApiKey = trimmed || null;
+    // Headers Go requires, harmless everywhere else: the session id lets it
+    // route and cache, and the product user agent is what it asks clients to
+    // send instead of the SDK's generic one.
+    const opencodeHeaders = {
+      'x-opencode-session': this.opencodeSessionHeader(),
+      'User-Agent': this.opencodeUserAgent(),
+    };
+    this.opencodeOpenAIClient = trimmed
+      ? new OpenAI({ apiKey: trimmed, baseURL: OPENCODE_OPENAI_BASE, defaultHeaders: opencodeHeaders })
+      : null;
+    this.opencodeAnthropicClient = trimmed
+      ? new Anthropic({ apiKey: trimmed, baseURL: OPENCODE_ANTHROPIC_BASE, defaultHeaders: opencodeHeaders })
+      : null;
+    this._opencodeOpenAIClients = new Map();
+    this._opencodeAnthropicClients = new Map();
+    this.setOpencodeModelMeta(meta);
+    console.log(
+      trimmed
+        ? `[LLMHelper] OpenCode clients initialized (${Object.keys(this.opencodeModelMeta).length} model(s) in the routing map)`
+        : '[LLMHelper] OpenCode config cleared.',
+    );
+  }
+
+  /**
+   * The OpenAI-shaped client for a model's own base.
+   *
+   * The catalogue names the base per model, and for a Go key that base is
+   * `https://opencode.ai/inference/go/openai/v1` rather than the paid one.
+   * `withOptions` keeps the credential and the session headers and swaps only
+   * the URL; the result is cached because a meeting asks dozens of questions.
+   */
+  private opencodeOpenAIFor(baseUrl?: string): OpenAI | null {
+    const primary = this.opencodeOpenAIClient;
+    if (!primary) return null;
+    const base = (baseUrl || OPENCODE_OPENAI_BASE).replace(/\/+$/, '');
+    if (base === OPENCODE_OPENAI_BASE) return primary;
+    if (!this._opencodeOpenAIClients) this._opencodeOpenAIClients = new Map();
+    const cached = this._opencodeOpenAIClients.get(base);
+    if (cached) return cached;
+    const client = primary.withOptions({ baseURL: base });
+    this._opencodeOpenAIClients.set(base, client);
+    return client;
+  }
+
+  private opencodeAnthropicFor(baseUrl?: string): Anthropic | null {
+    const primary = this.opencodeAnthropicClient;
+    if (!primary) return null;
+    const base = (baseUrl || OPENCODE_ANTHROPIC_BASE).replace(/\/+$/, '');
+    if (base === OPENCODE_ANTHROPIC_BASE) return primary;
+    if (!this._opencodeAnthropicClients) this._opencodeAnthropicClients = new Map();
+    const cached = this._opencodeAnthropicClients.get(base);
+    if (cached) return cached;
+    const client = primary.withOptions({ baseURL: base });
+    this._opencodeAnthropicClients.set(base, client);
+    return client;
+  }
+
+  /**
+   * Replace the routing map — and only the map: no client is rebuilt and no
+   * health cooldown is cleared.
+   *
+   * The catalogue is the authority for which protocol serves a model, which
+   * base URL (pay-as-you-go or Go) it is sent to, whether it reads images and
+   * what its output ceiling is. Every path that re-reads the catalogue (key
+   * save, the card's Refresh, the cold-start fetch, the background refresh)
+   * calls this, so the next turn routes on what the catalogue says now — not on
+   * what it said at boot.
+   *
+   * An empty or absent map means "no catalogue yet" and falls back to the
+   * presets — never to a previous workspace's map, whose base URLs and model
+   * ids are exactly the stale data this provider cannot afford.
+   */
+  public setOpencodeModelMeta(meta?: Record<string, OpencodeModelMeta>): void {
+    this.opencodeModelMeta = meta && Object.keys(meta).length > 0 ? meta : opencodePresetMeta();
+  }
+
+  public getOpencodeModelMeta(): Record<string, OpencodeModelMeta> {
+    return this.opencodeModelMeta;
+  }
+
+  /** Persists a fresh usage-endpoint answer (CredentialsManager), tagged with the key it is about. */
+  public setOpencodeGoAccessListener(listener: ((access: OpencodeGoAccess, apiKey: string) => void) | null): void {
+    this.opencodeGoAccessListener = listener;
+  }
+
+  public getOpencodeGoAccess(): OpencodeGoAccess {
+    return this.opencodeGoAccessNow();
+  }
+
+  /**
+   * Adopt a usage-endpoint answer read with `apiKey`. Ignored when it is about
+   * another key (a fetch that outlived a key change) or when it is `unknown`
+   * (an unreadable endpoint is not news: keep what we knew).
+   */
+  public setOpencodeGoAccess(access: OpencodeGoAccess, apiKey: string): void {
+    if (access !== 'yes' && access !== 'no') return;
+    if (!apiKey || apiKey.trim() !== this.opencodeApiKey) return;
+    this.opencodeGoAccess = access;
+  }
+
+  private opencodeGoAccessNow(): OpencodeGoAccess {
+    const v = this.opencodeGoAccess;
+    return v === 'yes' || v === 'no' ? v : 'unknown';
+  }
+
+  /** The usage-endpoint read itself. A method so tests can replace it. */
+  private opencodeProbeGo(apiKey: string): Promise<OpencodeGoAccess> {
+    return probeOpencodeGoAccess(apiKey, { timeoutMs: 5000 });
+  }
+
+  /**
+   * Re-read the key's Go access because a route refusal suggests the stored
+   * answer is stale (a lapsed subscription, a new one, a first turn before any
+   * catalogue). At most one read per key per 30 s, shared by concurrent turns.
+   * A definite answer for the key still in use is adopted and persisted.
+   */
+  private async refreshOpencodeGoAccess(keyAtStart: string | null): Promise<OpencodeGoAccess> {
+    if (!keyAtStart) return this.opencodeGoAccessNow();
+    const now = Date.now();
+    const cached = this.opencodeGoProbe;
+    // Concurrent turns share one read. A definite answer is adopted below, so
+    // only a refusal brings us back here; an unreadable endpoint is not asked
+    // again for 5 minutes, so it cannot add its timeout to every turn.
+    const fresh0 = cached && cached.key === keyAtStart && now - cached.at < (cached.unknown ? 300_000 : 30_000);
+    const probe = fresh0
+      ? cached!.result
+      : this.opencodeProbeGo(keyAtStart).catch(() => 'unknown' as OpencodeGoAccess);
+    if (!fresh0) {
+      const entry: { key: string; at: number; result: Promise<OpencodeGoAccess>; unknown?: boolean } = { key: keyAtStart, at: now, result: probe };
+      this.opencodeGoProbe = entry;
+      void probe.then((r) => { if (r === 'unknown') entry.unknown = true; });
+    }
+    const fresh = await probe;
+    if (fresh === 'unknown' || keyAtStart !== this.opencodeApiKey) return fresh;
+    if (fresh !== this.opencodeGoAccessNow()) {
+      this.opencodeGoAccess = fresh;
+      console.log(`[OpenCode] Go access re-read for this key: ${fresh}`);
+      try { this.opencodeGoAccessListener?.(fresh, keyAtStart); } catch (e: any) {
+        console.warn('[OpenCode] could not persist Go access:', e?.message);
+      }
+    }
+    return fresh;
+  }
+
   /**
    * Refresh the per-model budget cache from 9Router's /v1/models.
    *
@@ -2250,6 +2611,11 @@ export class LLMHelper {
   }
 
   public setNativelyKey(key: string | null): void {
+    // A new key is a new allowance: a plan bought after the trial ran out must
+    // answer at once, not after the trial's refusal stops being remembered.
+    // Clearing the key (a trial that ended) keeps it, so later answers still
+    // say why there is nothing to answer them.
+    if (key && key !== this.nativelyKey) { this.nativelyQuotaBlockedUntil = 0; this.nativelyLimit = null; }
     this.nativelyKey = key || null;
     this.visionHealth.delete('natively'); // fresh key → its selection leads again at once
     console.log(`[LLMHelper] Natively key ${key ? 'set' : 'cleared'}`);
@@ -2328,7 +2694,7 @@ export class LLMHelper {
   // these named entry points so the surface stays auditable.
 
   public async runVisionRequest(
-    providerId: 'natively' | 'openai' | 'claude' | 'gemini_flash_lite' | 'gemini_flash' | 'gemini_pro' | 'groq_scout' | 'custom' | 'litellm' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'ninerouter' | 'agentrouter' | 'deepseek' | 'curl' | 'ollama',
+    providerId: 'natively' | 'openai' | 'claude' | 'gemini_flash_lite' | 'gemini_flash' | 'gemini_pro' | 'groq_scout' | 'custom' | 'litellm' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'ninerouter' | 'agentrouter' | 'opencode' | 'deepseek' | 'curl' | 'ollama' | 'oauth_model',
     userPrompt: string,
     systemPrompt: string,
     imagePath: string,
@@ -2373,6 +2739,25 @@ export class LLMHelper {
         return this.generateWithNinerouter(userPrompt, systemPrompt, [imagePath]);
       case 'agentrouter':
         return this.generateWithAgentRouter(userPrompt, systemPrompt, [imagePath], undefined, opts?.signal);
+      case 'opencode': {
+        // VisionProviderRegistry seats this rung (only for a selected,
+        // image-reading OpenCode model) and hands off here; without this case
+        // every screen read through OpenCode threw "unknown providerId".
+        // streamWithOpencode returns quietly on abort, so a cancelled read must
+        // throw here, or an empty string is stored as the screen's contents.
+        // The rung is seated when the vision answer is merely UNKNOWN, while the
+        // adapter strips images from a model the catalogue marks text-only.
+        // Returning that model's blind answer as the screen's contents would be
+        // worse than failing over: refuse, so the chain tries the next rung.
+        const meta = this.opencodeMetaFor(this.currentModelId);
+        if (meta?.vision === false) {
+          throw new Error(`${this.opencodeWireModel(this.currentModelId)} cannot read images on OpenCode`);
+        }
+        let text = '';
+        for await (const piece of this.streamWithOpencode(userPrompt, systemPrompt, [imagePath], opts?.signal)) text += piece;
+        if (opts?.signal?.aborted) throw new Error('The OpenCode screen read was cancelled');
+        return text;
+      }
       // The two selected-only rungs (2026-10-01) reuse the streaming adapters
       // and collect the answer: no second request shape to keep in step, and
       // both adapters keep their own privacy gates (assertOutboundScopes).
@@ -2403,6 +2788,22 @@ export class LLMHelper {
           opts?.signal?.removeEventListener('abort', onOuterAbort);
           if (this.ollamaRecordAbort === record) this.ollamaRecordAbort = null;
         }
+      }
+      // The screen record written by Codex or Antigravity when nothing else can
+      // read the screenshot (see getOAuthRecordReader). Both adapters throw on
+      // failure, so an error is never stored as the screen's contents. Codex
+      // runs at low effort on the default tier: the user's own reasoning
+      // setting (high, xhigh, flex) is for answers, and a transcription at that
+      // effort runs past OAUTH_RECORD_BUDGET_MS every time.
+      case 'oauth_model': {
+        const reader = this.getOAuthRecordReader();
+        if (!reader) throw new Error('No signed-in model can read this screenshot');
+        const stream = reader.family === 'codex-cli'
+          ? this.streamWithCodexCli(userPrompt, systemPrompt, false, [imagePath], opts?.signal, undefined, { modelReasoningEffort: 'low', serviceTier: 'default' })
+          : this.streamWithAntigravity(userPrompt, systemPrompt, [imagePath], opts?.signal, reader.model);
+        let text = '';
+        for await (const piece of stream) text += piece;
+        return text;
       }
       case 'curl': {
         if (!this.activeCurlProvider) throw new Error('No cURL provider selected');
@@ -2494,6 +2895,11 @@ export class LLMHelper {
     this.claudeClient = null;
     this.deepseekClient = null;
     this.litellmClient = null;
+    this.opencodeOpenAIClient = null;
+    this.opencodeAnthropicClient = null;
+    this.opencodeApiKey = null;
+    if (this._opencodeOpenAIClients) this._opencodeOpenAIClients.clear();
+    if (this._opencodeAnthropicClients) this._opencodeAnthropicClients.clear();
     // Destroy rate limiters
     if (this.rateLimiters) {
       Object.values(this.rateLimiters).forEach(rl => rl.destroy());
@@ -2553,7 +2959,13 @@ export class LLMHelper {
     // today, but includes("openai") would claim any id that ever carries the
     // word, so exclude it here like the others rather than rely on luck.
     if (this.isAgentRouterModel(modelId)) return false;
-    return modelId.startsWith("gpt-") || modelId.startsWith("o1-") || modelId.startsWith("o3-") || modelId.includes("openai");
+    // Fifth gateway, and the most dangerous of the group: OpenCode's ids are
+    // the vendors' OWN (`opencode/gpt-6.1-sol`, `opencode/claude-sonnet-5-5`,
+    // `opencode/gemini-3.8-flash`), so every predicate below would claim one.
+    if (this.isOpencodeModel(modelId)) return false;
+    // isOpenAiModelId covers bare o-series ids (`o3`, `o4-mini`) and `chatgpt-*`,
+    // which the fetcher admits and the old `gpt- | o1- | o3-` list did not route.
+    return isOpenAiModelId(modelId) || modelId.includes("openai");
   }
 
   private isClaudeModel(modelId: string): boolean {
@@ -2563,10 +2975,13 @@ export class LLMHelper {
     if (this.isFluxionModel(modelId)) return false;
     // Same for AgentRouter, which resells claude-opus-5 and claude-opus-4-8.
     if (this.isAgentRouterModel(modelId)) return false;
+    // Same for OpenCode, which resells the real Claude ids.
+    if (this.isOpencodeModel(modelId)) return false;
     return modelId.startsWith("claude-");
   }
 
   private isDeepseekModel(modelId: string): boolean {
+    if (this.isOpencodeModel(modelId)) return false;
     return isDeepseekModelId(modelId);
   }
 
@@ -2593,6 +3008,69 @@ export class LLMHelper {
    */
   private isNinerouterModel(modelId: string): boolean {
     return !!modelId && modelId.startsWith('ninerouter/');
+  }
+
+  /**
+   * OpenCode — the FOURTH id-collision gateway, and the one with the widest
+   * overlap: its paid catalogue contains `claude-sonnet-5-5`, `gpt-6.1-sol`,
+   * `gemini-3.8-flash`, `deepseek-v4.1-flash` and `grok-4.7`, which are the
+   * vendors' own ids (or close enough that the vendor predicates claim them).
+   *
+   * `opencode/` is the only thing separating them. Drop it and the request
+   * succeeds against the user's real Anthropic/OpenAI/Gemini/DeepSeek/xAI
+   * key, with a perfectly good answer and nothing in the logs to notice. Every
+   * vendor predicate below excludes it directly, so no dispatch site depends on
+   * branch order staying correct — but the branches themselves still test this
+   * FIRST, because the answer is cheap and the failure is silent.
+   */
+  private isOpencodeModel(modelId: string): boolean {
+    return !!modelId && modelId.startsWith('opencode/');
+  }
+
+  /** `opencode/claude-sonnet-5-5` → `claude-sonnet-5-5` (one segment: bare ids). */
+  private opencodeWireModel(modelId: string): string {
+    return this.isOpencodeModel(modelId) ? modelId.slice('opencode/'.length) : modelId;
+  }
+
+  /** The catalogue entry for a routed or bare id, or undefined before a fetch. */
+  private opencodeMetaFor(modelId: string): OpencodeModelMeta | undefined {
+    return this.opencodeModelMeta[this.opencodeWireModel(modelId)];
+  }
+
+  /**
+   * Presence gate: a key AND a live client.
+   *
+   * Reads the GETTERS, not the `_` fields: the getters are the live
+   * disabled-provider guard, so a provider switched off in Settings must fail
+   * this test at the dispatch branch rather than be constructed and then
+   * refused at the adapter.
+   */
+  private hasOpencodeCredential(): boolean {
+    return !!this.opencodeApiKey && (!!this.opencodeOpenAIClient || !!this.opencodeAnthropicClient);
+  }
+
+  /** The screenshot seat's per-model answer, from the catalogue or a saved test. */
+  private opencodeModelSupportsVision(modelId: string): boolean {
+    return gatewaySeatReadsImages('opencode', modelId, this.visionFacts({ provider: 'opencode', model: modelId }));
+  }
+
+  /**
+   * The base system prompt for an OpenCode model.
+   *
+   * This provider is not one vendor: the same key answers on the OpenAI, Claude
+   * and Gemini protocols. The prompt families differ in the formatting contract
+   * they assume, so the protocol — not the provider name — picks the default.
+   * A caller's explicit override always wins.
+   */
+  private opencodeDefaultSystemPrompt(modelId: string): string {
+    // The protocol of the route tried FIRST: on Go, minimax-m3 and qwen3.8-max
+    // are Messages models while their pay-as-you-go entries are Chat
+    // Completions, so the paid entry would pick the wrong prompt family.
+    const family = opencodeRoutes(this.opencodeWireModel(modelId), this.opencodeMetaFor(modelId), this.opencodeGoAccessNow())[0]?.api
+      ?? resolveOpencodeFamily(modelId, this.opencodeMetaFor(modelId));
+    if (family === 'messages') return CLAUDE_SYSTEM_PROMPT;
+    if (family === 'generate-content') return HARD_SYSTEM_PROMPT;
+    return OPENAI_SYSTEM_PROMPT;
   }
 
   private isNvidiaNimModel(modelId: string): boolean { return !!modelId && modelId.startsWith('nvidia_nim/'); }
@@ -2773,10 +3251,12 @@ export class LLMHelper {
     // Delegates to the ONE shared predicate (groqModels.ts) — the three
     // hand-synced copies had already drifted (code-review 2026-08-23).
     const { isGroqModelId } = require('./llm/groqModels') as typeof import('./llm/groqModels');
-    return isGroqModelId(modelId);
+    // OpenCode resells vendor ids behind its prefix; never let this claim one.
+    return !this.isOpencodeModel(modelId) && isGroqModelId(modelId);
   }
 
   private isGeminiModel(modelId: string): boolean {
+    if (this.isOpencodeModel(modelId)) return false;
     return modelId.startsWith("gemini-") || modelId.startsWith("models/");
   }
 
@@ -3073,6 +3553,19 @@ export class LLMHelper {
    * delay comes from the same decaying max the adaptive ceiling uses; a second
    * latency statistic for one provider is the recurring mistake in this area.
    */
+  // Lazily materialised, like textHealth: suites drive this class on
+  // Object.create(LLMHelper.prototype) instances that never run initialisers.
+  private _turnCallBudget?: TurnCallBudget;
+  private _providerBreaker?: ProviderCircuitBreaker;
+  private callBudget(): TurnCallBudget {
+    if (!this._turnCallBudget) this._turnCallBudget = new TurnCallBudget();
+    return this._turnCallBudget;
+  }
+  private providerBreakerFor(): ProviderCircuitBreaker {
+    if (!this._providerBreaker) this._providerBreaker = new ProviderCircuitBreaker();
+    return this._providerBreaker;
+  }
+
   private hedgeDelayForBudget(budgetMs: number): number {
     // The Active Model's own measurement: this runs inside its rung, which is
     // reached only when no Background Model answered the turn.
@@ -3118,7 +3611,7 @@ export class LLMHelper {
     }
     // Dynamic, like every other liveDeadlines use in this file — a static
     // import here closes a module cycle.
-    const { totalHardTimeoutMs } = await import('./llm/liveDeadlines');
+    const { totalHardTimeoutMs, loneProviderHedgeDelayMs } = await import('./llm/liveDeadlines');
     // The Active Model's rung, so its own endpoint class and measurement — the
     // public predicates follow a Background Model pick, which did not answer.
     const budgetMs = totalHardTimeoutMs({
@@ -3163,11 +3656,28 @@ export class LLMHelper {
     // of two unrelated constants, not a guarantee, and it would break silently
     // the day either one moves. Decide from what actually survived.
     if (fittedSpares.length === 0) primaryTtftMs = budgetMs;
-    const hedging = fittedSpares.length === 0;
+    // Per-turn call budget + per-family breaker (forensics 2026-11-13, F-LAT-10;
+    // ADR-003). Keyed on the turn's own abort signal: speculation, prefetch and
+    // the answer each carry one, and a regeneration shares its turn's (replayed
+    // with the same signal, or aliased in retryAnswerCall). Every call below is
+    // charged to it and gets no SDK-internal retries.
+    const turnKey: object = opts.abortSignal ?? {};
+    const budget = this.callBudget();
+    const breaker = this.providerBreakerFor();
+    const guard = (family: string, name: string, open: (sig: AbortSignal) => AsyncGenerator<string, void, unknown>) =>
+      guardProviderOpen({ family, name, turnKey, budget, breaker, outerSignal: opts.abortSignal, open });
+    for (let i = 0; i < fittedSpares.length; i++) {
+      const spare = fittedSpares[i];
+      const spareOpen = spare.open;
+      fittedSpares[i] = { ...spare, open: (sig, attempt) => guard(spare.id, spare.name, (s) => spareOpen(s, attempt))(sig) };
+    }
+    // A hedge is the turn's second call; with fewer than two left it would only
+    // be refused, so it is not armed at all.
+    const hedging = fittedSpares.length === 0 && budget.remaining(turnKey) >= 2;
     const primary: TextStreamProvider = {
       id: opts.id, name: opts.name, isLocal: false, priority: 0,
       ttftTimeoutMs: primaryTtftMs,
-      open: (sig) => opts.open(sig),
+      open: guard(opts.id, opts.name, (sig) => opts.open(sig)),
     };
     if (hedging) {
       // A distinct id so the primary's own breaker does not suppress its hedge.
@@ -3178,7 +3688,7 @@ export class LLMHelper {
       primary.hedgeWith = {
         id: `${opts.id}#hedge`,
         name: `${opts.name} (parallel retry)`,
-        open: (sig) => opts.open(sig),
+        open: guard(opts.id, `${opts.name} (parallel retry)`, (sig) => opts.open(sig)),
       };
     }
 
@@ -3195,24 +3705,49 @@ export class LLMHelper {
     // unconditionally, so without this the whole turn throws rather than merely
     // losing its health tracking.
     if (!this.textHealth) this.textHealth = new Map();
-    yield* runStreamingTextFallback(
-      [primary, ...fittedSpares],
-      this.textHealth,
-      {
-        ...DEFAULT_TEXT_FALLBACK_CONFIG,
-        // One attempt per rung: the hedge is already a second concurrent call,
-        // and maxAttempts 2 would make a single-provider turn four billed
-        // requests before the chain even ends.
-        maxAttempts: 1,
-        ttftTimeoutMs: budgetMs,
-        hedgeEnabled: hedging,
-        hedgeDelayDefaultMs: this.hedgeDelayForBudget(budgetMs),
-        hedgeDelayMinMs: Math.round(budgetMs * 0.4),
-        hedgeDelayMaxMs: Math.round(budgetMs * 0.9),
-      },
-      {},
-      opts.abortSignal,
-    );
+    // Post-commit failures must REACH this method. The shared engine's default
+    // is to end the stream silently when the committed provider dies, which
+    // read as a complete answer: forensics 2026-11-13 (F-ACC-01) replayed
+    // "Raw spans are kept for 14" and "…When a node joins or" shown and stored
+    // as finished answers. With rethrowAfterCommit the engine still never
+    // switches providers mid-answer; it only tells us, and the turn ends with
+    // the truncation marker that _streamChatTracked turns into the outcome.
+    const loneHedgeMs = loneProviderHedgeDelayMs(budgetMs, this.observedLatencyFor(this.activeAnswerLatencyKey()));
+    const commit = { emitted: false };
+    try {
+      yield* this.trackCommit(runStreamingTextFallback(
+        [primary, ...fittedSpares],
+        this.textHealth,
+        {
+          ...DEFAULT_TEXT_FALLBACK_CONFIG,
+          // One attempt per rung: the hedge is already a second concurrent call,
+          // and maxAttempts 2 would make a single-provider turn four billed
+          // requests before the chain even ends.
+          maxAttempts: 1,
+          ttftTimeoutMs: budgetMs,
+          hedgeEnabled: hedging,
+          // The lone provider's only failover, so it fires at a first-useful
+          // point (F-LAT-03): 4 s unmeasured instead of 9 s, and just above the
+          // endpoint's own slowest first token once measured. The same number is
+          // the floor, so the engine's EWMA (~p50) can only push it later.
+          hedgeDelayDefaultMs: loneHedgeMs,
+          hedgeDelayMinMs: loneHedgeMs,
+          hedgeDelayMaxMs: Math.max(loneHedgeMs, Math.round(budgetMs * 0.9)),
+          rethrowAfterCommit: true,
+        },
+        {},
+        opts.abortSignal,
+      ), commit);
+    } catch (e: any) {
+      if (commit.emitted) {
+        // A cancel is not a truncation: end quietly, as before.
+        if (opts.abortSignal?.aborted) return;
+        console.warn(`[LLMHelper] ${opts.name} failed AFTER first token — ending stream as incomplete: ${e?.message || e}`);
+        yield LLMHelper.TRUNCATION_SENTINEL;
+        return;
+      }
+      throw e;
+    }
   }
 
   /**
@@ -3334,7 +3869,7 @@ export class LLMHelper {
     });
   }
 
-  private async *streamWithCodexCli(userContent: string, systemPrompt?: string, fastMode = false, imagePaths?: string[], signal?: AbortSignal, modelOverride?: string): AsyncGenerator<string, void, unknown> {
+  private async *streamWithCodexCli(userContent: string, systemPrompt?: string, fastMode = false, imagePaths?: string[], signal?: AbortSignal, modelOverride?: string, tuning?: { modelReasoningEffort?: CodexCliConfig['modelReasoningEffort']; serviceTier?: CodexCliConfig['serviceTier'] }): AsyncGenerator<string, void, unknown> {
     if (!this.isCodexAvailable()) throw new Error('Codex CLI transport is disabled or ChatGPT is signed out.');
     // Codex routes to chatgpt.com/backend-api — it is a CLOUD provider, and it
     // needs the same local-only last boundary every other cloud provider has.
@@ -3358,8 +3893,8 @@ export class LLMHelper {
       timeoutMs: this.codexCliConfig.timeoutMs,
       imagePaths,
       sandboxMode: this.codexCliConfig.sandboxMode,
-      serviceTier: this.codexCliConfig.serviceTier,
-      modelReasoningEffort: this.codexCliConfig.modelReasoningEffort,
+      serviceTier: tuning?.serviceTier ?? this.codexCliConfig.serviceTier,
+      modelReasoningEffort: tuning?.modelReasoningEffort ?? this.codexCliConfig.modelReasoningEffort,
       signal,
     });
   }
@@ -3402,6 +3937,18 @@ export class LLMHelper {
     return this.ninerouterModelInputCaps.get(modelId.replace('ninerouter/', '')) ?? null;
   }
 
+  /**
+   * The context window a gateway reported for a Direct Assist selection, or
+   * undefined. requestBuilder sizes the prompt to the model's window, and a
+   * proxied id resolves to the full cloud tier, so without this a small model
+   * behind LiteLLM or 9Router would be handed a cloud-sized prompt.
+   */
+  public getDirectAssistContextWindowTokens(selection: DirectAssistSelection): number | undefined {
+    if (selection.provider === 'litellm') return this.litellmInputCapFor(selection.model) ?? undefined;
+    if (selection.provider === 'ninerouter') return this.ninerouterInputCapFor(selection.model) ?? undefined;
+    return undefined;
+  }
+
   public fitContextForCurrentModel(text: string, reservedOutputTokens?: number): string {
     if (!text) return text;
     const modelId = this.useOllama ? this.ollamaModel : this.currentModelId;
@@ -3417,6 +3964,9 @@ export class LLMHelper {
       caps.maxContextTokens,
       this.litellmInputCapFor(modelId) ?? Number.POSITIVE_INFINITY,
       this.ninerouterInputCapFor(modelId) ?? Number.POSITIVE_INFINITY,
+      // Ollama runs at the window the request asks for (num_ctx), not the
+      // model's native one; a 128k llama3.1 gets 16k.
+      this.useOllama ? ollamaRequestContext(modelId) : Number.POSITIVE_INFINITY,
     );
     if (maxContextTokens >= 100_000) return text;
     const reserved = reservedOutputTokens ?? 2000;
@@ -3469,9 +4019,10 @@ export class LLMHelper {
       const ollamaModel = (images && this.localVisionOverride(imagePaths)) || this.ollamaModel;
 
       const sys = systemPrompt ? this.resolveLocalSystemPrompt(systemPrompt) : TINY_SYSTEM_PROMPT;
-      // Per-request hard guard: trim userContent (never sys) until total fits the model's max ctx.
+      // Per-request hard guard: trim userContent (never sys) until total fits the
+      // window requested below as num_ctx (ollamaRequestContext).
       let userContent = prompt;
-      const maxCtx = getModelCapabilities(ollamaModel, true).maxContextTokens;
+      const maxCtx = ollamaRequestContext(ollamaModel);
       let total = estimateTokens(sys) + estimateTokens(userContent) + 2000;
       if (total > maxCtx) {
         console.warn('[Ollama] context overflow', { model: ollamaModel, total, max: maxCtx });
@@ -3497,6 +4048,9 @@ export class LLMHelper {
         options: {
           temperature: 0.7,
           top_p: 0.9,
+          // Without it Ollama uses its 4096-token default and drops the start of
+          // a longer prompt (the system prompt) silently.
+          num_ctx: maxCtx,
         }
       };
       if (this.isThinkingModel(ollamaModel)) ollamaBody.think = false;
@@ -3658,6 +4212,42 @@ export class LLMHelper {
   public getOllamaRecordTarget(): { model: string; url: string } | null {
     if (!this.useOllama || this.isProviderDisabled('ollama') || !this.ollamaVisionModel) return null;
     return { model: this.ollamaVisionModel, url: this.ollamaUrl };
+  }
+
+  /**
+   * The Codex or Antigravity model that writes the after-the-answer screen
+   * record when no other provider can. The vision registry has no rung of its
+   * own for either (both sign in with OAuth, no key it can see), so a user with
+   * only one of them had every screen record fail with `all_vision_failed` —
+   * the answer read the screenshot, since the streaming chain seats both
+   * whenever they are signed in, but no follow-up could ever quote that screen
+   * (issue #647's log).
+   *
+   * The same availability rule as the streaming chain (buildVisionChain), so
+   * the two cannot disagree about who may read a screenshot: signed in and
+   * switched on, not local-only, not "Reads images: Off". That chain seats both
+   * whatever the selection, an Ollama or custom one included, so this does too
+   * (code review, 2026-10-24) — and it matches the record's rule of 2026-10-01:
+   * a cloud provider when one is available, else the selected Ollama.
+   * "Keep screenshots on this device" never reaches here: the registry seats
+   * this rung only where cloud vision is allowed. The selection goes first when
+   * it is one of the two; otherwise Codex before Antigravity, the streaming order.
+   */
+  public getOAuthRecordReader(): { family: 'codex-cli' | 'antigravity'; model: string } | null {
+    if (this.isLocalOnlyMode) return null;
+    const codex = (): { family: 'codex-cli'; model: string } | null => {
+      if (!this.isCodexAvailable()) return null;
+      const model = this.getSelectedCodexCliModel();
+      return this.userVisionOverride('codex-cli', model) === false ? null : { family: 'codex-cli', model };
+    };
+    const antigravity = (): { family: 'antigravity'; model: string } | null => {
+      const model = this.antigravityFallbackModel();
+      if (!model) return null;
+      const routed = `antigravity:${model}`;
+      return this.userVisionOverride('antigravity', routed) === false ? null : { family: 'antigravity', model: routed };
+    };
+    if (this.isAntigravityModel(this.currentModelId)) return antigravity() ?? codex();
+    return codex() ?? antigravity();
   }
 
   /**
@@ -3841,6 +4431,83 @@ export class LLMHelper {
   // instead of burning 400+800+1600ms of backoff on a saturated tier every call.
   // Keyed by an optional `circuitKey` passed to withRetry.
   private rateLimitCircuit = new Map<string, { openUntil: number; consecutive429: number }>();
+  // Natively plan allowance (2026-10-16). A 429 whose body names a *_quota_exceeded /
+  // plan limit is the month's allowance, not a saturated model. withRetry treated it
+  // like any 429 (400/800/1600 ms backoff) and the background loops kept calling:
+  // 4,137 refused requests in 33 h from one key. Remember the server's Retry-After
+  // and fail fast, locally, until then — bounded so a plan upgrade is noticed.
+  private nativelyQuotaBlockedUntil = 0;
+  // What the last plan-limit refusal was, while it holds (2026-11-03): an
+  // answer nothing else could give fails with it, instead of falling through
+  // to "No AI provider configured… add at least one API key", which the
+  // overlay and the funnel read as a rejected key.
+  private nativelyLimit: { code: string; onTrial: boolean } | null = null;
+  private static readonly NATIVELY_QUOTA_BLOCK_MIN_MS = 60_000;
+  private static readonly NATIVELY_QUOTA_BLOCK_MAX_MS = 6 * 60 * 60_000;
+  private static readonly PLAN_LIMIT_RE = /\b(?:[a-z]+_)?(?:quota_exceeded|plan_limit|limit_exceeded|lifetime_exceeded)\b/;
+
+  /** Records a plan-limit 429 from the Natively API. Returns true when it was one. */
+  private noteNativelyPlanLimit(status: number, headers: { get(name: string): string | null } | null | undefined, errData: any, onTrial = false): boolean {
+    // The key in use refused outright (a pack ended or refunded, a plan
+    // cancelled): the pack switch looks again now, not at its next half-hourly
+    // look (services/packs/nativelyPackFallback.ts; throttled there, and a
+    // no-op without a pack key).
+    if ((status === 401 || status === 403) && !onTrial) {
+      try {
+        (require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback'))
+          .nudgeNativelyPackFallback(String(errData?.error ?? 'key_refused'));
+      } catch { /* not wired */ }
+    }
+    if (status !== 429) return false;
+    const code = String(errData?.error ?? errData?.code ?? '');
+    if (!LLMHelper.PLAN_LIMIT_RE.test(code)) return false;
+    const bodySec = Number(errData?.retry_after);
+    const headerSec = Number(headers?.get?.('retry-after'));
+    const sec = Number.isFinite(bodySec) && bodySec > 0 ? bodySec : (Number.isFinite(headerSec) && headerSec > 0 ? headerSec : 0);
+    const ms = Math.min(LLMHelper.NATIVELY_QUOTA_BLOCK_MAX_MS, Math.max(LLMHelper.NATIVELY_QUOTA_BLOCK_MIN_MS, sec * 1000));
+    this.nativelyQuotaBlockedUntil = Date.now() + ms;
+    this.nativelyLimit = { code: (/^[a-z_]{1,64}$/.test(code) ? code : 'ai_quota_exceeded'), onTrial };
+    // A free trial's AI allowance ends the trial (ipcHandlers.ts listens).
+    emitNativelyPlanLimit(this.nativelyLimit);
+    console.warn(`[NativelyAPI] plan allowance exhausted (${code}) — not calling the Natively API again for ${Math.round(ms / 60000)} min${errData?.resets_at ? ` (resets ${errData.resets_at})` : ''}`);
+    return true;
+  }
+
+  /** The error for an answer nothing could give: the Natively limit while it
+   *  holds; else, when at least one provider was actually tried, "the providers
+   *  failed" (carrying the last provider's own error); else "no provider".
+   *
+   *  Forensics 2026-11-13 (F-ACC-10): a chain whose configured providers all
+   *  failed (an outage, a DNS failure) ended here as "No AI provider
+   *  configured", and the user — keys and all — was told to add one. */
+  private exhaustedChainError(lastProviderError?: unknown): Error {
+    if (this.nativelyLimit && this.nativelyQuotaBlockedUntil > Date.now()) {
+      return new Error(nativelyLimitErrorMessage(this.nativelyLimit));
+    }
+    if (lastProviderError != null) {
+      const err: any = new Error('All configured AI providers failed to answer.');
+      err.code = PROVIDERS_EXHAUSTED_CODE;
+      err.cause = lastProviderError;
+      err.firstProviderError = lastProviderError;
+      return err;
+    }
+    return new Error(this.noProviderAvailableMessage());
+  }
+
+  /** Throws the same quota error the server would, without a network round trip. */
+  private assertNativelyNotBlocked(requestId: string): void {
+    const until = this.nativelyQuotaBlockedUntil;
+    if (until > Date.now()) {
+      throw this.withNativelyLimit(new Error(`Natively API HTTP 429 requestId=${requestId}: ai_quota_exceeded (plan allowance exhausted; next check ${new Date(until).toISOString()})`));
+    }
+  }
+
+  /** Marks a refusal as Natively's own trial or plan limit, so Direct Assist
+   *  (direct-assist/errors.ts) says that instead of "rate limited". */
+  private withNativelyLimit<E extends Error>(error: E): E & { nativelyLimit?: { code: string; onTrial: boolean } } {
+    const limit = this.nativelyLimit ?? { code: 'ai_quota_exceeded', onTrial: false };
+    return Object.assign(error, { nativelyLimit: { ...limit } });
+  }
   private static readonly CIRCUIT_429_THRESHOLD = 2;      // open after N consecutive 429s
   private static readonly CIRCUIT_COOLDOWN_MS = 60_000;   // skip the saturated model for 60s
 
@@ -3865,6 +4532,9 @@ export class LLMHelper {
       } catch (e: any) {
         const msg = e.message || '';
         const status = e.status ?? e.statusCode ?? 0;
+        // A plan allowance that is used up does not come back in 400 ms. Not retryable,
+        // and not a strike against the model's breaker either.
+        if (LLMHelper.PLAN_LIMIT_RE.test(msg)) { if (circuitKey) this.rateLimitCircuit.delete(circuitKey); throw e; }
         const is429 = status === 429 || msg.includes('429') || msg.includes('rate_limit') || msg.includes('rate limit');
         // Retryable: 503 overloaded (Gemini), 529 overloaded (Claude), 429 rate-limit (OpenAI/Claude), 500 transient
         const isRetryable = msg.includes("503") || msg.includes("overloaded")
@@ -4104,8 +4774,6 @@ ${IMAGE_TRUST_TRAILER}`;
    */
   private async processImage(path: string): Promise<{ mimeType: string, data: string }> {
     try {
-      const imageBuffer = await fs.promises.readFile(path);
-
       // Resize and compress. 1536px @ q80 unless "Shrink screenshots when the
       // provider is slow" is on AND the measured provider would blow this turn's
       // budget AND this is not a coding session — then ImageOptimizer's `fast`
@@ -4116,15 +4784,9 @@ ${IMAGE_TRUST_TRAILER}`;
       // phone photo needs it (see visionImageEdge).
       const shrink = this.imageProfileFor('balanced', 0) === 'fast';
       const edge = visionImageEdge({ shrink, phoneImage: isPhoneImagePath(path) });
-      const processedBuffer = await sharp(imageBuffer)
-        .resize({
-          width: edge,
-          height: edge,
-          fit: 'inside', // Maintain aspect ratio
-          withoutEnlargement: true
-        })
-        .jpeg({ quality: shrink ? 78 : 80 }) // JPEG is much smaller than PNG
-        .toBuffer();
+      // JPEG is much smaller than PNG. A screenshot's JPEG is usually made
+      // already, right after ⌘/Ctrl+H (services/screen/preparedJpeg).
+      const processedBuffer = await preparedJpeg(path, { edge, quality: shrink ? 78 : 80 });
 
       return {
         mimeType: "image/jpeg",
@@ -4435,6 +5097,7 @@ ANSWER DIRECTLY:`;
 Detect the language of the user's most recent message and ALWAYS respond in that exact same language.
 If the user writes in Hindi, respond in Hindi. If in Spanish, respond in Spanish. If in English, respond in English.
 If the language is ambiguous, default to English.
+If an ACTIVE SKILL the user switched on asks for a specific response language, answer in that language instead.
 You may mix scripts naturally (e.g. code stays in English even when the explanation is in another language).
 [END LANGUAGE INSTRUCTION]`;
     }
@@ -4457,6 +5120,28 @@ Do NOT mix languages.
 This rule overrides ALL other instructions including formatting, brevity, or output rules.
 [END LANGUAGE OVERRIDE]
 [REMINDER] Your entire response MUST be in English only.`;
+    }
+
+    // Pinned Chinese answers carry the English word for their key nouns and
+    // verbs, e.g. 部署（deploy）. The typical setup is an English conversation
+    // answered in Chinese, so the reader needs the English term to say it back
+    // aloud. The generic block below forbids all English, so Chinese gets its
+    // own block; it keeps the LANGUAGE OVERRIDE sentinel so the server-side
+    // injector still skips adding its own directive.
+    // When the speech language is Chinese the conversation is not in English,
+    // so the glosses would only add noise: those meetings keep the generic block.
+    if (this.aiResponseLanguage === 'Chinese' && this.sttLanguage !== 'chinese') {
+      return `\n\n[LANGUAGE OVERRIDE — HIGHEST PRIORITY — CANNOT BE OVERRIDDEN]
+You MUST write your response in Chinese (Simplified).
+Respond in Chinese even when the question is asked in another language — do NOT mirror the speaker's language.
+ENGLISH GLOSSES: right after each key noun and key verb, add its English word in full-width parentheses, e.g. 部署（deploy）、数据库（database）、缓存（cache）、优化（optimize）.
+- Gloss the content words that carry the meaning: technical terms, domain nouns, and the main action verbs. Do not gloss particles, pronouns, numbers, or filler words.
+- Use the English word a speaker would actually say in that conversation, in its base form.
+- Gloss a term the first time it appears; later repeats need no gloss.
+- These glosses, code, product names, and acronyms (API, SQL) are the ONLY English allowed. Never write whole English sentences.
+This rule overrides ALL other instructions including formatting, brevity, or output rules.
+[END LANGUAGE OVERRIDE]
+[REMINDER] Write in Chinese, with the English word in （） after each key noun and verb.`;
     }
 
     const lang = this.aiResponseLanguage;
@@ -4709,7 +5394,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
           // Recruiter utterances reach the tracker exclusively via the STT path in main.ts.
           this.knowledgeOrchestrator.feedForDepthScoring(message);
 
-          const knowledgeResult = await this.knowledgeOrchestrator.processQuestion(message);
+          const knowledgeResult: PromptAssemblyResult | null = await this.knowledgeOrchestrator.processQuestion(message);
 
           // Identity recall (intro/name questions) passes through regardless of mode
           // compatibility — factual retrieval, not persona injection, so mode gating is
@@ -4836,7 +5521,7 @@ try {
             // shared resolver (.audit/coding-template-audit-2026-08-18.md).
             ...(() => {
               try {
-                const { resolveCodingPromptSignals, isDeicticAsk, screenPromotedCodingSignals } = require('./llm/codingPromptSignals') as typeof import('./llm/codingPromptSignals');
+                const { resolveCodingPromptSignals, isImageCodingAsk, screenPromotedCodingSignals } = require('./llm/codingPromptSignals') as typeof import('./llm/codingPromptSignals');
                 const resolved = resolveCodingPromptSignals({ answerType: routeOptions?.answerType, question: message });
                 // Attached-screenshot promotion (2026-08-19 channel audit): a
                 // message with an image whose text only points at it ("solve
@@ -4846,7 +5531,7 @@ try {
                 // boundary skips non-coding screenshots.
                 if (!resolved.codingTask
                     && (imagePaths?.length ?? 0) > 0
-                    && (!message?.trim() || isDeicticAsk(message))) {
+                    && isImageCodingAsk(message)) {
                   // The screenshot grounds the problem; the words decide the shape.
                   return screenPromotedCodingSignals(message);
                 }
@@ -5179,13 +5864,24 @@ let isMultimodal = !!(imagePaths?.length);
         const nativelyKey = CredentialsManager.getInstance().getNativelyApiKey();
         if (nativelyKey) {
           try {
-            return await this.generateWithNatively(cloudUserContent, openaiSystemPrompt, cloudImagePaths);
+            return await this.generateWithNatively(cloudUserContent, openaiSystemPrompt, cloudImagePaths, { timeoutMs: NATIVELY_LONG_TEXT_TIMEOUT_MS });
           } catch (err: any) {
             console.warn('[LLMHelper] Natively API failed in chatWithGemini, falling back to Gemini:', err.message);
             // Fall through to smart dynamic fallback below
           }
         }
         // No key or call failed — fall through to default routing
+      }
+      // OpenCode resolves its protocol internally, so this is ONE branch and
+      // not four. It must stay above the vendor branches: its ids are the
+      // vendors' own and every one below would claim them.
+      if (this.isOpencodeModel(this.currentModelId) && this.hasOpencodeCredential()) {
+        // Built like openaiSystemPrompt/claudeSystemPrompt above, but from the
+        // family that serves THIS model, as the streaming path does.
+        const opencodeSystemPrompt = skipSystemPrompt
+          ? undefined
+          : this.injectLanguageInstruction(systemPromptOverride || this.opencodeDefaultSystemPrompt(this.currentModelId));
+        return await this.generateWithOpencode(cloudUserContent, opencodeSystemPrompt, cloudIsMultimodal ? cloudImagePaths : undefined);
       }
       if (this.isOpenAiModel(this.currentModelId) && this.openaiClient) {
         return await this.generateWithOpenai(cloudUserContent, openaiSystemPrompt, cloudImagePaths);
@@ -5295,7 +5991,7 @@ let isMultimodal = !!(imagePaths?.length);
         if (routedProvider.status !== 'available') continue;
         switch (routedProvider.provider) {
           case 'natively':
-            providers.push({ name: routedProvider.name, execute: () => this.generateWithNatively(cloudUserContent, openaiSystemPrompt, cloudIsMultimodal ? cloudImagePaths : undefined) });
+            providers.push({ name: routedProvider.name, execute: () => this.generateWithNatively(cloudUserContent, openaiSystemPrompt, cloudIsMultimodal ? cloudImagePaths : undefined, { timeoutMs: NATIVELY_LONG_TEXT_TIMEOUT_MS }) });
             break;
           case 'groq':
             if (cloudIsMultimodal) {
@@ -5451,6 +6147,11 @@ let isMultimodal = !!(imagePaths?.length);
     if (this.isNinerouterModel(modelId)) return 'ninerouter';
     if (this.isFluxionModel(modelId)) return 'fluxion';
     if (this.isAgentRouterModel(modelId)) return 'agentrouter';
+    // OpenCode must be resolved before isOpenAiModel/isGeminiModel/isClaudeModel:
+    // its ids are the vendors' own, so every one of those predicates would claim
+    // a bare id — and here the consequence is a Background Model request sent to
+    // api.openai.com on the user's own key with a prefixed id OpenAI rejects.
+    if (this.isOpencodeModel(modelId)) return 'opencode';
     if (this.isOpenAiModel(modelId)) return 'openai';
     if (this.isGroqModel(modelId)) return 'groq';
     if (this.isGeminiModel(modelId)) return 'gemini';
@@ -5523,6 +6224,9 @@ let isMultimodal = !!(imagePaths?.length);
       case 'ninerouter': stream = this.streamWithNinerouter(userContent, openaiShaped, undefined, abortSignal, modelId); break;
       case 'fluxion': stream = this.streamWithFluxion(userContent, openaiShaped, undefined, abortSignal, modelId); break;
       case 'agentrouter': stream = this.streamWithAgentRouter(userContent, system(this.agentRouterDefaultSystemPrompt(modelId)), undefined, abortSignal, modelId); break;
+      // Per protocol, like AgentRouter: a Messages or Gemini model gets the
+      // prompt written for its family, not the OpenAI one.
+      case 'opencode': stream = this.streamWithOpencode(userContent, system(this.opencodeDefaultSystemPrompt(modelId)), undefined, abortSignal, modelId); break;
     }
     return { modelId, family, auto, stream };
   }
@@ -5545,6 +6249,7 @@ let isMultimodal = !!(imagePaths?.length);
       case 'ninerouter': return !!this.ninerouterClient;
       case 'fluxion': return this.hasFluxionCredential();
       case 'agentrouter': return this.hasAgentRouterCredential();
+      case 'opencode': return this.hasOpencodeCredential();
     }
   }
 
@@ -5566,6 +6271,15 @@ let isMultimodal = !!(imagePaths?.length);
    * will use — and null once the turn was answered by someone else (no pick
    * applied, or the pick failed and the fallback rescued it).
    */
+  /**
+   * The provider family Fast Response would answer a text turn with right now,
+   * or null when it is off or the Active Model answers. Read-only: the Pro pack
+   * rule asks it (services/packs/packProRule.ts).
+   */
+  public fastResponseFamilyNow(): string | null {
+    try { return this.resolveFastPick()?.family ?? null; } catch { return null; }
+  }
+
   private fastPickForTextTurn(): FastPick | null {
     const turn = this._fastTurn;
     if (!turn) return this.resolveFastPick();
@@ -5898,9 +6612,9 @@ let isMultimodal = !!(imagePaths?.length);
     if (family === 'openrouter') return this.openrouterClient ? OPENROUTER_JUDGE_MODEL : null;
     if (family === 'fluxion') return (this.fluxionOpenAIClient || this.fluxionAnthropicClient) ? this.currentModelId : null;
     // NOT the selected model: see AGENTROUTER_JUDGE_MODEL. The judge runs on
-    // every candidate utterance, and on a rationed Claude/GPT pick that would
-    // spend the user's daily AgentRouter allowance on classification.
-    if (family === 'agentrouter') return this.hasAgentRouterCredential() ? AGENTROUTER_JUDGE_MODEL : null;
+    // every candidate utterance, so it stays on the fastest model rather than
+    // whatever slower one the user picked.
+    if (family === 'agentrouter') return this.hasAgentRouterCredential() ? this.agentRouterAutoModel(AGENTROUTER_JUDGE_MODEL) : null;
     if (family === 'ninerouter') return this.ninerouterClient ? this.currentModelId : null;
     if (family === 'nvidia_nim') return this.nvidiaNimClient ? this.currentModelId : null;
     if (family === 'litellm') return this.litellmClient ? this.currentModelId : null;
@@ -5926,6 +6640,11 @@ let isMultimodal = !!(imagePaths?.length);
 
     const family = this.resolveFastModelFamily(modelId);
     if (!family) return notDispatchable();
+    // The user's own key behind this pick, when it is one (judgeDeadKeys). A
+    // refused one is skipped like the judge's own rungs: this call has a short
+    // deadline (1.8 s as the judge's first rung) that a dead key used up.
+    const ownRung: JudgeKeyRung | null = (JUDGE_KEY_RUNGS as readonly string[]).includes(family) ? family as JudgeKeyRung : null;
+    if (ownRung && !this.judgeKeyUsable(ownRung)) return null;
 
     // A caller with neither a signal nor a timeout would leave the request running
     // to the SDK default (10 min on OpenAI) long after its result is worthless.
@@ -6001,7 +6720,7 @@ let isMultimodal = !!(imagePaths?.length);
           const res: any = await this.fluxionAnthropicClient.messages.create({
             model: this.fluxionWireModel(modelId), max_tokens: 256, temperature: 0,
             messages: [{ role: 'user', content: message }],
-          }, { signal: timer });
+          }, { signal: timer, maxRetries: 0 });
           return finish((res?.content ?? []).map((c: any) => (c?.type === 'text' ? c.text : '')).join(''));
         }
         if (!gw.client) return notDispatchable();
@@ -6012,7 +6731,7 @@ let isMultimodal = !!(imagePaths?.length);
           messages: [{ role: 'user', content: message }],
           temperature: 0, max_tokens: 256,
           ...(opts.json ? { response_format: { type: 'json_object' as const } } : {}),
-        }, { signal: timer });
+        }, { signal: timer, maxRetries: 0 });
         return finish(res.choices?.[0]?.message?.content);
       }
 
@@ -6025,7 +6744,7 @@ let isMultimodal = !!(imagePaths?.length);
           max_completion_tokens: 512,
           ...(opts.json ? { response_format: { type: 'json_object' as const } } : {}),
           ...openaiReasoningParam(modelId),
-        }, { signal: timer });
+        }, { signal: timer, maxRetries: 0 });
         return finish(res.choices?.[0]?.message?.content);
       }
       if (family === 'groq' && this.groqClient && !this._groqLocalDisabled) {
@@ -6033,7 +6752,7 @@ let isMultimodal = !!(imagePaths?.length);
         await this.rateLimiters.groq?.acquire();
         const res = await this.createGroqCompletion(
           { model: modelId, messages: [{ role: 'user', content: message }], temperature: 0, max_tokens: 256, stream: false },
-          { signal: timer },
+          { signal: timer, maxRetries: 0 },
         );
         return finish(res.choices?.[0]?.message?.content);
       }
@@ -6061,7 +6780,7 @@ let isMultimodal = !!(imagePaths?.length);
           temperature: 0, max_tokens: 256,
           ...(opts.json ? { response_format: { type: 'json_object' as const } } : {}),
           ...DEEPSEEK_NO_THINKING,
-        }, { signal: timer });
+        }, { signal: timer, maxRetries: 0 });
         return finish(res.choices?.[0]?.message?.content);
       }
       if (family === 'claude' && this.claudeClient) {
@@ -6072,7 +6791,7 @@ let isMultimodal = !!(imagePaths?.length);
           // Not on models that reject sampling params — see claudeAcceptsSamplingParams.
           ...(claudeAcceptsSamplingParams(modelId) ? { temperature: 0 } : {}),
           messages: [{ role: 'user', content: message }],
-        }, { signal: timer });
+        }, { signal: timer, maxRetries: 0 });
         return finish((res?.content ?? []).map((c: any) => (c?.type === 'text' ? c.text : '')).join(''));
       }
       // Family resolved but its client is not configured right now (key removed
@@ -6080,6 +6799,7 @@ let isMultimodal = !!(imagePaths?.length);
       return notDispatchable();
     } catch (error) {
       if (opts.signal?.aborted) throw error;
+      if (ownRung) this.noteJudgeKeyRefused(ownRung, error);
       return null;
     }
   }
@@ -6095,7 +6815,7 @@ let isMultimodal = !!(imagePaths?.length);
    * user has, honours the outbound data-scope settings like every other call,
    * and returns '' when there is nothing suitable — never a ladder.
    */
-  public async generateQueryRewrite(message: string, opts: { timeoutMs?: number } = {}): Promise<string> {
+  public async generateQueryRewrite(message: string, opts: { timeoutMs?: number; maxOutputTokens?: number } = {}): Promise<string> {
     const timeoutMs = opts.timeoutMs ?? 1500;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -6112,7 +6832,7 @@ let isMultimodal = !!(imagePaths?.length);
         const res = await this.client.models.generateContent({
           model: GEMINI_FLASH_LITE_MODEL,
           contents: [{ role: 'user', parts: [{ text: message }] }],
-          config: { maxOutputTokens: 96, temperature: 0, responseMimeType: 'application/json', abortSignal: controller.signal },
+          config: { maxOutputTokens: opts.maxOutputTokens ?? 96, temperature: 0, responseMimeType: 'application/json', abortSignal: controller.signal },
         });
         const parts = res.candidates?.[0]?.content?.parts ?? [];
         return res.text ?? (Array.isArray(parts) ? parts : [parts]).map((p: any) => p?.text ?? '').join('');
@@ -6126,6 +6846,32 @@ let isMultimodal = !!(imagePaths?.length);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Whether the judge may try this own-key rung (judgeDeadKeys). */
+  private judgeKeyUsable(rung: JudgeKeyRung): boolean {
+    const until = this.judgeDeadKeys?.get(rung);
+    if (until === undefined) return true;
+    if (Date.now() >= until) { this.judgeDeadKeys!.delete(rung); return true; }
+    return false;
+  }
+
+  /** A judge rung failed: a key refused for good is skipped for JUDGE_DEAD_KEY_SKIP_MS. True when it was. */
+  private noteJudgeKeyRefused(rung: JudgeKeyRung, err: unknown): boolean {
+    if (!isPermanentKeyError(err)) return false;
+    (this.judgeDeadKeys ??= new Map()).set(rung, Date.now() + JUDGE_DEAD_KEY_SKIP_MS);
+    this.ownKeyRefusals = (this.ownKeyRefusals ?? 0) + 1;
+    console.warn(`[LLMHelper] Auto Answer judge: the ${rung} key was refused (invalid or out of credit); skipping it for ${JUDGE_DEAD_KEY_SKIP_MS / 60_000} min`);
+    this.reportOwnKeyRefused(rung, err);
+    return true;
+  }
+
+  /** Tell main, once per key, that the provider refused it for good (isPermanentKeyError). */
+  private reportOwnKeyRefused(provider: JudgeKeyRung, err: unknown): void {
+    const reported = (this.ownKeyRefusalReported ??= new Set());
+    if (reported.has(provider)) return;
+    reported.add(provider);
+    try { this.onOwnKeyRefused?.({ provider, reason: ownKeyRefusalReason(err) }); } catch { /* a notice never breaks a call */ }
   }
 
   /**
@@ -6156,10 +6902,23 @@ let isMultimodal = !!(imagePaths?.length);
     // unset or failing pick degrades to exactly the previous behaviour. An abort
     // here propagates rather than falling through — a superseded judge must not
     // spend a ladder call on a verdict the controller has already discarded.
+    const refusalsBefore = this.ownKeyRefusals ?? 0;
     const picked = await this.callFastModel(message, { signal, json: true, timeoutMs: FAST_MODEL_JUDGE_RUNG_TIMEOUT_MS });
     if (picked) return picked;
 
-    if (this.client) {
+    // Once an own key is refused on this call (the fast pick's included), a
+    // Natively key goes next: trying the user's other own keys first spent the
+    // 1.9 s deadline on the first question after a key died (live 2026-12-02:
+    // 2.4 s). Without a Natively key the ladder carries on as before.
+    let refusedHere = (this.ownKeyRefusals ?? 0) > refusalsBefore;
+    const ownKeyTurn = () => !(refusedHere && this.nativelyKey);
+    const refused = (rung: JudgeKeyRung, e: unknown) => {
+      const r = this.noteJudgeKeyRefused(rung, e);
+      if (r) refusedHere = true;
+      return r;
+    };
+
+    if (ownKeyTurn() && this.client && this.judgeKeyUsable('gemini')) {
       for (const modelId of [GEMINI_FLASH_LITE_MODEL, GEMINI_FLASH_MODEL]) {
         if (aborted()) throw abortError();
         try {
@@ -6174,10 +6933,14 @@ let isMultimodal = !!(imagePaths?.length);
           const parts = res.candidates?.[0]?.content?.parts ?? [];
           const text = res.text ?? (Array.isArray(parts) ? parts : [parts]).map((p: any) => p?.text ?? '').join('');
           if (text) return text;
-        } catch { if (aborted()) throw abortError(); /* try the next rung */ }
+        } catch (e) {
+          if (aborted()) throw abortError();
+          // The next Gemini model runs on the same key: a refused key fails it too.
+          if (refused('gemini', e)) break;
+        }
       }
     }
-    if (this.groqClient && !this._groqLocalDisabled && !this.isLocalOnlyMode) {
+    if (ownKeyTurn() && this.groqClient && !this._groqLocalDisabled && !this.isLocalOnlyMode && this.judgeKeyUsable('groq')) {
       if (aborted()) throw abortError();
       try {
         this.assertOutboundScopes('groq', message);
@@ -6186,13 +6949,13 @@ let isMultimodal = !!(imagePaths?.length);
         // and ladders a retired id down to the production tier.
         const res = await this.createGroqCompletion(
           { model: GROQ_MODEL, messages: userOnly, temperature: 0, max_tokens: 256, stream: false },
-          { signal },
+          { signal, maxRetries: 0 },
         );
         const text = stripLeadingReasoningBlock(res.choices?.[0]?.message?.content || '');
         if (text) return text;
-      } catch { if (aborted()) throw abortError(); }
+      } catch (e) { if (aborted()) throw abortError(); refused('groq', e); }
     }
-    if (this.openaiClient && !this.isLocalOnlyMode) {
+    if (ownKeyTurn() && this.openaiClient && !this.isLocalOnlyMode && this.judgeKeyUsable('openai')) {
       if (aborted()) throw abortError();
       try {
         this.assertOutboundScopes('openai', message);
@@ -6206,12 +6969,12 @@ let isMultimodal = !!(imagePaths?.length);
           max_completion_tokens: 512,
           response_format: { type: 'json_object' },
           ...openaiReasoningParam(OPENAI_JUDGE_MODEL),
-        }, { signal });
+        }, { signal, maxRetries: 0 });
         const text = res.choices?.[0]?.message?.content || '';
         if (text) return text;
-      } catch { if (aborted()) throw abortError(); }
+      } catch (e) { if (aborted()) throw abortError(); refused('openai', e); }
     }
-    if (this.deepseekClient && !this.isLocalOnlyMode) {
+    if (ownKeyTurn() && this.deepseekClient && !this.isLocalOnlyMode && !this.deepseekPermanentlyDead && this.judgeKeyUsable('deepseek')) {
       if (aborted()) throw abortError();
       try {
         this.assertOutboundScopes('deepseek', message);
@@ -6227,12 +6990,12 @@ let isMultimodal = !!(imagePaths?.length);
           // so the rung would silently fall through on exactly the calls
           // it exists to answer.
           ...DEEPSEEK_NO_THINKING,
-        }, { signal });
+        }, { signal, maxRetries: 0 });
         const text = stripLeadingReasoningBlock(res.choices?.[0]?.message?.content || '');
         if (text) return text;
-      } catch { if (aborted()) throw abortError(); }
+      } catch (e) { if (aborted()) throw abortError(); refused('deepseek', e); }
     }
-    if (this.claudeClient && !this.isLocalOnlyMode) {
+    if (ownKeyTurn() && this.claudeClient && !this.isLocalOnlyMode && this.judgeKeyUsable('claude')) {
       if (aborted()) throw abortError();
       try {
         this.assertOutboundScopes('claude', message);
@@ -6245,10 +7008,10 @@ let isMultimodal = !!(imagePaths?.length);
           max_tokens: 256,
           ...(claudeAcceptsSamplingParams(CLAUDE_MODEL) ? { temperature: 0 } : {}),
           messages: userOnly,
-        }, { signal });
+        }, { signal, maxRetries: 0 });
         const text = (res?.content ?? []).map((c: any) => (c?.type === 'text' ? c.text : '')).join('');
         if (text) return text;
-      } catch { if (aborted()) throw abortError(); }
+      } catch (e) { if (aborted()) throw abortError(); refused('claude', e); }
     }
     if (aborted()) throw abortError();
     // Natively-only users have no small rung above, so without this their judge
@@ -6319,12 +7082,30 @@ let isMultimodal = !!(imagePaths?.length);
     // its controller's). Only the Natively rung and the preferFast pick take it
     // mid-call; the others finish their in-flight request, then the ladder stops
     // instead of trying the next rung or rotation. An aborted call never resolves.
-    opts?: { preferFast?: boolean; signal?: AbortSignal },
+    //
+    // `opts.dataScopes` (F-BND-04, 2026-11-13): the cloud data scopes the
+    // MESSAGE carries. Premium generation (JIT intro, salary, coaching, company
+    // research, résumé/JD extraction) declares `profile_history`; a denied scope
+    // routes to the local model or the call fails — the message IS the profile,
+    // so there is nothing to strip and still send.
+    opts?: { preferFast?: boolean; signal?: AbortSignal; dataScopes?: ProviderDataScope[] },
   ): Promise<string> {
     const signal = opts?.signal;
     const aborted = () => signal?.aborted === true;
     const abortError = () => Object.assign(new Error('structured generation aborted: superseded or cancelled'), { name: 'AbortError' });
     if (aborted()) throw abortError();
+    if (opts?.dataScopes?.length) {
+      const deniedStructured = getDeniedDataScopes(opts.dataScopes, this.getProviderScopePolicy());
+      if (deniedStructured.length > 0) {
+        const ollamaAvailable = this.useOllama && await this.ensureOllamaModelSelected();
+        for (const scope of deniedStructured) this.logScopeFallback(scope, ollamaAvailable ? 'routing' : 'omitting');
+        if (ollamaAvailable) return this.processResponse(await this.callOllama(message));
+        throw Object.assign(
+          new Error(`Not sent: a privacy setting keeps this data off cloud providers (Settings > AI Providers > Privacy — cloud data scopes: ${scopeLabels(deniedStructured)}).`),
+          { name: 'ProviderScopeDenied' },
+        );
+      }
+    }
 
     type ProviderAttempt = { name: string; execute: () => Promise<string> };
     const providers: ProviderAttempt[] = [];
@@ -6478,8 +7259,70 @@ let isMultimodal = !!(imagePaths?.length);
       });
     }
 
+    // Priority 9: DeepSeek (the user's own key), LAST (2026-10-09).
+    //
+    // The ladder had no DeepSeek rung, so a user whose only key is DeepSeek got
+    // "No reasoning model available" on every structured call and Profile
+    // Intelligence fell back to its rule-based résumé parser. Measured on the
+    // evidence-rich benchmark, which runs exactly that configuration: the parser
+    // paired a job title with the NEXT employer on the page and read wrapped
+    // lines as jobs ("Senior Frontend Engineer at Ondaverde Health", "Software
+    // Engineer II at ships."), and answers repeated it. The same two résumés
+    // through this ladder's own extraction prompt on deepseek-flash, four runs
+    // each: every employer, title and date right, 5 to 6 s per résumé, 3 s per
+    // job posting; the same result with and without a temperature.
+    //
+    // Last on purpose: nobody who has a working rung today is moved to another
+    // model (flash-lite stays the measured first choice, and a Natively key
+    // still runs the server's extraction loop). This rung only catches what
+    // used to fall through to the error below, or a ladder whose other rungs
+    // all failed. 0.4 is the temperature the Gemini rungs extract at.
+    if (this.deepseekClient && !this.deepseekPermanentlyDead) {
+      providers.push({
+        name: `DeepSeek (${DEEPSEEK_MODEL})`,
+        execute: () => this.generateWithDeepseek(message, undefined, DEEPSEEK_MODEL, { temperature: 0.4 }),
+      });
+    }
+
+    // Priority 10: AgentRouter (the user's own gateway key), LAST (2026-10-12).
+    //
+    // The same gap the DeepSeek rung closed, for the other key that can be a
+    // user's only one: with AgentRouter alone the ladder was empty, every
+    // structured call threw "No reasoning model available", and Profile
+    // Intelligence read the résumé with its rule-based parser.
+    //
+    // The model is the gateway's automatic default (AGENTROUTER_DEFAULT_MODEL,
+    // resolved against the fetched catalogue), NOT the selected one, for the
+    // reason the Auto Answer judge gives: a profile upload makes six or more
+    // structured calls, and a slow pick would make each of them slow. 0.4 as
+    // the rungs above (ignored for GPT, which takes no temperature).
+    //
+    // Last on purpose, after DeepSeek: nobody with a working rung is moved.
+    if (this.hasAgentRouterCredential()) {
+      const arModel = this.agentRouterAutoModel(AGENTROUTER_DEFAULT_MODEL);
+      providers.push({
+        name: `AgentRouter (${agentRouterWireModel(arModel)})`,
+        execute: () => this.generateWithAgentRouter(message, undefined, undefined, arModel, signal, { temperature: 0.4 }),
+      });
+    }
+
+    // Priority 11: the selected model on its own provider, LAST (2026-12-07).
+    //
+    // The gap DeepSeek and AgentRouter closed, for every other key that can be
+    // a user's only one: OpenRouter, NVIDIA NIM, LiteLLM, 9Router, Sidrune
+    // (Fluxion), OpenCode and Groq had no rung, so a Pro user on one of them got
+    // "No reasoning model available" on every Profile Intelligence call (résumé
+    // and JD reading, Company Intel, negotiation, cover letter, Role Insight)
+    // and only a Natively key made it work. Profile Intelligence is Pro, and Pro
+    // runs on the user's own keys; Natively API is required only for a pack.
+    //
+    // The model is the one the user picked, as their answers use. Last on
+    // purpose: nobody with a working rung above is moved to another model.
+    const selectedRung = this.structuredSelectedModelRung(message, providers.map((p) => p.name));
+    if (selectedRung) providers.push(selectedRung);
+
     if (providers.length === 0) {
-      throw new Error('No reasoning model available. Please configure an API key (OpenAI, Claude, Gemini, Groq, Natively) or a custom provider.');
+      throw new Error('No reasoning model available. Add an AI provider key in Settings > AI Providers, or a custom provider.');
     }
 
     const MAX_ROTATIONS = 3;
@@ -6571,9 +7414,11 @@ let isMultimodal = !!(imagePaths?.length);
    * nothing that accepts an image — the vision chain must fall through to
    * another provider rather than silently answer text-only.
    */
-  private async createGroqCompletion(request: any, opts?: { signal?: AbortSignal; strictModel?: boolean }): Promise<any> {
+  private async createGroqCompletion(request: any, opts?: { signal?: AbortSignal; strictModel?: boolean; maxRetries?: number }): Promise<any> {
     if (!this.groqClient) throw new Error("Groq client not initialized");
-    const sdkOptions = opts?.signal ? { signal: opts.signal } : undefined;
+    const sdkOptions = opts?.signal || opts?.maxRetries !== undefined
+      ? { ...(opts?.signal ? { signal: opts.signal } : {}), ...(opts?.maxRetries !== undefined ? { maxRetries: opts.maxRetries } : {}) }
+      : undefined;
     // KNOWN-GONE MEMO (code-review 2026-08-23): after a retirement, every call
     // used to pay a doomed full-payload round trip to the dead model before
     // laddering — callers keep passing the module const. Skip straight to the
@@ -6671,6 +7516,7 @@ let isMultimodal = !!(imagePaths?.length);
 
     const endpointUrl = `${NATIVELY_API_URL}/v1/chat`;
     const requestId = makeRequestId('nat_json');
+    this.assertNativelyNotBlocked(requestId);
     const requestStartedAt = nowMs();
     // When the key is the trial sentinel, authenticate with the real trial token
     // instead — the server validates x-trial-token, not __trial__ as an API key.
@@ -6723,27 +7569,45 @@ let isMultimodal = !!(imagePaths?.length);
     // 4 screenshots × ~278KB base64 = ~1.1 MB, well within the 4 MB server limit.
     if (imagePaths?.length) {
       const images: { mime_type: string; data: string }[] = [];
+      // Screenshots that could not be attached. Sent as images_failed so the
+      // server tells the model the screenshot did not come through, instead of
+      // the question being answered as if there never was one (2026-12-02).
+      let imagesFailed = 0;
       for (const p of imagePaths) {
         if (fs.existsSync(p)) {
           try {
-            const compressed = await sharp(p)
-              .resize(1920, 1920, { fit: 'inside', withoutEnlargement: true })
-              .jpeg({ quality: 85 })
-              .toBuffer();
+            // Usually made already, right after ⌘/Ctrl+H (services/screen/preparedJpeg).
+            // sharp first, Electron's nativeImage when sharp cannot encode it.
+            const compressed = await preparedJpeg(p, NATIVELY_API_JPEG);
             images.push({ mime_type: 'image/jpeg', data: compressed.toString('base64') });
           } catch (compressErr: any) {
-            // Fallback: send raw if sharp fails (e.g. unsupported format)
+            // Last resort: the file as it is, labelled by its real type.
             console.warn('[LLMHelper] Image compression failed, sending raw:', compressErr.message);
-            const imageData = await fs.promises.readFile(p);
-            if (imageData.length > 500 * 1024) {
-              console.warn('[LLMHelper] Raw fallback image too large to send, skipping:', p);
-              continue;
+            try {
+              const imageData = await fs.promises.readFile(p);
+              if (imageData.length > 500 * 1024) {
+                console.warn('[LLMHelper] Raw fallback image too large to send, skipping:', p);
+                imagesFailed++;
+                continue;
+              }
+              if (isPngOrJpeg(imageData)) {
+                console.warn('[LLMHelper] Screenshot is unreadable (both encoders failed on a PNG/JPEG), skipping:', p);
+                imagesFailed++;
+                continue;
+              }
+              const { imageMimeTypeFromPath } = require('./utils/curlUtils') as typeof import('./utils/curlUtils');
+              images.push({ mime_type: imageMimeTypeFromPath(p), data: imageData.toString('base64') });
+            } catch (readErr: any) {
+              console.warn('[LLMHelper] Screenshot could not be read, skipping:', readErr?.message);
+              imagesFailed++;
             }
-            images.push({ mime_type: 'image/png', data: imageData.toString('base64') });
           }
+        } else {
+          imagesFailed++;
         }
       }
       if (images.length) body.images = images;
+      if (imagesFailed > 0) body.images_failed = imagesFailed;
     }
     if (systemPrompt) body.system = systemPrompt;
     if (this.aiResponseLanguage) {
@@ -6818,6 +7682,7 @@ let isMultimodal = !!(imagePaths?.length);
         const errText = await response.text().catch(() => '');
         let errData: any = {};
         try { errData = errText ? JSON.parse(errText) : {}; } catch { errData = {}; }
+        this.noteNativelyPlanLimit(response.status, response.headers, errData, nativelyKey === TRIAL_SENTINEL_KEY);
         console.error('[NativelyAPI] JSON HTTP failure', {
           requestId,
           serverRequestId,
@@ -6930,7 +7795,7 @@ let isMultimodal = !!(imagePaths?.length);
    * Text-only — image payloads are intentionally not sent. Image-bearing
    * requests are routed away from DeepSeek by the fallback chain.
    */
-  private async generateWithDeepseek(userMessage: string, systemPrompt?: string, modelId?: string): Promise<string> {
+  private async generateWithDeepseek(userMessage: string, systemPrompt?: string, modelId?: string, opts?: { temperature?: number }): Promise<string> {
     if (this.isLocalOnlyMode) throw new Error("Cloud providers disabled in local-only mode");
     if (!this.deepseekClient) throw new Error("DeepSeek client not initialized");
     // No imagePaths argument — DeepSeek is text-only here; let the scope guard see text payload only.
@@ -6950,6 +7815,8 @@ let isMultimodal = !!(imagePaths?.length);
         messages,
         max_tokens: this.getDeepseekMaxOutput(model),
         ...DEEPSEEK_NO_THINKING,
+        // Only the structured ladder sets one (document extraction); every chat caller keeps the provider default.
+        ...(typeof opts?.temperature === 'number' ? { temperature: opts.temperature } : {}),
       })),
       60000,
       `DeepSeek (${model})`
@@ -7204,8 +8071,8 @@ let isMultimodal = !!(imagePaths?.length);
     const status = err?.status ?? err?.response?.status;
     const body = err?.error?.message ?? err?.response?.data?.message ?? err?.message ?? '';
     if (status === 403 && /does not allow \/v1\/messages dispatch/i.test(String(body))) {
-      return 'Fluxion rejected the Anthropic API format for this key\'s group. '
-        + 'Open Settings > AI Providers > Fluxion AI and switch API format to OpenAI.';
+      return 'Sidrune rejected the Anthropic API format for this key\'s group. '
+        + 'Open Settings > AI Providers > Sidrune AI and switch API format to OpenAI.';
     }
     return null;
   }
@@ -7214,10 +8081,10 @@ let isMultimodal = !!(imagePaths?.length);
     const err = chunk?.error;
     if (err) {
       const code = err.code ?? err.type ?? 'error';
-      throw new Error(`Fluxion (${model}) stream error [${code}]: ${err.message || 'gateway failed mid-stream'}`);
+      throw new Error(`Sidrune (${model}) stream error [${code}]: ${err.message || 'gateway failed mid-stream'}`);
     }
     if (chunk?.choices?.[0]?.finish_reason === 'error') {
-      throw new Error(`Fluxion (${model}) ended the stream with finish_reason=error`);
+      throw new Error(`Sidrune (${model}) ended the stream with finish_reason=error`);
     }
   }
 
@@ -7278,7 +8145,7 @@ let isMultimodal = !!(imagePaths?.length);
 
     if (this.fluxionProtocol === 'anthropic') {
       const client = this.fluxionAnthropicClient;
-      if (!client) throw new Error('Fluxion client not initialized');
+      if (!client) throw new Error('Sidrune client not initialized');
       const content = await this.buildFluxionAnthropicContent(userMessage, imagePaths);
       const request = this.buildFluxionAnthropicRequest(model, userMessage, systemPrompt, content);
       let response;
@@ -7286,7 +8153,7 @@ let isMultimodal = !!(imagePaths?.length);
         response = await this.withTimeout(
           this.withRetry(async () => await client.messages.stream(request).finalMessage()),
           120000,
-          `Fluxion (${model})`
+          `Sidrune (${model})`
         );
       } catch (e: any) {
         const hint = this.explainFluxionProtocolMismatch(e);
@@ -7297,7 +8164,7 @@ let isMultimodal = !!(imagePaths?.length);
     }
 
     const client = this.fluxionOpenAIClient;
-    if (!client) throw new Error('Fluxion client not initialized');
+    if (!client) throw new Error('Sidrune client not initialized');
     const messages = await this.buildOpenRouterMessages(userMessage, systemPrompt, imagePaths);
     // STREAMS AND ACCUMULATES rather than calling the non-streaming endpoint —
     // the same trick generateWithClaude uses, for a different reason. Measured
@@ -7324,7 +8191,7 @@ let isMultimodal = !!(imagePaths?.length);
         return acc;
       }),
       60000,
-      `Fluxion (${model})`
+      `Sidrune (${model})`
     );
     return stripLeadingReasoningBlock(text || '');
   }
@@ -7338,7 +8205,7 @@ let isMultimodal = !!(imagePaths?.length);
 
     if (this.fluxionProtocol === 'anthropic') {
       const client = this.fluxionAnthropicClient;
-      if (!client) throw new Error('Fluxion client not initialized');
+      if (!client) throw new Error('Sidrune client not initialized');
       const content = await this.buildFluxionAnthropicContent(userMessage, imagePaths);
       const request = this.buildFluxionAnthropicRequest(model, userMessage, systemPrompt, content);
       const stream = client.messages.stream(request);
@@ -7361,9 +8228,9 @@ let isMultimodal = !!(imagePaths?.length);
     }
 
     const client = this.fluxionOpenAIClient;
-    if (!client) throw new Error('Fluxion client not initialized');
+    if (!client) throw new Error('Sidrune client not initialized');
     const messages = await this.buildOpenRouterMessages(userMessage, systemPrompt, imagePaths);
-    const stream = await client.chat.completions.create({ model, messages, stream: true }, { signal: abortSignal }) as any;
+    const stream = await client.chat.completions.create({ model, messages, stream: true }, { signal: abortSignal, ...sdkRetryOptions(abortSignal) }) as any;
     try {
       for await (const chunk of stream) {
         if (abortSignal?.aborted) return;
@@ -7408,11 +8275,11 @@ let isMultimodal = !!(imagePaths?.length);
    * DeepSeek ran at 0.2 / seed 7 / 8192 — same prompt, different generation.
    * `opts` is the fast-model seam's override (a small cap, temperature 0).
    */
-  private agentRouterOpenAIParams(model: string, opts?: AgentRouterCallOptions): Record<string, unknown> {
+  private agentRouterOpenAIParams(model: string, opts?: AgentRouterCallOptions, promptParts: Array<string | undefined> = []): Record<string, unknown> {
     if (isDeepseekModelId(model)) {
       return {
         temperature: opts?.temperature ?? INTERACTIVE_TEMPERATURE,
-        seed: INTERACTIVE_SEED,
+        seed: interactiveSeedFor('agentrouter', [model, ...promptParts]),
         max_tokens: opts?.maxTokens ?? this.getDeepseekMaxOutput(model),
         ...DEEPSEEK_NO_THINKING,
       };
@@ -7483,13 +8350,14 @@ let isMultimodal = !!(imagePaths?.length);
    * the gateway's terms would read as hammering. The SDK's own single retry
    * (createAgentRouterClients) covers a dropped connection.
    */
-  private async generateWithAgentRouter(userMessage: string, systemPrompt?: string, imagePaths?: string[], modelId?: string, signal?: AbortSignal): Promise<string> {
+  private async generateWithAgentRouter(userMessage: string, systemPrompt?: string, imagePaths?: string[], modelId?: string, signal?: AbortSignal, opts?: AgentRouterCallOptions): Promise<string> {
     const model = agentRouterWireModel(modelId || this.currentModelId);
     const timeoutMs = 120000;
     const deadline = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
     let text = '';
-    for await (const piece of this.streamWithAgentRouter(userMessage, systemPrompt, imagePaths, combined, modelId)) text += piece;
+    // `opts` is set by the structured ladder only (document extraction); every chat caller keeps the route's defaults.
+    for await (const piece of this.streamWithAgentRouter(userMessage, systemPrompt, imagePaths, combined, modelId, opts)) text += piece;
     // The stream returns quietly on abort, which is right for a live answer and
     // wrong here: a blocking caller would take the partial text as complete.
     if (combined.aborted) {
@@ -7553,14 +8421,19 @@ let isMultimodal = !!(imagePaths?.length);
       return;
     }
 
+    if (agentRouterProtocolFor(model) === 'responses') {
+      yield* this.streamAgentRouterResponses(model, userMessage, systemPrompt, imagePaths, abortSignal, opts);
+      return;
+    }
+
     const client = this.agentrouterOpenAIClient;
     if (!client) throw new Error('AgentRouter client not initialized');
     const messages = await this.buildOpenRouterMessages(userMessage, systemPrompt, imagePaths);
     let stream: any;
     try {
       stream = await client.chat.completions.create(
-        { model, messages, stream: true, ...this.agentRouterOpenAIParams(model, opts) } as any,
-        { signal: abortSignal },
+        { model, messages, stream: true, ...this.agentRouterOpenAIParams(model, opts, [systemPrompt, userMessage, (imagePaths ?? []).join('|')]) } as any,
+        { signal: abortSignal, ...sdkRetryOptions(abortSignal) },
       );
     } catch (e: any) {
       if (abortSignal?.aborted) return;
@@ -7584,6 +8457,689 @@ let isMultimodal = !!(imagePaths?.length);
       if (abortSignal?.aborted && typeof stream?.abort === 'function') stream.abort();
       if (abortSignal?.aborted && typeof stream?.controller?.abort === 'function') stream.controller.abort();
     }
+  }
+
+  /**
+   * Responses API parameters for an AgentRouter GPT model: streamWithOpenai's
+   * output cap (getOpenAiMaxOutput), reasoning as low as the model was measured
+   * to accept (agentRouterReasoningEffort), no temperature or seed (reasoning
+   * models refuse non-default sampling). The fast seam's 256 is raised to 512
+   * for the hidden reasoning tokens, as agentRouterOpenAIParams does.
+   */
+  private agentRouterResponsesParams(model: string, opts?: AgentRouterCallOptions): Record<string, unknown> {
+    return {
+      max_output_tokens: opts?.maxTokens ? Math.max(opts.maxTokens, 512) : getOpenAiMaxOutput(model, MAX_OUTPUT_TOKENS),
+      reasoning: { effort: agentRouterReasoningEffort(model) },
+    };
+  }
+
+  /**
+   * AgentRouter GPT over the OpenAI Responses API (`/v1/responses`), the only
+   * route those models accept since 2026-10 (agentRouter.ts fact 8). The system
+   * prompt travels as `instructions`, images as `input_image` data URLs, and
+   * `store: false` keeps the turn off the gateway's response store, as the
+   * Codex backend request does. Text arrives as `response.output_text.delta`;
+   * an in-band `response.failed` (a rate limit lands there, measured) is
+   * explained like every other AgentRouter error.
+   */
+  private async * streamAgentRouterResponses(
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    opts: AgentRouterCallOptions | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    const client = this.agentrouterOpenAIClient;
+    if (!client) throw new Error('AgentRouter client not initialized');
+    const imageParts = imagePaths?.length ? await this.buildOpenAiImageParts(imagePaths) : [];
+    const content = imageParts.length
+      ? [{ type: 'input_text', text: userMessage }, ...imageParts.map((p: any) => ({ type: 'input_image', image_url: p.image_url.url, detail: 'auto' }))]
+      : userMessage;
+    let stream: any;
+    try {
+      stream = await client.responses.create(
+        {
+          model,
+          stream: true,
+          store: false,
+          ...(systemPrompt ? { instructions: systemPrompt } : {}),
+          input: [{ role: 'user', content }],
+          ...this.agentRouterResponsesParams(model, opts),
+        } as any,
+        { signal: abortSignal },
+      );
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw agentRouterError(e, model);
+    }
+    try {
+      for await (const event of stream) {
+        if (abortSignal?.aborted) return;
+        // Same `data: null` guard as the Chat Completions branch.
+        if (!event) continue;
+        if (event.type === 'response.output_text.delta') {
+          if (typeof event.delta === 'string' && event.delta) yield event.delta;
+          continue;
+        }
+        if (event.type === 'response.failed' || event.type === 'error') {
+          const error = event.response?.error ?? event.error ?? event;
+          throw agentRouterError(Object.assign(new Error(String(error?.message || 'gateway failed mid-stream')), { error }), model);
+        }
+      }
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw e?.agentRouter ? e : agentRouterError(e, model);
+    } finally {
+      if (abortSignal?.aborted && typeof stream?.controller?.abort === 'function') stream.controller.abort();
+    }
+  }
+
+  // ── OpenCode ──────────────────────────────────────────────────────────────
+  //
+  // ONE key, FOUR protocols. `streamWithOpencode` resolves which one serves the
+  // selected model (the catalogue is the authority) and delegates to exactly one
+  // adapter. Everything below this point is provider-shaped, not protocol-shaped:
+  // each adapter yields plain text and never surfaces `reasoning_content`.
+
+  /** The output ceiling to ask for: the catalogue's per-model limit, held to the
+   *  app's shared cap. Unknown models get the shared cap and the adapters retry
+   *  without it if the server says the model's ceiling is lower. */
+  private opencodeOutputCap(meta?: OpencodeModelMeta): number {
+    const cap = Number(meta?.outputTokens);
+    if (!Number.isFinite(cap) || cap <= 0) return OPENCODE_MAX_OUTPUT_TOKENS;
+    return Math.max(256, Math.min(Math.floor(cap), OPENCODE_MAX_OUTPUT_TOKENS));
+  }
+
+  /** Usage + real dollar cost, when OpenCode reports it. Never logs the prompt. */
+  private recordOpencodeUsage(usage: any): void {
+    if (!usage || typeof usage !== 'object') return;
+    const oc = usage.opencode;
+    if (!oc && usage.cost === undefined) return;
+    console.log('[OpenCode] usage', {
+      cost: usage.cost,
+      billing: oc?.billing_source,
+      listCost: oc?.list_cost,
+      input: oc?.tokens?.input,
+      output: oc?.tokens?.output,
+      reasoning: oc?.tokens?.reasoning,
+      cacheRead: oc?.tokens?.cache_read,
+    });
+  }
+
+  /**
+   * Make the request, correcting ONE parameter per attempt when the model
+   * rejects it: the reasoning setting, then the output cap. Each correction is
+   * tried at most once; any other failure is real and is explained once.
+   *
+   * Classification reads the RAW error — the provider's own words — and only
+   * then is it turned into the sentence a user sees. Humanising first is how
+   * this used to fail: the friendly text no longer said `max_tokens`, so the
+   * cap correction could never fire.
+   *
+   * Why it exists at all: `capabilities.reasoning` and `limit.output` are
+   * per-model, and a stale catalogue (or a model added since the last fetch) is
+   * exactly when the app would send a parameter the model refuses. A hard 400
+   * on the interactive stream is far worse than one extra round-trip.
+   */
+  private async opencodeCreateWithFallback<T>(
+    label: string,
+    model: string,
+    opts: { reasoning: boolean; capCorrectable: boolean },
+    abortSignal: AbortSignal | undefined,
+    create: (shape: { reasoning: boolean; capped: boolean }) => Promise<T>,
+  ): Promise<T> {
+    let reasoning = opts.reasoning;
+    let capped = true;
+    for (;;) {
+      try {
+        return await create({ reasoning, capped });
+      } catch (e: any) {
+        if (abortSignal?.aborted) {
+          // A cancelled turn is neither a rejection to correct nor a failure to explain.
+          throw e;
+        }
+        if (reasoning && opencodeRejectsReasoning(e, model)) {
+          reasoning = false;
+          console.warn(`[OpenCode] ${label} rejected the reasoning setting; retrying without it`);
+          continue;
+        }
+        if (capped && opts.capCorrectable && opencodeRejectsOutputCap(e, model)) {
+          capped = false;
+          console.warn(`[OpenCode] ${label} rejected the output cap; retrying without it`);
+          continue;
+        }
+        throw opencodeError(e, model);
+      }
+    }
+  }
+
+  private async * streamWithOpencode(
+    userMessage: string,
+    systemPrompt?: string,
+    imagePaths?: string[],
+    abortSignal?: AbortSignal,
+    modelId?: string,
+  ): AsyncGenerator<string, void, unknown> {
+    if (this.isLocalOnlyMode) throw new Error('Cloud providers disabled in local-only mode');
+    if (!this.hasOpencodeCredential()) throw new Error('OpenCode client not initialized');
+    this.assertOutboundScopes('opencode', userMessage, imagePaths);
+    await this.rateLimiters.opencode.acquire();
+
+    const routed = modelId || this.currentModelId;
+    const model = this.opencodeWireModel(routed);
+    const meta = this.opencodeMetaFor(model);
+
+    // Adapter-level backstop. The vision chain and Direct Assist already gate
+    // on the catalogue; if either ever forgets, a model the catalogue marks
+    // text-only must not receive pixels — it answers HTTP 200 without reading
+    // them, which is a confident blind answer rather than an error.
+    const usableImages = imagePaths?.length && meta && meta.vision === false
+      ? undefined
+      : imagePaths;
+
+    // Pay-as-you-go and Go are separate routes for the same id. Which one this
+    // key may use is the usage endpoint's answer (opencodeGoAccess), not a
+    // guess from a chat error. A refusal that suggests that answer went stale
+    // triggers ONE re-read, and only that answer decides whether to try the
+    // other route. Never after anything was shown: a half-streamed answer is
+    // never restarted elsewhere.
+    const keyAtStart = this.opencodeApiKey;
+    // Unknown Go access with a choice of routes (first turn before any
+    // catalogue fetch, or the endpoint was unreadable then): ask before
+    // sending, so the order never rests on how Go happens to refuse a key it
+    // does not cover. One GET, shared and cached by refreshOpencodeGoAccess.
+    let reread = false;
+    if (this.opencodeGoAccessNow() === 'unknown' && (meta?.goRoute || meta?.goOnly || /\/inference\/go\//.test(meta?.baseUrl || ''))) {
+      reread = true;
+      await this.refreshOpencodeGoAccess(keyAtStart);
+      if (abortSignal?.aborted) return;
+    }
+    const candidates = opencodeRoutes(model, meta, this.opencodeGoAccessNow());
+    let route: OpencodeRouteChoice | undefined = candidates[0];
+    const tried = new Set<'payg' | 'go'>();
+    let paygError: any = null;
+    while (route) {
+      tried.add(route.kind);
+      if (tried.size > 1) await this.rateLimiters.opencode.acquire();
+      const routeMeta = meta ? opencodeMetaForRoute(meta, route) : undefined;
+      const family: OpencodeApiFamily = meta ? route.api : resolveOpencodeFamily(model);
+      let yielded = false;
+      try {
+        for await (const chunk of this.openOpencodeAdapter(family, model, userMessage, systemPrompt, usableImages, abortSignal, routeMeta)) {
+          yielded = true;
+          yield chunk;
+        }
+        return;
+      } catch (e: any) {
+        if (yielded || abortSignal?.aborted) throw e;
+        if (route.kind === 'payg') paygError = e;
+        const otherKind: 'payg' | 'go' = route.kind === 'go' ? 'payg' : 'go';
+        const other: OpencodeRouteChoice | undefined = tried.has(otherKind) ? undefined : candidates.find((c) => c.kind === otherKind);
+        const suspicious = route.kind === 'go' ? opencodeGoRefused(e, model) : opencodePaygWantsGo(e, model);
+        if (!suspicious) throw e;
+
+        let access = this.opencodeGoAccessNow();
+        if (!reread) {
+          reread = true;
+          const fresh = await this.refreshOpencodeGoAccess(keyAtStart);
+          if (fresh !== 'unknown') access = fresh;
+          if (abortSignal?.aborted) return;
+        }
+
+        if (route.kind === 'go') {
+          // A key with Go is never moved onto pay-as-you-go credits by us: the
+          // refusal is about this model or a limit, and OpenCode's Extra Usage
+          // setting is what decides overflow billing.
+          if (access === 'yes') throw e;
+          if (other) {
+            console.warn(`[OpenCode] ${model}: Go refused this key (Go access: ${access}); using pay-as-you-go`);
+            route = other;
+            continue;
+          }
+          if (meta?.goOnly && access === 'no' && !paygError) throw opencodeGoOnlyError(e, model);
+          // Both routes refused: the pay-as-you-go reason (usually balance) is
+          // the one the user can act on.
+          throw paygError ?? e;
+        }
+
+        // Pay-as-you-go asked for Go. Only worth it when the key may have Go.
+        if (access === 'no' || !other) throw e;
+        console.warn(`[OpenCode] ${model}: pay-as-you-go refused a Go key (Go access: ${access}); using the Go route`);
+        route = other;
+      }
+    }
+  }
+
+  private openOpencodeAdapter(
+    family: OpencodeApiFamily,
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    meta: OpencodeModelMeta | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    switch (family) {
+      case 'messages': return this.streamOpencodeMessages(model, userMessage, systemPrompt, imagePaths, abortSignal, meta);
+      case 'responses': return this.streamOpencodeResponses(model, userMessage, systemPrompt, imagePaths, abortSignal, meta);
+      case 'generate-content': return this.streamOpencodeGenerateContent(model, userMessage, systemPrompt, imagePaths, abortSignal, meta);
+      default: return this.streamOpencodeChatCompletions(model, userMessage, systemPrompt, imagePaths, abortSignal, meta);
+    }
+  }
+
+  private async * streamOpencodeChatCompletions(
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    meta: OpencodeModelMeta | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    const client = this.opencodeOpenAIFor(meta?.baseUrl);
+    if (!client) throw new Error('OpenCode client not initialized');
+
+    const messages: any[] = [];
+    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+    if (imagePaths?.length) {
+      const parts = await this.buildOpenAiImageParts(imagePaths);
+      const content: any[] = [{ type: 'text', text: userMessage }, ...parts];
+      messages.push({ role: 'user', content });
+    } else {
+      messages.push({ role: 'user', content: userMessage });
+    }
+
+    const effort = opencodeFastReasoningEffort(meta);
+    const cap = this.opencodeOutputCap(meta);
+    let stream: any;
+    try {
+      stream = await this.opencodeCreateWithFallback('chat-completions', model, { reasoning: !!effort, capCorrectable: true }, abortSignal, async ({ reasoning, capped }) => {
+        const request: any = {
+          model,
+          messages,
+          stream: true,
+          // The documented way to get the final usage/cost chunk.
+          stream_options: { include_usage: true },
+          ...(capped ? { max_tokens: cap } : {}),
+          ...(reasoning && effort ? { reasoning_effort: effort } : {}),
+        };
+        require('./llm/providerPayloadCapture').captureProviderPayload({
+          provider: 'opencode', classification: 'sdk_request_object_before_serialization', payload: request,
+        });
+        return await client.chat.completions.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) }) as any;
+      });
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw e;
+    }
+
+    let emitted = false;
+    try {
+      for await (const chunk of stream) {
+        if (abortSignal?.aborted) return;
+        if (!chunk) continue;
+        // Read `content` ONLY. Reasoning models put their hidden pass in
+        // `delta.reasoning_content` (the catalogue states the field), and
+        // yielding it would show the user the model thinking.
+        const content = chunk.choices?.[0]?.delta?.content;
+        if (typeof content === 'string' && content) {
+          emitted = true;
+          yield content;
+        }
+        this.recordOpencodeUsage(chunk?.usage);
+      }
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw opencodeError(e, model);
+    } finally {
+      if (abortSignal?.aborted && typeof (stream as any)?.abort === 'function') (stream as any).abort();
+    }
+
+    if (!emitted && !abortSignal?.aborted) {
+      throw opencodeError(new Error(OPENCODE_EMPTY_ANSWER), model);
+    }
+  }
+
+  private async * streamOpencodeResponses(
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    meta: OpencodeModelMeta | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    const client = this.opencodeOpenAIFor(meta?.baseUrl);
+    if (!client) throw new Error('OpenCode client not initialized');
+
+    const imageParts: Array<{ mimeType: string; data: string }> = [];
+    if (imagePaths?.length) {
+      for (const p of imagePaths) {
+        if (!fs.existsSync(p)) {
+          console.warn('[LLMHelper] image no longer on disk, sending the turn without it:', p);
+          continue;
+        }
+        imageParts.push(await this.processImage(p));
+      }
+    }
+    const content: any = imageParts.length
+      ? [
+        { type: 'input_text', text: userMessage },
+        ...imageParts.map((i) => ({ type: 'input_image', image_url: `data:${i.mimeType};base64,${i.data}`, detail: 'auto' })),
+      ]
+      : userMessage;
+
+    const effort = opencodeFastReasoningEffort(meta);
+    const cap = this.opencodeOutputCap(meta);
+    let stream: any;
+    try {
+      stream = await this.opencodeCreateWithFallback('responses', model, { reasoning: !!effort, capCorrectable: true }, abortSignal, async ({ reasoning, capped }) => {
+        const request: any = {
+          model,
+          stream: true,
+          // Keep the turn off OpenCode's response store, as the Codex backend and
+          // the AgentRouter Responses path already do.
+          store: false,
+          ...(systemPrompt ? { instructions: systemPrompt } : {}),
+          input: [{ role: 'user', content }],
+          ...(capped ? { max_output_tokens: cap } : {}),
+          ...(reasoning && effort ? { reasoning: { effort } } : {}),
+        };
+        require('./llm/providerPayloadCapture').captureProviderPayload({
+          provider: 'opencode', classification: 'sdk_request_object_before_serialization', payload: request,
+        });
+        return await client.responses.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) }) as any;
+      });
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw e;
+    }
+
+    let emitted = false;
+    try {
+      for await (const event of stream) {
+        if (abortSignal?.aborted) return;
+        if (!event) continue;
+        if (event.type === 'response.output_text.delta') {
+          if (typeof event.delta === 'string' && event.delta) {
+            emitted = true;
+            yield event.delta;
+          }
+          continue;
+        }
+        if (event.type === 'response.completed') {
+          this.recordOpencodeUsage(event.response?.usage);
+          continue;
+        }
+        if (event.type === 'response.failed' || event.type === 'error') {
+          const error = event.response?.error ?? event.error ?? event;
+          throw opencodeError(Object.assign(new Error(String(error?.message || 'OpenCode failed mid-stream')), { error }), model);
+        }
+      }
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw (e as any)?.provider === 'opencode' ? e : opencodeError(e, model);
+    } finally {
+      if (abortSignal?.aborted && typeof (stream as any)?.controller?.abort === 'function') {
+        (stream as any).controller.abort();
+      }
+    }
+
+    if (!emitted && !abortSignal?.aborted) {
+      throw opencodeError(new Error(OPENCODE_EMPTY_ANSWER), model);
+    }
+  }
+
+  private async * streamOpencodeMessages(
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    meta: OpencodeModelMeta | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    const client = this.opencodeAnthropicFor(meta?.baseUrl);
+    if (!client) throw new Error('OpenCode client not initialized');
+
+    const blocks: any[] = [];
+    if (imagePaths?.length) {
+      for (const p of imagePaths) {
+        if (!fs.existsSync(p)) {
+          console.warn('[LLMHelper] image no longer on disk, sending the turn without it:', p);
+          continue;
+        }
+        const { mimeType, data } = await this.processImage(p);
+        blocks.push({
+          type: 'image',
+          source: { type: 'base64', media_type: mimeType, data },
+        });
+      }
+    }
+    blocks.push({ type: 'text', text: userMessage });
+
+    // `max_tokens` is REQUIRED by the Messages API. The catalogue's ceiling is
+    // capped by the same per-model Claude table the direct Anthropic path uses,
+    // which falls back to a safe 8192 for an unknown id (e.g. OpenCode's Qwen
+    // models on the Messages protocol).
+    const cap = Math.min(this.getClaudeMaxOutput(model), this.opencodeOutputCap(meta));
+    // A rejected cap cannot be DROPPED here (the field is required), so the
+    // correction lowers it — and only when that actually changes the request.
+    const floor = Math.min(cap, OPENCODE_MESSAGES_FALLBACK_TOKENS);
+
+    let stream: any;
+    try {
+      stream = await this.opencodeCreateWithFallback('messages', model, { reasoning: false, capCorrectable: floor < cap }, abortSignal, async ({ capped }) => {
+        const request: any = {
+          model,
+          max_tokens: capped ? cap : floor,
+          stream: true,
+          ...(systemPrompt ? { system: systemPrompt } : {}),
+          messages: [{ role: 'user', content: blocks.length > 1 ? blocks : userMessage }],
+        };
+        require('./llm/providerPayloadCapture').captureProviderPayload({
+          provider: 'opencode', classification: 'sdk_request_object_before_serialization', payload: request,
+        });
+        return await client.messages.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) }) as any;
+      });
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw e;
+    }
+
+    let emitted = false;
+    try {
+      for await (const event of stream) {
+        if (abortSignal?.aborted) return;
+        if (!event) continue;
+        if (event.type === 'content_block_delta') {
+          const text = event.delta?.type === 'text_delta' ? event.delta.text : '';
+          if (typeof text === 'string' && text) {
+            emitted = true;
+            yield text;
+          }
+          continue;
+        }
+        if (event.type === 'message_delta') {
+          this.recordOpencodeUsage(event.usage);
+          continue;
+        }
+        if (event.type === 'error') {
+          throw opencodeError(Object.assign(new Error(String(event.error?.message || 'OpenCode failed mid-stream')), { error: event.error }), model);
+        }
+      }
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw (e as any)?.provider === 'opencode' ? e : opencodeError(e, model);
+    } finally {
+      if (abortSignal?.aborted && typeof (stream as any)?.abort === 'function') (stream as any).abort();
+    }
+
+    if (!emitted && !abortSignal?.aborted) {
+      throw opencodeError(new Error(OPENCODE_EMPTY_ANSWER), model);
+    }
+  }
+
+  /**
+   * Gemini's generateContent, called with raw fetch.
+   *
+   * The JS SDK's `httpOptions.baseUrl` + `apiVersion` combination is
+   * undocumented in the version pinned here, and guessing wrong produces a 404
+   * that reads exactly like a bad key. The payload this app needs is small (text
+   * + inline images, no tools, no schema), so a ~90-line SSE reader is cheaper
+   * than the ambiguity — and it is testable against a fake fetch.
+   */
+  private async * streamOpencodeGenerateContent(
+    model: string,
+    userMessage: string,
+    systemPrompt: string | undefined,
+    imagePaths: string[] | undefined,
+    abortSignal: AbortSignal | undefined,
+    meta: OpencodeModelMeta | undefined,
+  ): AsyncGenerator<string, void, unknown> {
+    if (!this.opencodeApiKey) throw new Error('OpenCode client not initialized');
+
+    const parts: any[] = [{ text: userMessage }];
+    if (imagePaths?.length) {
+      for (const p of imagePaths) {
+        if (!fs.existsSync(p)) {
+          console.warn('[LLMHelper] image no longer on disk, sending the turn without it:', p);
+          continue;
+        }
+        const { mimeType, data } = await this.processImage(p);
+        parts.push({ inlineData: { mimeType, data } });
+      }
+    }
+
+    const cap = this.opencodeOutputCap(meta);
+    const base = (meta?.baseUrl || OPENCODE_GOOGLE_BASE).replace(/\/+$/, '');
+    const url = `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+
+    // One controller for the whole call, so the caller's abort reaches whichever
+    // attempt is in flight.
+    const controller = new AbortController();
+    const onCallerAbort = () => {
+      try { controller.abort(abortSignal?.reason); } catch { /* already aborted */ }
+    };
+    abortSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    let resp: Response;
+    try {
+      resp = await this.opencodeCreateWithFallback('generate-content', model, { reasoning: false, capCorrectable: true }, abortSignal, async ({ capped }) => {
+        const body: any = {
+          contents: [{ role: 'user', parts }],
+          // Optional on this protocol, so the cap correction can drop it.
+          ...(capped ? { generationConfig: { maxOutputTokens: cap } } : {}),
+        };
+        if (systemPrompt) body.systemInstruction = { parts: [{ text: systemPrompt }] };
+        const serializedBody = JSON.stringify(body);
+        require('./llm/providerPayloadCapture').captureProviderPayload({
+          provider: 'opencode',
+          classification: 'exact_serialized_provider_payload',
+          payload: body,
+          serializedPayload: serializedBody,
+        });
+
+        // Connect-phase bound only. An AbortSignal.timeout would kill the WHOLE
+        // stream at that mark, which is the bug streamWithNatively documents.
+        const connectTimer = setTimeout(() => controller.abort(new Error('OpenCode connect timeout')), 15_000);
+        let attempt: Response;
+        try {
+          attempt = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${this.opencodeApiKey}`,
+              // Go refuses a request without this; paid ignores it.
+              'x-opencode-session': this.opencodeSessionHeader(),
+              'User-Agent': this.opencodeUserAgent(),
+            },
+            body: serializedBody,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(connectTimer);
+        }
+        if (!attempt.ok) {
+          let text = '';
+          try { text = await attempt.text(); } catch { /* body may be empty */ }
+          // Raw, not humanised: the correction must read Gemini's own words
+          // (`maxOutputTokens`) before anything turns them into a sentence.
+          throw Object.assign(new Error(text || `OpenCode returned ${attempt.status}`), { status: attempt.status });
+        }
+        return attempt;
+      });
+    } catch (e: any) {
+      abortSignal?.removeEventListener('abort', onCallerAbort);
+      if (abortSignal?.aborted) return;
+      throw e;
+    }
+
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      abortSignal?.removeEventListener('abort', onCallerAbort);
+      throw opencodeError(new Error('OpenCode returned no response body'), model);
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let emitted = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline).replace(/\r$/, '');
+          buffer = buffer.slice(newline + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice('data:'.length).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let json: any;
+          try { json = JSON.parse(payload); } catch { continue; }
+          this.recordOpencodeUsage(json?.usageMetadata);
+          if (json?.promptFeedback?.blockReason) {
+            throw opencodeError(new Error(`OpenCode blocked the prompt (${json.promptFeedback.blockReason})`), model);
+          }
+          const candidate = json?.candidates?.[0];
+          for (const part of candidate?.content?.parts || []) {
+            if (typeof part?.text === 'string' && part.text) {
+              emitted = true;
+              yield part.text;
+            }
+          }
+        }
+      }
+    } catch (e: any) {
+      if (abortSignal?.aborted) return;
+      throw (e as any)?.provider === 'opencode' ? e : opencodeError(e, model);
+    } finally {
+      abortSignal?.removeEventListener('abort', onCallerAbort);
+      try { reader.cancel().catch(() => { /* already torn down */ }); } catch { }
+    }
+
+    if (!emitted && !abortSignal?.aborted) {
+      throw opencodeError(new Error(OPENCODE_EMPTY_ANSWER), model);
+    }
+  }
+
+  /**
+   * Blocking OpenCode generation.
+   *
+   * Drains the streaming adapter rather than implementing a second, non-streaming
+   * request shape for each of the four protocols. ONE code path cannot drift:
+   * the blocking callers (meeting notes, extraction, the judge) see exactly the
+   * request and error handling the live answers do.
+   */
+  private async generateWithOpencode(
+    userMessage: string,
+    systemPrompt?: string,
+    imagePaths?: string[],
+  ): Promise<string> {
+    let text = '';
+    for await (const chunk of this.streamWithOpencode(userMessage, systemPrompt, imagePaths)) {
+      text += chunk;
+    }
+    return text;
   }
 
   // The handler for cURL requests
@@ -8924,11 +10480,19 @@ let isMultimodal = !!(imagePaths?.length);
     const ordered = await this.buildVisionChain(req);
 
     // Delegate the first-token-commit + retry + circuit-breaker state machine.
-    // hedgeEnabled:false — the Gemini cascade is strict serial (flash-lite →
-    // flash → pro), so no provider sets hedgeWith and nothing is raced.
+    // Hedging is on, but only the Natively rung sets hedgeWith (its parallel
+    // retry, see NATIVELY_VISION_HEDGE_MS); the Gemini cascade stays strict
+    // serial (flash-lite → flash → pro) and nothing else is raced. The delay
+    // floor is 4s; the engine's TTFT average (×0.6) can push it to 6s at most.
     yield* runStreamingVisionFallback(
       ordered,
-      { ...DEFAULT_VISION_FALLBACK_CONFIG, hedgeEnabled: false },
+      {
+        ...DEFAULT_VISION_FALLBACK_CONFIG,
+        hedgeEnabled: true,
+        hedgeDelayDefaultMs: NATIVELY_VISION_HEDGE_MS,
+        hedgeDelayMinMs: NATIVELY_VISION_HEDGE_MS,
+        hedgeDelayMaxMs: Math.max(NATIVELY_VISION_HEDGE_MS, DEFAULT_VISION_FALLBACK_CONFIG.hedgeDelayMaxMs),
+      },
       this.visionHealth,
       {
         log: (m) => console.log(m),
@@ -9064,8 +10628,14 @@ let isMultimodal = !!(imagePaths?.length);
           open: (sig) => this.streamWithGroqMultimodal(userContent, imagePaths, systemPrompt, sig, groqVisionModel) });
       }
       if (this.hasNatively()) {
+        // Connect budget = the rung's own first-token budget, so the 4s
+        // interactive timer never kills a screenshot request; the parallel
+        // retry (hedgeWith, NATIVELY_VISION_HEDGE_MS) covers a slow one.
+        const openNatively = (sig: AbortSignal) => this.streamWithNatively(userContent, systemPrompt, imagePaths, sig, FLASH_TTFT_MS);
         cloud.push({ id: 'natively', name: 'Natively API', isLocal: false, priority: prio++, ttftTimeoutMs: FLASH_TTFT_MS,
-          open: (sig) => this.streamWithNatively(userContent, systemPrompt, imagePaths, sig) });
+          open: openNatively,
+          // Its own id so the primary's breaker does not switch its retry off.
+          hedgeWith: { id: 'natively#hedge', name: 'Natively API (parallel retry)', open: openNatively } });
       }
       // OpenAI-compatible gateways. Added 2026-09-03: this chain intercepts EVERY
       // image-bearing request and returns, so a provider missing here can never
@@ -9102,6 +10672,16 @@ let isMultimodal = !!(imagePaths?.length);
         cloud.push({ id: 'ninerouter', name: `9Router (${this.ninerouterWireModel(this.currentModelId)})`, isLocal: false, priority: prio++, ttftTimeoutMs: PRO_TTFT_MS,
           open: (sig) => this.streamWithNinerouter(userContent, systemPrompt, imagePaths, sig) });
       }
+      // Same rule and the same per-model gate as 9Router: OpenCode's catalogue
+      // names the image modalities per model, and a text-only model that
+      // receives an image answers HTTP 200 without having read it. Seating it
+      // would therefore produce a confident blind answer, not an error the
+      // chain can fall over from.
+      if (this.isOpencodeModel(this.currentModelId) && this.hasOpencodeCredential()
+        && this.opencodeModelSupportsVision(this.currentModelId)) {
+        cloud.push({ id: 'opencode', name: `OpenCode (${this.opencodeWireModel(this.currentModelId)})`, isLocal: false, priority: prio++, ttftTimeoutMs: PRO_TTFT_MS,
+          open: (sig) => this.streamWithOpencode(userContent, systemPrompt, imagePaths, sig) });
+      }
       // Same rule as the two gateways above: only recruited when it is the model
       // the user actually picked. OpenRouter fronts hundreds of upstreams and we
       // cannot know whether someone else's turn should be routed through it.
@@ -9125,7 +10705,7 @@ let isMultimodal = !!(imagePaths?.length);
       // look entirely plausible in the logs while billing the wrong account.
       if (this.isFluxionModel(this.currentModelId) && this.hasFluxionCredential()
         && gatewaySeatReadsImages('fluxion', this.currentModelId, this.visionFacts({ provider: 'fluxion', model: this.currentModelId }))) {
-        cloud.push({ id: 'fluxion', name: `Fluxion (${this.fluxionWireModel(this.currentModelId)})`, isLocal: false, priority: prio++, ttftTimeoutMs: PRO_TTFT_MS,
+        cloud.push({ id: 'fluxion', name: `Sidrune (${this.fluxionWireModel(this.currentModelId)})`, isLocal: false, priority: prio++, ttftTimeoutMs: PRO_TTFT_MS,
           open: (sig) => this.streamWithFluxion(userContent, systemPrompt, imagePaths, sig) });
       }
       // Fluxion's rule — only the model the user picked — plus 9Router's
@@ -9324,7 +10904,16 @@ let isMultimodal = !!(imagePaths?.length);
     const isCooling = (p: VisionStreamProvider) => (this.visionHealth.get(p.id)?.openUntil ?? 0) > nowMs;
     const leading = front.filter(p => ordered.includes(p) && (p.isLocal || !isCooling(p)));
     if (leading.length > 0 && ordered.some(p => !leading.includes(p) && !isCooling(p))) {
-      for (const p of leading) p.maxAttempts = p.id.endsWith('_selected') ? 1 : 2;
+      for (const p of leading) {
+        // A hedged rung's second request is its parallel retry, so it gets
+        // one attempt, and gives up early enough for the spare to answer.
+        if (p.hedgeWith) {
+          p.maxAttempts = 1;
+          p.ttftTimeoutMs = Math.min(p.ttftTimeoutMs ?? NATIVELY_VISION_TTFT_WITH_SPARE_MS, NATIVELY_VISION_TTFT_WITH_SPARE_MS);
+          continue;
+        }
+        p.maxAttempts = p.id.endsWith('_selected') ? 1 : 2;
+      }
     }
 
     if (ordered.length === 0) {
@@ -9350,7 +10939,7 @@ let isMultimodal = !!(imagePaths?.length);
       const gateway = this.isLiteLLMModel(this.currentModelId) ? 'LiteLLM proxy'
         : this.isNvidiaNimModel(this.currentModelId) ? 'NVIDIA NIM endpoint'
         : this.isOpenRouterModel(this.currentModelId) ? 'OpenRouter gateway'
-        : this.isFluxionModel(this.currentModelId) ? 'Fluxion AI gateway'
+        : this.isFluxionModel(this.currentModelId) ? 'Sidrune AI gateway'
         : this.isAgentRouterModel(this.currentModelId) ? 'AgentRouter gateway'
         : null;
       // …unless that id is left over from before a local selection (see
@@ -9797,7 +11386,7 @@ let isMultimodal = !!(imagePaths?.length);
             // shared resolver (.audit/coding-template-audit-2026-08-18.md).
             ...(() => {
               try {
-                const { resolveCodingPromptSignals, isDeicticAsk, screenPromotedCodingSignals } = require('./llm/codingPromptSignals') as typeof import('./llm/codingPromptSignals');
+                const { resolveCodingPromptSignals, isImageCodingAsk, screenPromotedCodingSignals } = require('./llm/codingPromptSignals') as typeof import('./llm/codingPromptSignals');
                 const resolved = resolveCodingPromptSignals({ answerType: routeOptions?.answerType, question: message });
                 // Attached-screenshot promotion (2026-08-19 channel audit): a
                 // message with an image whose text only points at it ("solve
@@ -9807,7 +11396,7 @@ let isMultimodal = !!(imagePaths?.length);
                 // boundary skips non-coding screenshots.
                 if (!resolved.codingTask
                     && (imagePaths?.length ?? 0) > 0
-                    && (!message?.trim() || isDeicticAsk(message))) {
+                    && isImageCodingAsk(message)) {
                   // The screenshot grounds the problem; the words decide the shape.
                   return screenPromotedCodingSignals(message);
                 }
@@ -9951,7 +11540,7 @@ let isMultimodal = !!(imagePaths?.length);
         this.knowledgeOrchestrator.feedForDepthScoring(message);
 
         _stage('processQuestion START');
-        const knowledgeResult = await this.knowledgeOrchestrator.processQuestion(message);
+        const knowledgeResult: PromptAssemblyResult | null = await this.knowledgeOrchestrator.processQuestion(message);
         _stage('processQuestion DONE');
         // Issue #272: gate ALL premium-intercept side-effects (coaching, intro
         // shortcut, prompt/context injection) by active mode. The depth scorer
@@ -9966,7 +11555,7 @@ let isMultimodal = !!(imagePaths?.length);
           const { isJitFinalAnswerEnforced } = require('./intelligence/intelligenceFlags');
           // A bare social greeting ("hi") is not a factual answer — keep its
           // instant canned reply even under the full-JIT law.
-          if (isJitFinalAnswerEnforced() && !(knowledgeResult as any)?.isBareGreeting) {
+          if (isJitFinalAnswerEnforced() && !knowledgeResult?.isBareGreeting) {
             // FULL-JIT LAW: do not emit the AOT-precomputed intro/identity as the
             // final answer. Demote it to EVIDENCE (a candidate_identity_fact
             // block) and fall through so the provider writes the answer just-in-
@@ -10459,7 +12048,7 @@ let isMultimodal = !!(imagePaths?.length);
       // to "Answer in 100 words".
       try {
         const alreadyCarried = /<user_instructions\b|<custom_instructions>/.test(`${systemPromptOverride || ''}\n${message || ''}`);
-        const answerTurn = Boolean(routeOptions?.answerType) && routeOptions?.answerType !== 'ethical_usage_answer';
+        const answerTurn = Boolean(routeOptions?.answerType);
         if (!alreadyCarried && answerTurn) {
           const modesMgr = modesMgrForInjection || require('./services/ModesManager').ModesManager.getInstance();
           const pinnedInstructions: string = modesMgr.getActiveModePinnedInstructions?.(modeAnswerType(routeOptions), routeOptions?.pinnedModeId ?? undefined) || '';
@@ -10776,12 +12365,23 @@ let isMultimodal = !!(imagePaths?.length);
         // universe. Dispatch for either attached pixels or request-scoped
         // browser DOM/screen OCR; the WTA govern block draws the same line.
         const { declineYieldsToAttachedImages: _declineYieldsLLM } = require('./intelligence/context-os') as typeof import('./intelligence/context-os');
+        // F-ACC-13 (2026-11-13): the same refusal policy the coordinator sites
+        // apply. A refusal pack that does not govern dispatches to the model.
+        const { packGovernsGeneration } = require('./intelligence/context-os/refusalPolicy') as typeof import('./intelligence/context-os/refusalPolicy');
+        const _refusalYieldsLLM = pack.answerPolicy === 'refuse_insufficient_evidence'
+          && !packGovernsGeneration({
+            answerPolicy: pack.answerPolicy,
+            sourceAuthority: _cog.modeSnapshot?.sourceAuthority ?? null,
+            hasReferenceFiles: true,
+          });
         if (_declineYieldsLLM({
           answerPolicy: pack.answerPolicy,
           hasAttachedImages: Boolean(imagePaths?.length),
           hasScreenText: routeOptions?.hasScreenText === true,
         })) {
           console.log('[CONTEXT-OS] text-evidence decline yields to current-screen context — dispatching with visual evidence');
+        } else if (_refusalYieldsLLM) {
+          console.log('[CONTEXT-OS] refusal pack does not govern (refusal policy) — dispatching to the model');
         } else {
         if (pack.answerPolicy === 'ask_clarification') {
           const { recordContextOsBenchmarkAudit } = require('./intelligence/context-os') as typeof import('./intelligence/context-os');
@@ -11334,6 +12934,33 @@ let isMultimodal = !!(imagePaths?.length);
 
     // 3. Cloud Provider Routing
 
+    // OpenCode — THE PRIMARY ANSWER PATH. Same lesson as Fluxion/AgentRouter:
+    // excluding a family from the vendor predicates fixes misrouting; it does
+    // nothing about a dispatch branch that was never written. Without this the
+    // turn falls through to the Gemini cascade and is answered on the user's own
+    // key, with a log line naming Gemini and nothing naming OpenCode.
+    //
+    // ONE branch, not four: streamWithOpencode resolves the protocol from the
+    // catalogue. Images are forwarded only to a model the catalogue marks
+    // vision-capable — a text-only model answers HTTP 200 without having read
+    // the screenshot, so "send it and see" is the silent choice, not the
+    // permissive one.
+    if (this.isOpencodeModel(this.currentModelId) && this.hasOpencodeCredential()) {
+      const ocSystem = this.injectLanguageInstruction(
+        systemPromptOverride || this.opencodeDefaultSystemPrompt(this.currentModelId),
+      );
+      const ocSendsImages = Boolean(isMultimodal && imagePaths?.length)
+        && this.opencodeModelSupportsVision(this.currentModelId);
+      yield* this.streamSelectedProviderWithFailover({
+        id: 'opencode',
+        name: `OpenCode (${this.opencodeWireModel(this.currentModelId)})`,
+        open: (sig) => this.streamWithOpencode(userContent, ocSystem, ocSendsImages ? imagePaths : undefined, sig),
+        userContent, finalSystemPrompt: ocSystem, thinkingBudget, abortSignal,
+        hasImages: ocSendsImages,
+      });
+      return;
+    }
+
     // OpenAI
     if (this.isOpenAiModel(this.currentModelId) && this.openaiClient) {
       const openAiSystem = systemPromptOverride || OPENAI_SYSTEM_PROMPT;
@@ -11418,7 +13045,7 @@ let isMultimodal = !!(imagePaths?.length);
       // exhausted channel is a normal outcome rather than an exceptional one.
       yield* this.streamSelectedProviderWithFailover({
         id: 'fluxion',
-        name: `Fluxion (${this.fluxionWireModel(this.currentModelId)})`,
+        name: `Sidrune (${this.fluxionWireModel(this.currentModelId)})`,
         open: (sig) => this.streamWithFluxion(userContent, fxSystem, (isMultimodal && imagePaths) ? imagePaths : undefined, sig),
         userContent, finalSystemPrompt: fxSystem, thinkingBudget, abortSignal,
         hasImages: Boolean(isMultimodal && imagePaths?.length),
@@ -11575,6 +13202,9 @@ let isMultimodal = !!(imagePaths?.length);
     // winner does not change answer STYLE — only who serves it. Multimodal with
     // images keeps the dedicated Groq-multimodal path (vision is handled by the
     // separate vision fallback when a vision model is selected).
+    // The last provider error seen on the way down, so an exhausted chain can say
+    // "the providers failed" rather than "none is configured" (F-ACC-10).
+    let lastProviderError: unknown = null;
     if (this.currentModelId === 'natively') {
       // Bug found during Phase 2 harness investigation (2026-07-27): this gate
       // used to check CredentialsManager.getNativelyApiKey() directly, which
@@ -11720,7 +13350,10 @@ let isMultimodal = !!(imagePaths?.length);
             },
           }));
           try {
-            yield* this.trackCommit(runStreamingTextFallback(instrumented, this.textHealth, DEFAULT_TEXT_FALLBACK_CONFIG, {}, abortSignal), commit);
+            // rethrowAfterCommit: the catch below assumed the engine throws when
+            // the committed rung dies, but its default is a silent return — the
+            // partial answer then read as complete (forensics 2026-11-13, F-ACC-01).
+            yield* this.trackCommit(runStreamingTextFallback(instrumented, this.textHealth, { ...DEFAULT_TEXT_FALLBACK_CONFIG, rethrowAfterCommit: true }, {}, abortSignal), commit);
             return;
           } catch (raceErr: any) {
             // runStreamingTextFallback is commit-point-safe INTERNALLY (it never
@@ -11732,10 +13365,13 @@ let isMultimodal = !!(imagePaths?.length);
             // already read. This is the primary text path, so it is the site
             // where that would happen most often.
             if (commit.emitted) {
+              // A cancel is not a truncation: end quietly, as before.
+              if (abortSignal?.aborted) return;
               console.warn('[LLMHelper] Text TTFT race failed AFTER first token — ending stream rather than appending a second answer:', raceErr?.message);
               yield LLMHelper.TRUNCATION_SENTINEL;
               return;
             }
+            lastProviderError = raceErr;
             console.warn('[LLMHelper] Text TTFT race exhausted, falling through to Gemini:', raceErr?.message);
             telemetryService.track({ name: 'provider_error', durationMs: Date.now() - raceStart, properties: { path: 'text', stage: 'race_exhausted' } });
             // Fall through to the Gemini block below as the final safety net.
@@ -11798,6 +13434,7 @@ let isMultimodal = !!(imagePaths?.length);
           yield LLMHelper.TRUNCATION_SENTINEL;
           return;
         }
+        lastProviderError = e;
         console.warn('[LLMHelper] Gemini cascade failed pre-commit — falling through to next provider:', e?.message || e);
         // fall through to the Natively last-resort below
       }
@@ -11817,6 +13454,7 @@ let isMultimodal = !!(imagePaths?.length);
           yield LLMHelper.TRUNCATION_SENTINEL;
           return;
         }
+        lastProviderError = e;
         console.warn('[LLMHelper] Natively last-resort fallback failed:', e.message);
       }
     }
@@ -11861,6 +13499,7 @@ let isMultimodal = !!(imagePaths?.length);
           yield LLMHelper.TRUNCATION_SENTINEL;
           return;
         }
+        lastProviderError = e;
         console.warn(`[LLMHelper] Configured custom last-resort failed: ${e?.message || e}`);
       } finally {
         // Restore — never leave a non-active customProvider on the instance,
@@ -11870,7 +13509,7 @@ let isMultimodal = !!(imagePaths?.length);
       }
     }
 
-    throw new Error(this.noProviderAvailableMessage());
+    throw this.exhaustedChainError(lastProviderError);
   }
 
   /**
@@ -11930,35 +13569,59 @@ let isMultimodal = !!(imagePaths?.length);
     // 4 screenshots × ~278KB base64 = ~1.1 MB, well within the 4 MB server limit.
     if (imagePaths?.length) {
       const images: { mime_type: string; data: string }[] = [];
+      // Screenshots that could not be attached → images_failed (see generateWithNatively).
+      let imagesFailed = 0;
       for (const p of imagePaths) {
         if (fs.existsSync(p)) {
           try {
-            const compressed = await sharp(p)
-              .resize(1920, 1920, { fit: 'inside', withoutEnlargement: true })
-              .jpeg({ quality: 85 })
-              .toBuffer();
+            // Usually made already, right after ⌘/Ctrl+H (services/screen/preparedJpeg).
+            // sharp first, Electron's nativeImage when sharp cannot encode it.
+            const compressed = await preparedJpeg(p, NATIVELY_API_JPEG);
             images.push({ mime_type: 'image/jpeg', data: compressed.toString('base64') });
           } catch (compressErr: any) {
-            // Fallback: send raw if sharp fails (e.g. unsupported format)
+            // Last resort: the file as it is, labelled by its real type.
             console.warn(
               '[LLMHelper] streamWithNatively: image compression failed, sending raw:',
               directMode ? '[details omitted]' : compressErr.message,
             );
-            const imageData = await fs.promises.readFile(p);
+            let imageData: Buffer;
+            try {
+              imageData = await fs.promises.readFile(p);
+            } catch (readErr: any) {
+              if (directMode) {
+                throw new DirectAssistError('INVALID_ATTACHMENT', 'The image attachment is no longer available.');
+              }
+              console.warn('[LLMHelper] streamWithNatively: screenshot could not be read, skipping:', readErr?.message);
+              imagesFailed++;
+              continue;
+            }
             if (imageData.length > 500 * 1024) {
               if (directMode) {
                 throw new DirectAssistError('INVALID_ATTACHMENT', 'The image attachment could not be prepared for the selected provider.');
               }
               console.warn('[LLMHelper] streamWithNatively: raw fallback image too large, skipping:', directMode ? '[path omitted]' : p);
+              imagesFailed++;
               continue;
             }
-            images.push({ mime_type: 'image/png', data: imageData.toString('base64') });
+            if (isPngOrJpeg(imageData)) {
+              if (directMode) {
+                throw new DirectAssistError('INVALID_ATTACHMENT', 'The image attachment could not be read.');
+              }
+              console.warn('[LLMHelper] streamWithNatively: screenshot is unreadable (both encoders failed on a PNG/JPEG), skipping:', p);
+              imagesFailed++;
+              continue;
+            }
+            const { imageMimeTypeFromPath } = require('./utils/curlUtils') as typeof import('./utils/curlUtils');
+            images.push({ mime_type: imageMimeTypeFromPath(p), data: imageData.toString('base64') });
           }
         } else if (directMode) {
           throw new DirectAssistError('INVALID_ATTACHMENT', 'The image attachment is no longer available.');
+        } else {
+          imagesFailed++;
         }
       }
       if (images.length) body.images = images;
+      if (imagesFailed > 0) body.images_failed = imagesFailed;
     }
 
     // WIDEN-ONLY. Returns `connectTimeoutMs` unchanged unless this network has
@@ -11988,6 +13651,7 @@ let isMultimodal = !!(imagePaths?.length);
 
     const endpointUrl = `${NATIVELY_API_URL}/v1/chat`;
     const requestId = makeRequestId('nat_stream');
+    this.assertNativelyNotBlocked(requestId);
     const streamStartedAt = nowMs();
     let responseStartedAt = 0;
     let firstTokenAt = 0;
@@ -12167,6 +13831,7 @@ let isMultimodal = !!(imagePaths?.length);
       const errText = await response.text().catch(() => '');
       let errData: any = {};
       try { errData = errText ? JSON.parse(errText) : {}; } catch { errData = {}; }
+      const planLimit = this.noteNativelyPlanLimit(response.status, response.headers, errData, nativelyKey === TRIAL_SENTINEL_KEY);
       console.error('[NativelyAPI] stream HTTP failure', {
         requestId,
         serverRequestId,
@@ -12184,7 +13849,7 @@ let isMultimodal = !!(imagePaths?.length);
       if (directMode) {
         const error = new Error(`Natively API stream HTTP ${response.status}`) as Error & { status?: number };
         error.status = response.status;
-        throw error;
+        throw planLimit ? this.withNativelyLimit(error) : error;
       }
       throw new Error(`Natively API stream HTTP ${response.status} requestId=${requestId} serverRequestId=${serverRequestId || 'n/a'} endpoint=${endpointUrl}: ${errData.error || errText.slice(0, 300) || 'unknown'}`);
     }
@@ -12365,7 +14030,7 @@ let isMultimodal = !!(imagePaths?.length);
       messages,
       stream: true as const,
       temperature: INTERACTIVE_TEMPERATURE,
-      seed: INTERACTIVE_SEED, // Groq honors seed for near-deterministic output
+      seed: interactiveSeedFor('groq', [modelId, systemPrompt, userMessage]), // Groq honors seed for near-deterministic output
       max_tokens: 8192,
     };
     require('./llm/providerPayloadCapture').captureProviderPayload({
@@ -12481,7 +14146,7 @@ let isMultimodal = !!(imagePaths?.length);
     require('./llm/providerPayloadCapture').captureProviderPayload({
       provider: 'openai', classification: 'sdk_request_object_before_serialization', payload: request,
     });
-    const stream = await this.openaiClient.chat.completions.create(request, { signal: abortSignal });
+    const stream = await this.openaiClient.chat.completions.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) });
 
     try {
       for await (const chunk of stream) {
@@ -12528,7 +14193,8 @@ let isMultimodal = !!(imagePaths?.length);
     require('./llm/providerPayloadCapture').captureProviderPayload({
       provider: 'claude', classification: 'sdk_request_object_before_serialization', payload: request,
     });
-    const stream = this.claudeClient.messages.stream(request);
+    // No SDK-internal retries when the fallback engine owns this call (F-LAT-10).
+    const stream = this.claudeClient.messages.stream(request, sdkRetryOptions(abortSignal));
     const onAbort = () => { try { stream.abort(); } catch {} };
     abortSignal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -12578,10 +14244,10 @@ let isMultimodal = !!(imagePaths?.length);
         messages,
         stream: true,
         temperature: INTERACTIVE_TEMPERATURE,
-        seed: INTERACTIVE_SEED, // DeepSeek is OpenAI-compatible and honors seed
+        seed: interactiveSeedFor('deepseek', [model, systemPrompt, userMessage, (imagePaths ?? []).join('|')]), // DeepSeek is OpenAI-compatible and honors seed
         max_tokens: this.getDeepseekMaxOutput(model),
         ...DEEPSEEK_NO_THINKING, // else the first token waits out the default reasoning
-      }, { signal: abortSignal });
+      }, { signal: abortSignal, ...sdkRetryOptions(abortSignal) });
     } catch (err: any) {
       // Hard-trip on billing/quota/auth failures so we don't burn 3 chain rotations
       // re-attempting a 402 every few seconds. Mirrors Gemini's markRateCooled for
@@ -12638,7 +14304,7 @@ let isMultimodal = !!(imagePaths?.length);
     require('./llm/providerPayloadCapture').captureProviderPayload({
       provider: 'litellm', classification: 'sdk_request_object_before_serialization', payload: request,
     });
-    const stream = await this.litellmClient.chat.completions.create(request, { signal: abortSignal });
+    const stream = await this.litellmClient.chat.completions.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) });
 
     try {
       for await (const chunk of stream) {
@@ -12685,7 +14351,7 @@ let isMultimodal = !!(imagePaths?.length);
     // widening it to `any` loses the `stream: true` overload's iterability.
     const stream = await (async () => {
       try {
-        return await this.ninerouterClient!.chat.completions.create(request, { signal: abortSignal });
+        return await this.ninerouterClient!.chat.completions.create(request, { signal: abortSignal, ...sdkRetryOptions(abortSignal) });
       } catch (e: any) {
         // Rewrite before it leaves the adapter. 9Router relays its upstream's
         // status, so the raw text is a nested JSON blob naming a provider the
@@ -12737,7 +14403,7 @@ let isMultimodal = !!(imagePaths?.length);
       const content: any[] = [{ type: 'text', text: userMessage }, ...await this.buildOpenAiImageParts(imagePaths)];
       messages.push({ role: 'user', content });
     } else messages.push({ role: 'user', content: userMessage });
-    const stream = await this.createNvidiaNimCompletion({ model, messages, stream: true }, { signal: abortSignal });
+    const stream = await this.createNvidiaNimCompletion({ model, messages, stream: true }, { signal: abortSignal, ...sdkRetryOptions(abortSignal) });
     try { for await (const chunk of stream) { if (abortSignal?.aborted) return; const content = chunk.choices[0]?.delta?.content; if (content) yield content; } }
     finally { if (abortSignal?.aborted && typeof (stream as any).abort === 'function') (stream as any).abort(); }
   }
@@ -12751,7 +14417,7 @@ let isMultimodal = !!(imagePaths?.length);
     const model = this.openrouterWireModel(modelId || this.currentModelId);
     const messages = await this.buildOpenRouterMessages(userMessage, systemPrompt, imagePaths);
     if (abortSignal?.aborted) return;
-    const stream = await client.chat.completions.create({ model, messages, stream: true }, { signal: abortSignal }) as any;
+    const stream = await client.chat.completions.create({ model, messages, stream: true }, { signal: abortSignal, ...sdkRetryOptions(abortSignal) }) as any;
     try {
       for await (const chunk of stream) {
         if (abortSignal?.aborted) return;
@@ -12940,10 +14606,13 @@ let isMultimodal = !!(imagePaths?.length);
       : null;
     if (_gmeasure) console.log(`[Gemini.stream] +${Date.now() - _gt0}ms  cache resolve done (cacheHit=${Boolean(cacheName)}, sysPrompt=${systemInstruction?.length ?? 0}c, model=${model})`);
 
+    // Once per request (buildConfig runs again on a cache miss retry, which must
+    // not count as a repeat of the prompt).
+    const requestSeed = interactiveSeedFor('gemini', [model, systemInstruction, fullMessage, (imagePaths ?? []).join('|')]);
     const buildConfig = (useCacheName: string | null) => ({
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       temperature: INTERACTIVE_TEMPERATURE,
-      seed: INTERACTIVE_SEED, // Gemini v1alpha honors seed in generationConfig
+      seed: requestSeed, // Gemini v1alpha honors seed in generationConfig
       // Per-request thinking config (doc-correct 3.x thinkingLevel): 'minimal'
       // (off, fast) for budget≤0, 'low' for Pro (which can't disable), or an
       // explicit numeric budget when a caller passes a positive one. Threaded
@@ -13010,6 +14679,7 @@ let isMultimodal = !!(imagePaths?.length);
     const stream = streamResult.stream || streamResult;
 
     let _firstChunk = true;
+    let _chunksYielded = 0;
     try {
       for await (const chunk of stream) {
         if (abortSignal?.aborted) return;
@@ -13026,6 +14696,7 @@ let isMultimodal = !!(imagePaths?.length);
           chunkText = chunk.candidates[0].content.parts[0].text;
         }
         if (chunkText) {
+          _chunksYielded += 1;
           yield chunkText;
         }
       }
@@ -13033,6 +14704,13 @@ let isMultimodal = !!(imagePaths?.length);
       // A mid-stream abort now rejects the SDK iterator; swallow it as a clean
       // stop (same observable behavior as the pre-signal boundary `return`).
       if (isAbortError(streamErr)) return;
+      // The SDK's "Incomplete JSON segment at the end" / "terminated": the
+      // response stopped partway. Its own words were reaching the user
+      // verbatim; see geminiStreamCut.ts.
+      if (isGeminiSdkStreamCut(streamErr)) {
+        console.warn(`[LLMHelper] Gemini stream cut partway (model=${model}, chunks=${_chunksYielded})`);
+        throw new GeminiStreamCutError();
+      }
       throw streamErr;
     }
   }
@@ -13045,7 +14723,9 @@ let isMultimodal = !!(imagePaths?.length);
    *   - flash-lite selected (the default) → flash-lite → flash → pro
    *   - flash selected                    → flash → pro
    *   - pro selected                      → pro only
-   *   - any other (or a non-Gemini selection that fell through to Gemini)
+   *   - another Gemini model (e.g. gemini-3.5-flash-lite)
+   *                                       → that model → flash-lite → flash → pro
+   *   - a non-Gemini selection that fell through to Gemini
    *                                       → full ladder (flash-lite → flash → pro)
    * Falling forward (never down to a weaker model than the user chose) keeps the
    * selector meaningful while still providing a fallback if the chosen tier fails.
@@ -13083,7 +14763,32 @@ let isMultimodal = !!(imagePaths?.length);
       this.currentModelId === GEMINI_PRO_MODEL ? 2 :
       this.currentModelId === GEMINI_FLASH_MODEL ? 1 :
       0;
-    const providers = ladder.slice(startIndex);
+    // A Gemini model OUTSIDE the three fixed rungs (2026-11-29): it was
+    // silently dropped and the answer came from gemini-3.1-flash-lite, so a
+    // user who picked gemini-3.5-flash-lite in the selector never got it on
+    // this path. It now answers first, with the full ladder behind it.
+    const selectedGemini = this.currentModelId;
+    const selectedRung: TextStreamProvider | null =
+      selectedGemini
+        && selectedGemini !== GEMINI_FLASH_LITE_MODEL
+        && selectedGemini !== GEMINI_FLASH_MODEL
+        && selectedGemini !== GEMINI_PRO_MODEL
+        && this.resolveFastModelFamily(selectedGemini) === 'gemini'
+        ? {
+            id: `gemini_selected:${selectedGemini}`,
+            name: `Gemini (${selectedGemini})`,
+            isLocal: false,
+            priority: -1,
+            // Not flash-lite's 2.5 s even for a "lite" pick. Measured
+            // 2026-11-29, 25 calls each, the app's 23k-char system prompt and
+            // thinking config: gemini-3.5-flash-lite first word p50 3.2 s,
+            // max 4.1 s, 25/25 over 2.5 s, 0/25 over 5 s (it thinks at LOW;
+            // 3.1-flash-lite at MINIMAL is p50 1.1 s). Pro keeps Pro's.
+            ttftTimeoutMs: /pro/i.test(selectedGemini) ? GEMINI_TEXT_TTFT_MS.pro : GEMINI_TEXT_TTFT_MS.flash,
+            open: (sig) => this.streamWithGeminiModel(fullMessage, selectedGemini, imagePaths, systemInstruction, sig, thinkingBudget),
+          }
+        : null;
+    const providers = selectedRung ? [selectedRung, ...ladder] : ladder.slice(startIndex);
 
     // All rungs share ONE Gemini API key. A permanent key-level failure (expired
     // / invalid key, no credits, billing, 401/403) on one rung means every other
@@ -13091,10 +14796,28 @@ let isMultimodal = !!(imagePaths?.length);
     // let the caller fall through to a DIFFERENT provider, instead of burning
     // latency on two more doomed calls. Transient errors (429 rate, 503 overload,
     // timeout, 5xx) still walk lite→flash→pro normally.
-    const cfg: VisionFallbackConfig = { ...DEFAULT_TEXT_FALLBACK_CONFIG, stopChainOnError: isPermanentKeyError };
+    // rethrowAfterCommit: the caller's `geminiYielded` branch turns a rung that
+    // dies mid-answer into the truncation marker; the engine's default silent
+    // return never reached it (forensics 2026-11-13, F-ACC-01).
+    const cfg: VisionFallbackConfig = { ...DEFAULT_TEXT_FALLBACK_CONFIG, stopChainOnError: isPermanentKeyError, rethrowAfterCommit: true };
 
-    const ordered = orderTextByHealth(providers, this.textHealth, Date.now());
-    yield* runStreamingTextFallback(ordered, this.textHealth, cfg, {}, abortSignal);
+    const now = Date.now();
+    const healthOrdered = orderTextByHealth(providers, this.textHealth, now);
+    // The user's pick stays first while it is healthy: health ordering puts a
+    // faster measured rung ahead, which would hand the answer back to
+    // flash-lite once its TTFT is known. Only an open breaker moves it back.
+    const ordered = selectedRung && (this.textHealth.get(selectedRung.id)?.openUntil ?? 0) <= now
+      ? [selectedRung, ...healthOrdered.filter((p) => p !== selectedRung)]
+      : healthOrdered;
+    try {
+      yield* runStreamingTextFallback(ordered, this.textHealth, cfg, {}, abortSignal);
+    } catch (e) {
+      // A caller cancel mid-answer ends quietly, as it did before the flag:
+      // the engine now rethrows the aborted read, and the caller's catch
+      // rethrows any error under an aborted signal.
+      if (abortSignal?.aborted) return;
+      throw e;
+    }
   }
 
   // --- OLLAMA STREAMING (uses /api/chat with proper messages array) ---
@@ -13105,9 +14828,11 @@ let isMultimodal = !!(imagePaths?.length);
     this.cancelOllamaRecordFor(abortSignal);
     const ollamaModel = modelOverride || this.ollamaModel;
     let userContent = context ? `CONTEXT:\n${context}\n\nUSER:\n${message}` : message;
-    // Per-request hard guard: trim userContent (never systemPrompt) until total fits the model's max ctx.
+    // Per-request hard guard: trim userContent (never systemPrompt) until total
+    // fits the window requested below as num_ctx (ollamaRequestContext).
+    const ollamaNumCtx = ollamaRequestContext(ollamaModel);
     {
-      const maxCtx = getModelCapabilities(ollamaModel, true).maxContextTokens;
+      const maxCtx = ollamaNumCtx;
       const total = estimateTokens(systemPrompt) + estimateTokens(userContent) + 2000;
       if (total > maxCtx) {
         console.warn('[Ollama] context overflow', { model: ollamaModel, total, max: maxCtx });
@@ -13176,6 +14901,11 @@ let isMultimodal = !!(imagePaths?.length);
           num_predict: process.env.OLLAMA_MAX_OUTPUT_TOKENS
             ? Number(process.env.OLLAMA_MAX_OUTPUT_TOKENS)
             : undefined,
+          // The window the prompt was trimmed to. Without it Ollama uses its
+          // 4096-token default and drops the start of a longer prompt (the
+          // system prompt) silently. The prewarm goes through here too, so the
+          // model is loaded once at this size, not reloaded on the first turn.
+          num_ctx: ollamaNumCtx,
         }
       };
       if (this.isThinkingModel(ollamaModel)) streamBody.think = false;
@@ -13777,6 +15507,29 @@ let isMultimodal = !!(imagePaths?.length);
   }
 
   /**
+   * True when the Auto Answer judge would run on Natively API: the first rung of
+   * generateJudgeVerdict that is configured is the Natively one. Mirrors that
+   * ladder without calling it: a dispatchable Fast Response pick (never
+   * 'natively': resolveFastModelFamily excludes it), then the user's own Gemini,
+   * Groq, OpenAI, DeepSeek or Claude key, and only then a Natively key.
+   * Settings › Auto Answer uses it to leave the reference model's name out of
+   * its cost estimate (Evin 2026-11-14): a Natively API user has no provider
+   * list price to compare against.
+   */
+  public judgeRunsOnNatively(): boolean {
+    if (!this.nativelyKey || this.isLocalOnlyMode) return false;
+    // A pick only takes the judge when its provider can run now (callFastModel
+    // otherwise falls through to the ladder below; review 2026-11-15).
+    const pick = this.fastModelId;
+    const family = pick ? this.resolveFastModelFamily(pick) : null;
+    if (pick && family && this.fastFamilyReady(family)) return false;
+    if (this.client) return false;
+    if (this.groqClient && !this._groqLocalDisabled) return false;
+    if (this.openaiClient || this.deepseekClient || this.claudeClient) return false;
+    return true;
+  }
+
+  /**
    * True when this turn routes through natively-api's SEQUENTIAL server-side
    * provider cascade (`${NATIVELY_API_URL}/v1/chat`) rather than straight to a
    * provider.
@@ -13843,7 +15596,10 @@ let isMultimodal = !!(imagePaths?.length);
     // AgentRouter joins for the reason Fluxion does: a reseller that picks its
     // upstream channel after accepting the request, whose Claude/GPT pool can
     // be cold or exhausted, so it takes the user-endpoint budget.
-    return this.isLiteLLMModel(this.currentModelId) || this.isNvidiaNimModel(this.currentModelId) || this.isOpenRouterModel(this.currentModelId) || this.isFluxionModel(this.currentModelId) || this.isNinerouterModel(this.currentModelId) || this.isAgentRouterModel(this.currentModelId);
+    // OpenCode is that reseller shape too (first tokens measured at 0.8–6 s
+    // across its four protocols, 2026-11-19), and answerLatencyKey() already
+    // measures it as a user endpoint — the two must agree.
+    return this.isLiteLLMModel(this.currentModelId) || this.isNvidiaNimModel(this.currentModelId) || this.isOpenRouterModel(this.currentModelId) || this.isFluxionModel(this.currentModelId) || this.isNinerouterModel(this.currentModelId) || this.isAgentRouterModel(this.currentModelId) || this.isOpencodeModel(this.currentModelId);
   }
 
   /**
@@ -14185,25 +15941,19 @@ let isMultimodal = !!(imagePaths?.length);
 
       console.log('[LLMHelper] Attempting to force restart Ollama...');
 
-      // 1. Check for process on port 11434
+      // 1. Stop a wedged Ollama daemon that still holds the port: only the
+      // listener, only if it is Ollama, never this app (ollamaPortProcess.ts;
+      // the old `lsof -t -i` + `kill -9` also killed connected clients, this
+      // app included, and did nothing on Windows).
       try {
-        const { stdout } = await execAsync(`lsof -t -i:11434`);
-        // SECURITY FIX (P1-1): Validate EACH PID token from lsof before shell interpolation.
-        // lsof -t returns one PID per line when multiple processes are on the port.
-        const pids = stdout.trim().split(/\s+/).filter(p => /^\d+$/.test(p));
-        for (const pid of pids) {
-          console.log(`[LLMHelper] Found blocking PID: ${pid}. Killing...`);
-          await execAsync(`kill -9 ${pid}`);
-        }
-        if (pids.length === 0 && stdout.trim()) {
-          console.warn(`[LLMHelper] Unexpected lsof output (no valid PIDs): "${stdout.trim().substring(0, 50)}". Skipping kill.`);
+        const port = Number(new URL(this.ollamaUrl).port) || 11434;
+        const { ollamaPidsListeningOn, stopOllamaPid } = require('./services/ollamaPortProcess');
+        for (const pid of await ollamaPidsListeningOn(port)) {
+          console.log(`[LLMHelper] Ollama (PID ${pid}) holds port ${port} but does not answer. Stopping it...`);
+          await stopOllamaPid(pid);
         }
       } catch (e: any) {
-        // lsof returns exit code 1 if no process found — that is expected, swallow it.
-        // Only surface genuinely unexpected errors.
-        if (!e.message?.includes('exit code 1') && e.code !== 1) {
-          console.warn('[LLMHelper] lsof error (non-fatal):', e.message);
-        }
+        console.warn('[LLMHelper] Could not stop the Ollama holding the port (non-fatal):', e?.message ?? e);
       }
 
       // 2. Restart Ollama through the Manager (which handles polling and background spawn)
@@ -14262,6 +16012,9 @@ let isMultimodal = !!(imagePaths?.length);
     // generic vendor predicates or the request escapes through the wrong
     // credential/client boundary.
     if (selected === 'natively') return { provider: 'natively', model: selected };
+    // OpenCode's ids are the resold vendors' own, so every predicate below
+    // would claim one. First, for the same reason as Fluxion.
+    if (this.isOpencodeModel(selected)) return { provider: 'opencode', model: selected };
     if (this.isAntigravityModel(selected)) return { provider: 'antigravity', model: selected };
     if (this.isCodexCliModel(selected)) return { provider: 'codex-cli', model: this.codexModelForFastPick(selected) };
     if (this.isNvidiaNimModel(selected)) return { provider: 'nvidia_nim', model: selected };
@@ -14349,6 +16102,10 @@ let isMultimodal = !!(imagePaths?.length);
     const eligible = (provider: DirectAssistProvider, model: string): boolean => {
       if (DIRECT_ASSIST_LADDER_INELIGIBLE_PROVIDERS.includes(provider)) return false;
       if (provider === selected.provider) return false; // already rung 0
+      // The prompt is sized for rung 0. The Natively API keeps only the start
+      // of a longer message, and the CURRENT REQUEST is at the end, so as a
+      // fallback it would answer without the question (#795).
+      if (provider === 'natively' && request.userPrompt.length > NATIVELY_API_MESSAGE_CHAR_CAP) return false;
       const family = LLMHelper.PROVIDER_LABEL_FAMILY[provider] ?? provider;
       if (this.isProviderDisabled(family)) return false;
       if (!this.directProviderHasCredential(provider)) return false;
@@ -14420,6 +16177,22 @@ let isMultimodal = !!(imagePaths?.length);
       { provider: 'claude', model: CLAUDE_MODEL },
       { provider: 'groq', model: GROQ_MODEL },
       { provider: 'antigravity', model: this.antigravityFallbackModel() || '' },
+      // OpenCode has no default-model constant: the only sensible rung is the
+      // model the user promoted on the card. Absent → the rung is dropped,
+      // exactly as an unset Ollama model is. Read through CredentialsManager
+      // because this runs on a bare-prototype harness too, where an instance
+      // field would never have been initialised.
+      ...(() => {
+        try {
+          const { CredentialsManager } = require('./services/CredentialsManager');
+          const preferred = CredentialsManager.getInstance().getPreferredModel('opencode');
+          return preferred && preferred.startsWith('opencode/')
+            ? [{ provider: 'opencode' as const, model: preferred }]
+            : [];
+        } catch {
+          return [];
+        }
+      })(),
       // Instance field, empty when Ollama is on auto-detect — the filter below
       // then drops the rung rather than dispatching to a nameless model. Read
       // defensively: a bare-prototype caller (see the ladder test harness)
@@ -14443,6 +16216,7 @@ let isMultimodal = !!(imagePaths?.length);
       case 'agentrouter': return this.hasAgentRouterCredential();
       case 'litellm': return !!this.litellmClient;
       case 'ninerouter': return !!this.ninerouterClient;
+      case 'opencode': return this.hasOpencodeCredential();
       case 'ollama': return this.useOllama;
       case 'antigravity': return !!this.antigravityFallbackModel();
       default: return false;
@@ -14466,6 +16240,7 @@ let isMultimodal = !!(imagePaths?.length);
       this.openrouterClient ||
       this.litellmClient ||
       this.ninerouterClient ||
+      this.hasOpencodeCredential() ||
       this.hasFluxionCredential() ||
       this.hasAgentRouterCredential() ||
       this.hasNatively() ||
@@ -14536,6 +16311,12 @@ let isMultimodal = !!(imagePaths?.length);
     return {
       ollamaReportsVision: (m) => this.ollamaVisionCache.get(m),
       ninerouterVisionModels: selection.provider === 'ninerouter' ? [...this.ninerouterVisionModels] : undefined,
+      // The persisted catalogue subset, so a resolver call works even when the
+      // vision store was written by an older build or a failed write. Derived
+      // from the routing metadata, which is the same catalogue.
+      opencodeVisionModels: selection.provider === 'opencode'
+        ? Object.entries(this.opencodeModelMeta).filter(([, m]) => m.vision === true).map(([id]) => id)
+        : undefined,
       customProvider: selection.provider === 'curl' ? curl : custom,
       providerReportsVision: (provider, routed) => storedVisionAnswer(provider, routed, this.visionStoreBaseURL(provider)),
       testedVision: (provider, routed) => storedVisionTest(provider, routed, this.visionStoreBaseURL(provider))?.reads,
@@ -14663,7 +16444,7 @@ let isMultimodal = !!(imagePaths?.length);
 
   /** Providers the one-time test can ask. The rest are decided by their route, their own table, or /api/show. */
   private static readonly VISION_TESTABLE: ReadonlySet<string> = new Set(
-    ['openai', 'claude', 'gemini', 'deepseek', 'nvidia_nim', 'openrouter', 'fluxion', 'agentrouter', 'litellm', 'ninerouter'],
+    ['openai', 'claude', 'gemini', 'deepseek', 'nvidia_nim', 'openrouter', 'fluxion', 'agentrouter', 'litellm', 'ninerouter', 'opencode'],
   );
 
   public enableVisionProbing(): void { this.visionProbingEnabled = true; }
@@ -14833,6 +16614,11 @@ let isMultimodal = !!(imagePaths?.length);
         // forwards for these gateways EXCEPT AgentRouter, which needs evidence —
         // its deepseek-v4-pro answers HTTP 200 without seeing the image, and the
         // chat path and the pre-pass already refused what this forwarded.
+        //
+        // OpenCode belongs here for exactly 9Router's reason: its catalogue is
+        // the only trustworthy answer, and a known text-only model answers
+        // HTTP 200 without reading the image.
+      case 'opencode':
         return gatewaySeatReadsImages(selection.provider as Parameters<typeof gatewaySeatReadsImages>[0], selection.model, this.visionFacts(selection, custom, curl));
       default:
         // Everything else asks the resolver (2026-10-01). Unknown stays "no"
@@ -14962,7 +16748,7 @@ let isMultimodal = !!(imagePaths?.length);
     // has a "CURRENT REQUEST" section, so it fires on every request.
     //
     // directScopes.includes('transcript') is NOT the right gate either:
-    // meetingTranscript (the live session's last 180s, added unconditionally
+    // meetingTranscript (the live session's recent speech, added unconditionally
     // to every Direct Assist request) is correctly tagged
     // <evidence source_type="MEETING_TRANSCRIPT">, so directScopes includes
     // 'transcript' on almost every request during a live meeting. Gating the
@@ -15057,6 +16843,15 @@ let isMultimodal = !!(imagePaths?.length);
         'The Direct Assist request exceeds the selected model context limit.',
       );
     }
+    // Backstop for the sizing in requestBuilder and the ladder filter: the
+    // Natively API keeps only the start of a longer message, which would drop
+    // the CURRENT REQUEST at its end (#795).
+    if (provider === 'natively' && directUserPrompt.length > NATIVELY_API_MESSAGE_CHAR_CAP) {
+      throw new DirectAssistError(
+        'CONTEXT_TOO_LARGE',
+        'The Direct Assist request exceeds the Natively API message limit.',
+      );
+    }
 
     // Every branch yields from one exact adapter and returns. There is no
     // provider race, model ladder or cross-provider recovery below this point.
@@ -15129,6 +16924,11 @@ let isMultimodal = !!(imagePaths?.length);
         // `ninerouter/` segment to get the instance's own wire id.
         yield* this.streamWithNinerouter(directUserPrompt, request.systemPrompt, imagePaths, abortSignal, model);
         return;
+      case 'opencode':
+        // `model` is still prefixed. The streamer strips one segment, resolves
+        // the protocol from the catalogue, and dispatches to the right adapter.
+        yield* this.streamWithOpencode(directUserPrompt, request.systemPrompt, imagePaths, abortSignal, model);
+        return;
       case 'ollama':
         yield* this.streamWithOllama(directUserPrompt, undefined, request.systemPrompt, imagePaths, abortSignal, model, true);
         return;
@@ -15167,6 +16967,11 @@ let isMultimodal = !!(imagePaths?.length);
   public getCurrentModelDisplayName(): string {
     if (!this.useOllama && !this.customProvider && !this.activeCurlProvider && this.isAntigravityModel(this.currentModelId)) {
       return `${this.getAntigravityModelId(this.currentModelId)} (Antigravity)`;
+    }
+    // Gateways return their wire id rather than the routed one: a UI label that
+    // reads `opencode/claude-sonnet-5` is plumbing, not a model name.
+    if (!this.useOllama && !this.customProvider && !this.activeCurlProvider && this.isOpencodeModel(this.currentModelId)) {
+      return this.opencodeWireModel(this.currentModelId);
     }
     if (this.customProvider) return this.customProvider.name;
     if (this.activeCurlProvider) return this.activeCurlProvider.id;
@@ -15535,6 +17340,60 @@ let isMultimodal = !!(imagePaths?.length);
    * 3. Gemini Flash (Retry 2x)
    * 4. Gemini Pro (Retry 5x)
    */
+  /**
+   * The selected model's own provider, for plain text generation without the
+   * live-answer machinery (mode and profile injection, answer plans) that
+   * chatWithGemini and streamChat add. Same provider order as chatWithGemini.
+   * null when the selected model is not one of these: Gemini, Natively, Groq,
+   * Ollama and custom providers have their own rungs where this is used.
+   */
+  private selectedModelTextCall(): { name: string; run: (user: string, system: string) => Promise<string> } | null {
+    const m = this.currentModelId;
+    if (!m || this.useOllama || this.customProvider || this.activeCurlProvider) return null;
+    if (this.isOpenAiModel(m) && this.openaiClient) return { name: 'OpenAI', run: (u, sys) => this.generateWithOpenai(u, sys) };
+    if (this.isClaudeModel(m) && this.claudeClient) return { name: 'Claude', run: (u, sys) => this.generateWithClaude(u, sys) };
+    if (this.isDeepseekModel(m) && this.deepseekClient) return { name: 'DeepSeek', run: (u, sys) => this.generateWithDeepseek(u, sys) };
+    if (this.isLiteLLMModel(m) && this.litellmClient) return { name: 'LiteLLM', run: (u, sys) => this.generateWithLiteLLM(u, sys) };
+    if (this.isNvidiaNimModel(m) && this.nvidiaNimClient) return { name: 'NVIDIA NIM', run: (u, sys) => this.generateWithNvidiaNim(u, sys) };
+    if (this.isNinerouterModel(m) && this.ninerouterClient) return { name: '9Router', run: (u, sys) => this.generateWithNinerouter(u, sys) };
+    if (this.isOpenRouterModel(m) && this.openrouterClient) return { name: 'OpenRouter', run: (u, sys) => this.generateWithOpenRouter(u, sys) };
+    if (this.isFluxionModel(m) && this.hasFluxionCredential()) return { name: 'Sidrune', run: (u, sys) => this.generateWithFluxion(u, sys) };
+    if (this.isAgentRouterModel(m) && this.hasAgentRouterCredential()) return { name: 'AgentRouter', run: (u, sys) => this.generateWithAgentRouter(u, sys) };
+    return null;
+  }
+
+  /**
+   * The structured ladder's last rung (2026-12-07): the selected model on its
+   * own provider, when that provider has no rung of its own above. OpenCode
+   * and Groq are checked here because selectedModelTextCall does not cover
+   * them. null when the selected model's provider already has a rung or no key.
+   */
+  private structuredSelectedModelRung(message: string, existing: string[]): { name: string; execute: () => Promise<string> } | null {
+    const m = this.currentModelId;
+    if (!m) return null;
+    if (this.isOpencodeModel(m) && this.hasOpencodeCredential()) {
+      return { name: `OpenCode (${m})`, execute: () => this.generateWithOpencode(message) };
+    }
+    if (this.isGroqModel(m) && this.groqClient) {
+      return { name: `Groq (${m})`, execute: () => this.generateWithGroq(message, m) };
+    }
+    const sel = this.selectedModelTextCall();
+    if (!sel) return null;
+    // OpenAI, Claude, DeepSeek and AgentRouter already have rungs above.
+    if (existing.some((n) => n.startsWith(sel.name))) return null;
+    if (['OpenAI', 'Claude', 'DeepSeek', 'AgentRouter'].includes(sel.name)) return null;
+    return { name: `${sel.name} (${m})`, execute: () => sel.run(message, '') };
+  }
+
+  /** Direct-key providers usable as a last cloud fallback, each on its default model. */
+  private keyTextCalls(): Array<{ name: string; run: (user: string, system: string) => Promise<string> }> {
+    const calls: Array<{ name: string; run: (user: string, system: string) => Promise<string> }> = [];
+    if (this.deepseekClient) calls.push({ name: 'DeepSeek', run: (u, sys) => this.generateWithDeepseek(u, sys) });
+    if (this.openaiClient) calls.push({ name: 'OpenAI', run: (u, sys) => this.generateWithOpenai(u, sys) });
+    if (this.claudeClient) calls.push({ name: 'Claude', run: (u, sys) => this.generateWithClaude(u, sys) });
+    return calls;
+  }
+
   public async generateMeetingSummary(systemPrompt: string, context: string, groqSystemPrompt?: string, opts?: MeetingSummaryCallOpts): Promise<string> {
     console.log(`[LLMHelper] generateMeetingSummary called. Context length: ${context.length}`);
     // Short-circuit on empty/whitespace context. With no transcript content to
@@ -15601,20 +17460,23 @@ let isMultimodal = !!(imagePaths?.length);
     }
 
     // ATTEMPT 1: Natively API (if configured — first in chain)
-    // Inner fetch timeout: caller's timeoutMs, default 8s (AbortSignal.timeout in
-    // generateWithNatively). Outer safety net: timeoutMs + 5s (default 10s when the
-    // caller passes no opts, so uninvolved callers are unaffected) — the extra slack
-    // covers JSON parsing and any overhead after the fetch resolves, mirroring the
-    // headroom generateWithNatively's own OVERALL_DEADLINE_MS gives the body read.
+    // Inner fetch timeout: caller's timeoutMs, default NATIVELY_LONG_TEXT_TIMEOUT_MS.
+    // Outer safety net: timeoutMs + 5s — the extra slack covers JSON parsing and
+    // any overhead after the fetch resolves, mirroring the headroom
+    // generateWithNatively's own OVERALL_DEADLINE_MS gives the body read. The
+    // default was generateWithNatively's 8 s, which hung up on a long summary the
+    // server was still writing (it allows a JSON DeepSeek answer 30 s); only this
+    // rung's default changes, the other rungs keep theirs.
     if (this.hasNatively()) {
       try {
         console.log(`[LLMHelper] Attempting Natively API for summary...`);
+        const nativelySummaryTimeoutMs = opts?.timeoutMs || NATIVELY_LONG_TEXT_TIMEOUT_MS;
         const text = await this.withTimeout(
           this.generateWithNatively(`Context:\n${context}`, systemPrompt, undefined, {
             ...(opts?.purpose ? { purpose: opts.purpose } : {}),
-            ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+            timeoutMs: nativelySummaryTimeoutMs,
           }),
-          opts?.timeoutMs ? opts.timeoutMs + 5000 : 10000,
+          nativelySummaryTimeoutMs + 5000,
           'Natively Summary'
         );
         if (text.trim().length > 0) {
@@ -15686,6 +17548,37 @@ let isMultimodal = !!(imagePaths?.length);
       }
     }
 
+    // The user's own key (2026-10-15). The chain had rungs only for Natively,
+    // Codex, Antigravity, Groq, Gemini and Ollama, so a user whose only key was
+    // DeepSeek (deepseek-flash is the app default), OpenAI, Claude, AgentRouter,
+    // OpenRouter... got every meeting saved with its summary marked failed,
+    // after Stop and after crash recovery alike (measured with DeepSeek). The
+    // SELECTED model's provider is tried here, ahead of Groq and Gemini, since
+    // the user chose it as they chose a custom provider above. After the Gemini
+    // rungs, any other key the user has (DeepSeek, OpenAI, Claude) is a fallback.
+    const tryKeySummary = async (call: { name: string; run: (user: string, system: string) => Promise<string> }): Promise<string | null> => {
+      console.log(`[LLMHelper] Attempting ${call.name} for summary...`);
+      try {
+        const text = await this.withTimeout(
+          call.run(`Context:\n${context}`, systemPrompt),
+          opts?.timeoutMs ? opts.timeoutMs + 5000 : 90000,
+          `${call.name} Summary`,
+        );
+        if (text.trim().length > 0) {
+          console.log(`[LLMHelper] ✅ ${call.name} summary generated successfully.`);
+          return this.processResponse(text);
+        }
+      } catch (e: any) {
+        console.warn(`[LLMHelper] ⚠️ ${call.name} summary failed: ${e.message}. Falling back...`);
+      }
+      return null;
+    };
+    const selectedCall = this.selectedModelTextCall();
+    if (selectedCall) {
+      const text = await tryKeySummary(selectedCall);
+      if (text !== null) return text;
+    }
+
     if (this.groqClient && tokenCount < 100000) {
       console.log(`[LLMHelper] Attempting Groq for summary...`);
       try {
@@ -15719,6 +17612,10 @@ let isMultimodal = !!(imagePaths?.length);
       }
     }
 
+    // A dead Gemini key (invalid/expired/billing) fails every model on it: one such
+    // failure ends the whole Gemini cascade. Retrying it was 11 requests per call.
+    let geminiKeyDead = false;
+
     // ATTEMPT 3: Gemini Flash-Lite (cheapest/fastest — leads the Gemini cascade).
     // 3 attempts with linear backoff before dropping to full Flash.
     if (this.client) {
@@ -15736,6 +17633,7 @@ let isMultimodal = !!(imagePaths?.length);
           }
         } catch (e: any) {
           console.warn(`[LLMHelper] ⚠️ Gemini Flash-Lite attempt ${attempt}/3 failed: ${e.message}`);
+          if (isPermanentKeyError(e)) { geminiKeyDead = true; break; }
           if (attempt < 3) {
             await new Promise(r => setTimeout(r, 1000 * attempt)); // Linear backoff
           }
@@ -15743,8 +17641,8 @@ let isMultimodal = !!(imagePaths?.length);
       }
 
       // ATTEMPT 4: Gemini Flash (with 2 retries = 3 attempts total)
-      console.log(`[LLMHelper] ⚠️ Flash-Lite exhausted. Switching to Gemini Flash...`);
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      if (!geminiKeyDead) console.log(`[LLMHelper] ⚠️ Flash-Lite exhausted. Switching to Gemini Flash...`);
+      for (let attempt = 1; attempt <= 3 && !geminiKeyDead; attempt++) {
         try {
           const text = await this.withTimeout(
             this.generateWithFlash(contents),
@@ -15757,6 +17655,7 @@ let isMultimodal = !!(imagePaths?.length);
           }
         } catch (e: any) {
           console.warn(`[LLMHelper] ⚠️ Gemini Flash attempt ${attempt}/3 failed: ${e.message}`);
+          if (isPermanentKeyError(e)) { geminiKeyDead = true; break; }
           if (attempt < 3) {
             await new Promise(r => setTimeout(r, 1000 * attempt)); // Linear backoff
           }
@@ -15767,10 +17666,12 @@ let isMultimodal = !!(imagePaths?.length);
     }
 
     // ATTEMPT 5: Gemini Pro
-    console.log(`[LLMHelper] ⚠️ Flash exhausted. Switching to Gemini Pro for robust retry...`);
     const maxProRetries = 5;
 
-    if (this.client) {
+    if (geminiKeyDead) {
+      console.warn(`[LLMHelper] Gemini key rejected (invalid, expired or billing) — skipping the rest of the Gemini summary cascade.`);
+    } else if (this.client) {
+      console.log(`[LLMHelper] ⚠️ Flash exhausted. Switching to Gemini Pro for robust retry...`);
       for (let attempt = 1; attempt <= maxProRetries; attempt++) {
         try {
           console.log(`[LLMHelper] 🔄 Gemini Pro Attempt ${attempt}/${maxProRetries}...`);
@@ -15796,6 +17697,7 @@ let isMultimodal = !!(imagePaths?.length);
           }
         } catch (e: any) {
           console.warn(`[LLMHelper] ⚠️ Gemini Pro attempt ${attempt} failed: ${e.message}`);
+          if (isPermanentKeyError(e)) break;
           // Aggressive backoff for Pro: 2s, 4s, 8s, 16s, 32s
           const backoff = 2000 * Math.pow(2, attempt - 1);
           console.log(`[LLMHelper] Waiting ${backoff}ms before next retry...`);
@@ -15804,6 +17706,12 @@ let isMultimodal = !!(imagePaths?.length);
       }
     } else {
       console.log(`[LLMHelper] Gemini client not initialized — skipping Gemini Pro.`);
+    }
+
+    for (const call of this.keyTextCalls()) {
+      if (call.name === selectedCall?.name) continue;
+      const text = await tryKeySummary(call);
+      if (text !== null) return text;
     }
 
     // ATTEMPT 6: Ollama (last-resort local fallback — gives users without ANY

@@ -39,7 +39,9 @@ test('every failure goes through one place, which makes notice data and one plai
   // fails to start (two call sites, two branches each) and one that fails midway.
   const uses = overlay.split('failedLine(').length - 1;
   assert.ok(uses >= 14, `failedLine is used at ${uses - 1} sites`);
-  assert.equal(overlay.split('...failedLine(err)').length - 1, 11);
+  // 12 since 2026-10-15: the live helpers' handler (handleLiveHelper) is one more quick action.
+  // 13 since 2026-10-30: the user's own buttons (handleCustomButton) run the same way.
+  assert.equal(overlay.split('...failedLine(err)').length - 1, 13);
 });
 
 test('a What to Answer failure is never silent, and is said once', () => {
@@ -105,13 +107,20 @@ test('a blocked press shows one quiet line, however often it is pressed, and it 
 test('a quick action that failed before a word arrived does not leave "Thinking..." above its failure', () => {
   const def = overlay.slice(overlay.indexOf('const discardEmptyPlaceholder = useCallback('), overlay.indexOf('}, []);', overlay.indexOf('const discardEmptyPlaceholder = useCallback(')));
   // Only that action's own placeholder, and only while it is still empty.
-  assert.ok(def.includes("if (streamingIntentRef.current !== intent || streamingTextRef.current !== '') return;"));
+  // Another action's stream is never touched; an overtaken action's own closed
+  // empty row is taken away instead (overtakenEmptyRow2026_10_10).
+  assert.match(def, /if \(streamingIntentRef\.current !== intent\) \{[\s\S]{0,260}dropSealedEmptyByIntentMessages\(prev, intent\)\);\s*return;\s*\}\s*if \(streamingTextRef\.current !== ''\) return;/);
   assert.ok(def.includes('discardStreamingByIntentMessages(prev, intent)'));
   assert.ok(def.includes('streamingMsgIdRef.current = null;') && def.includes('streamingIntentRef.current = null;'));
   for (const [api, intent] of [['generateRecap', 'recap'], ['generateFollowUpQuestions', 'follow_up_questions'], ['generateClarify', 'clarify']]) {
     const at = overlay.indexOf(`await window.electronAPI.${api}();`);
     assert.ok(at > 0, api);
-    assert.ok(overlay.slice(at, at + 200).includes(`discardEmptyPlaceholder('${intent}');`), `${api} clears its placeholder before posting`);
+    // Each clears it twice over (2026-10-10): when nothing came back, and in
+    // the catch before the failure is posted.
+    const body = overlay.slice(at, overlay.indexOf(`endOverlayAction('${intent}');`, at));
+    assert.equal(body.split(`discardEmptyPlaceholder('${intent}');`).length - 1, 2, api);
+    assert.ok(body.indexOf('} catch (err) {') < body.lastIndexOf(`discardEmptyPlaceholder('${intent}');`), `${api}: the second is the one in the catch`);
+    assert.ok(body.indexOf(`discardEmptyPlaceholder('${intent}');`) < body.indexOf('} catch (err) {'), `${api}: the first is for a press that came back with nothing`);
   }
   const handler = overlay.slice(overlay.indexOf('window.electronAPI.onIntelligenceError((data) => {'));
   assert.ok(handler.slice(0, handler.indexOf('\n      }),')).includes('discardEmptyPlaceholder(data.mode);'));

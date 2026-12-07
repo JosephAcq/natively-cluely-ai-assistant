@@ -22,6 +22,7 @@
 
 import type { AnswerType } from './AnswerPlanner';
 import type { AnswerStyle } from './answerStyle';
+import type { AnswerLength } from './answerLength';
 
 // Spoken-length thresholds. Soft target 45-85 words; SPOKEN_SHORT hard ceiling 100 words / 35s.
 export const SOFT_MIN_WORDS = 45;
@@ -40,6 +41,27 @@ export const SPOKEN_FULL_MAX_WORDS = 180;
 // 118-141 words against a ~30-second product target. The 180 above stays the
 // telemetry / never-trim ceiling; only what the model is told changes.
 export const SPOKEN_FULL_PROMPT_MAX_WORDS = 110;
+
+/**
+ * The fuller-spoken-answer prompt cap for the Answer length (2026-11-14).
+ * Smart is SPOKEN_FULL_PROMPT_MAX_WORDS, unchanged.
+ */
+export function spokenFullPromptMaxWords(length: AnswerLength = 'smart'): number {
+  if (length === 'shorter') return 70;
+  if (length === 'longer') return 200;
+  return SPOKEN_FULL_PROMPT_MAX_WORDS;
+}
+
+/**
+ * The SPOKEN_SHORT measuring lines for the Answer length (2026-11-14), so
+ * telemetry reads a Longer answer of 180 words as on target, not over budget.
+ * Smart is the constants above, unchanged.
+ */
+export function spokenShortLimits(length: AnswerLength = 'smart'): { softMaxWords: number; hardMaxWords: number; hardMaxSeconds: number } {
+  if (length === 'shorter') return { softMaxWords: 40, hardMaxWords: 50, hardMaxSeconds: 22 };
+  if (length === 'longer') return { softMaxWords: 200, hardMaxWords: 230, hardMaxSeconds: 100 };
+  return { softMaxWords: SOFT_MAX_WORDS, hardMaxWords: HARD_MAX_WORDS, hardMaxSeconds: HARD_MAX_SECONDS };
+}
 // Average speaking rate for an interview/meeting answer (words per minute).
 const WORDS_PER_MINUTE = 140;
 
@@ -152,7 +174,7 @@ const MULTI_PART_REQUEST_RE =
 // complete — so they default to SPOKEN_FULL (still spoken, just allowed more room). Behavioral
 // and negotiation only escalate when the question carries a "needs context" signal (below).
 const SPOKEN_FULL_TYPES: ReadonlySet<AnswerType> = new Set<AnswerType>([
-  'ethical_usage_answer', // safety/ethics answers need room for caveats — never chop to 100
+
 ]);
 
 // Behavioral/negotiation question signals that a fuller, contextual answer is needed. Includes
@@ -173,14 +195,43 @@ const CONTEXTUAL_PRESSURE_RE =
  *     multi-part, or "expand/justify/defend" follow-ups. ~100-180 (prompt-only ceiling).
  *   - SPOKEN_SHORT: the default. <=100 words.
  */
+/**
+ * Facts about the turn that the answer type alone does not carry.
+ * `documentOpenQuestion`: a reference-file mode typed an ordinary question
+ * lecture_answer for its sources (AnswerPlan.documentOpenQuestion).
+ * `answerLength`: the Answer length this turn uses.
+ *
+ * Under Shorter or Longer such an answer is spoken and gets that setting's
+ * line (discussion #794: Shorter was ignored). Under Smart it keeps
+ * lecture_answer's structured tier, exactly as before: both Smart lines were
+ * measured live 2026-11-25 (82 document questions, blinded Opus judge) and
+ * neither beat no line. A 40-60-word target dropped needed facts (missing
+ * 8 -> 16); the 110-word cap made answers longer (median 68 -> 88 words).
+ */
+export interface SpeakabilityTurnFacts {
+  documentOpenQuestion?: boolean;
+  answerLength?: AnswerLength;
+}
+
+/** A reference-file open question answered under Shorter or Longer is spoken. */
+export const isSpokenDocumentQuestion = (facts?: SpeakabilityTurnFacts): boolean =>
+  facts?.documentOpenQuestion === true && (facts.answerLength === 'shorter' || facts.answerLength === 'longer');
+
+/** STRUCTURED_FULL by type: lecture_answer only when it is notes or an overview. */
+const isStructuredFullType = (answerType: AnswerType, facts?: SpeakabilityTurnFacts): boolean => {
+  if (answerType === 'lecture_answer' && isSpokenDocumentQuestion(facts)) return false;
+  return STRUCTURED_FULL_TYPES.has(answerType);
+};
+
 export function classifyTargetSpeakability(
   answerType: AnswerType,
   answerStyle: AnswerStyle | undefined,
   question: string,
+  facts?: SpeakabilityTurnFacts,
 ): SpeakabilityTarget {
   const q = question || '';
   // Structured output (not a spoken paragraph) → uncapped.
-  if (STRUCTURED_FULL_TYPES.has(answerType)) return 'STRUCTURED_FULL';
+  if (isStructuredFullType(answerType, facts)) return 'STRUCTURED_FULL';
   if (answerStyle && STRUCTURED_FULL_STYLES.has(answerStyle)) return 'STRUCTURED_FULL';
   if (DETAIL_REQUEST_RE.test(q)) return 'STRUCTURED_FULL';
 
@@ -222,9 +273,43 @@ const SHORT_BAND_TARGETS: Record<ShortLengthBand, ShortBandTarget> = {
   FULLER:   { min: 55, max: 85, seconds: 30, guidance: 'a slightly fuller answer — the point, a reason, and one concrete detail' },
 };
 
-/** Target words/seconds for a SPOKEN_SHORT band. All maxes stay within SOFT_MAX_WORDS (85). */
-export function shortBandTargetWords(band: ShortLengthBand): ShortBandTarget {
+// The Answer length (2026-11-14) moves the same three bands. The question
+// still picks the band (a yes/no question stays the shortest of the three);
+// Shorter and Longer only change the numbers. `ceiling` is the hard line the
+// prompt states, which Smart derives as min(max x 1.25, HARD_MAX_WORDS).
+export interface LengthBandTarget extends ShortBandTarget {
+  /** The prompt's "never go past" line. */ ceiling: number;
+}
+
+const SHORTER_BAND_TARGETS: Record<ShortLengthBand, LengthBandTarget> = {
+  BRIEF:    { min: 10, max: 20, seconds: 8,  ceiling: 25, guidance: 'one short sentence — the answer and nothing else' },
+  STANDARD: { min: 15, max: 35, seconds: 12, ceiling: 45, guidance: 'one or two sentences — the point, no lead-in' },
+  FULLER:   { min: 25, max: 40, seconds: 15, ceiling: 50, guidance: 'two sentences — the point and the one reason that matters' },
+};
+
+const LONGER_BAND_TARGETS: Record<ShortLengthBand, LengthBandTarget> = {
+  BRIEF:    { min: 40, max: 60,  seconds: 22, ceiling: 75,  guidance: 'the answer plus a line of context' },
+  // "detail", never "example": Smart's FULLER says the same, and an asked-for
+  // example on a behavioral turn is an invitation to invent one.
+  // Longer runs about 90 to 200 words (Evin 2026-11-15); a yes/no question
+  // (BRIEF above) stays short rather than padded to 90.
+  STANDARD: { min: 90, max: 140, seconds: 55, ceiling: 175, guidance: 'the point, a reason, and one concrete detail' },
+  FULLER:   { min: 140, max: 200, seconds: 80, ceiling: 220, guidance: 'the point, the reasoning, a concrete detail, and the trade-off' },
+};
+
+/**
+ * Target words/seconds for a SPOKEN_SHORT band. With no length (or Smart) every
+ * max stays within SOFT_MAX_WORDS (85), exactly as before the setting existed.
+ */
+export function shortBandTargetWords(band: ShortLengthBand, length: AnswerLength = 'smart'): ShortBandTarget {
+  if (length === 'shorter') return SHORTER_BAND_TARGETS[band];
+  if (length === 'longer') return LONGER_BAND_TARGETS[band];
   return SHORT_BAND_TARGETS[band];
+}
+
+/** The band for a Shorter or Longer setting, with its stated ceiling. */
+export function lengthBandTarget(band: ShortLengthBand, length: 'shorter' | 'longer'): LengthBandTarget {
+  return length === 'shorter' ? SHORTER_BAND_TARGETS[band] : LONGER_BAND_TARGETS[band];
 }
 
 // BRIEF signals: the question is answered in a sentence or two — yes/no, a bare factual recall,
@@ -314,15 +399,19 @@ export function decideSpeakability(
   answerStyle: AnswerStyle | undefined,
   question: string,
   isCoding = false,
+  answerLength: AnswerLength = 'smart',
+  facts?: SpeakabilityTurnFacts,
 ): SpeakabilityDecision {
   const wordCount = countSpokenWordsExcludingCode(text);
   const seconds = estimateSpeakSeconds(text);
 
   // A code-bearing answer is always STRUCTURED_FULL regardless of the classifier inputs.
   const codeBearing = isCoding || HAS_FENCE_RE.test(text || '');
+  // Measured against the same setting the prompt's length line came from.
+  facts = facts ? { ...facts, answerLength } : facts;
   const target: SpeakabilityTarget = codeBearing
     ? 'STRUCTURED_FULL'
-    : classifyTargetSpeakability(answerType, answerStyle, question);
+    : classifyTargetSpeakability(answerType, answerStyle, question, facts);
 
   // SPOKEN_FULL and STRUCTURED_FULL are both "never trim". Only SPOKEN_SHORT is enforced.
   const exception = target !== 'SPOKEN_SHORT';
@@ -334,14 +423,17 @@ export function decideSpeakability(
     let cause = '';
     if (isCoding) cause = ':is_coding';
     else if (HAS_FENCE_RE.test(text || '')) cause = ':contains_code_block';
-    else if (STRUCTURED_FULL_TYPES.has(answerType)) cause = `:answer_type:${answerType}`;
+    else if (isStructuredFullType(answerType, facts)) cause = `:answer_type:${answerType}`;
     else if (answerStyle && STRUCTURED_FULL_STYLES.has(answerStyle)) cause = `:answer_style:${answerStyle}`;
     else if (DETAIL_REQUEST_RE.test(question || '')) cause = ':detail_requested';
     exceptionReason = `target:${target}${cause}`;
   }
 
-  const overSoftTarget = wordCount > SOFT_MAX_WORDS;
-  const overBudget = target === 'SPOKEN_SHORT' && (wordCount > HARD_MAX_WORDS || seconds > HARD_MAX_SECONDS);
+  // The Answer length moves the measuring lines with the prompt's
+  // targets; Smart is the constants, unchanged.
+  const limits = spokenShortLimits(answerLength);
+  const overSoftTarget = wordCount > limits.softMaxWords;
+  const overBudget = target === 'SPOKEN_SHORT' && (wordCount > limits.hardMaxWords || seconds > limits.hardMaxSeconds);
 
   return { wordCount, seconds, target, overBudget, overSoftTarget, exception, exceptionReason };
 }
@@ -475,6 +567,8 @@ export function applySpeakabilityBudget(
   answerStyle: AnswerStyle | undefined,
   question: string,
   isCoding = false,
+  answerLength: AnswerLength = 'smart',
+  facts?: SpeakabilityTurnFacts,
 ): {
   text: string;
   changed: boolean;
@@ -486,7 +580,7 @@ export function applySpeakabilityBudget(
   /** Coarse marker for telemetry (spec's speakability_class). No raw content. */
   speakability_class: SpeakabilityClass;
 } {
-  const decision = decideSpeakability(text, answerType, answerStyle, question, isCoding);
+  const decision = decideSpeakability(text, answerType, answerStyle, question, isCoding, answerLength, facts);
   return {
     text,                                  // verbatim — never trimmed
     changed: false,

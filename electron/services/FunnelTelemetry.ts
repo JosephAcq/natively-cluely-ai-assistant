@@ -28,20 +28,28 @@
 
 import { app } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import type { LastCheckout } from '../../src/types/lastCheckout';
 import { createFunnelClient, type FunnelClient, type FunnelTrackResult } from '../../src/lib/funnel/funnelClient.mjs';
 import {
     normalizeFunnelState, isFirstRun, localDay, daysSince, minutesSince, type FunnelState,
     normalizeOpenMeeting, cutOffMeeting, type OpenMeeting,
 } from '../../src/lib/funnel/funnelState.mjs';
 import { ANSWER_FAILURE_CAUSES, type FunnelProps, type FunnelEntitlement } from '../../src/lib/funnel/funnelCatalog.mjs';
-import { tagCheckoutUrl } from '../../src/lib/funnel/checkoutLinks.mjs';
-import { createInstallRegistrar, type InstallRegistrar } from '../../src/lib/funnel/funnelInstall.mjs';
+import { tagCheckoutUrl, viaWebsiteCheckout } from '../../src/lib/funnel/checkoutLinks.mjs';
+import { answerPressProps, type AnswerPressKind } from '../../src/lib/funnel/answerPress.mjs';
+import { createInstallRegistrar, INSTALL_MEETING_REST_MS, type InstallRegistrar } from '../../src/lib/funnel/funnelInstall.mjs';
 import { getAppSessionId, usageFlagEnabled } from './UsageOutbox';
 import { SettingsManager } from './SettingsManager';
+import { nativelyApiBase } from './nativelyApiBase';
+import { normalizeMeetingSurface, type MeetingSurface } from '../utils/meetingSurface';
+import { NOTEPAD_ACTIONS, NOTE_RECIPE_IDS } from '../../src/lib/funnel/funnelCatalog.mjs';
+import { summarizeRunEnd, processGoneProps } from '../../src/lib/funnel/runEnd.mjs';
+import { LifecycleTracker, type ProcessGoneInfo } from '../utils/lifecycleTracker';
 
-const NATIVELY_API_URL = (process.env.NATIVELY_API_URL || 'https://api.natively.software').replace(/\/+$/, '');
+const NATIVELY_API_URL = nativelyApiBase();
 const DISPATCH_INTERVAL_MS = 30_000;
 // Nothing leaves, and the registration puzzle does not start, until the app
 // has been up this long: launch belongs to the user.
@@ -81,6 +89,19 @@ interface StoredState extends FunnelState {
     /** The local day `failuresReported` belongs to, and the failure causes already reported for it. */
     failuresDay: string;
     failuresReported: string[];
+    /** The last run whose end was reported (app_run_ended), as runEnd.mjs keys it. */
+    runEndReported: string;
+    /** The last checkout link opened while Usage statistics was on (enums and a yes/no), for the purchase survey. */
+    lastCheckout: LastCheckout | null;
+}
+
+/** A stored last checkout, or null for anything that is not exactly one. */
+function normalizeLastCheckout(raw: any): LastCheckout | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (typeof raw.at !== 'number' || !Number.isFinite(raw.at) || raw.at <= 0) return null;
+    if (raw.product !== null && typeof raw.product !== 'string') return null;
+    if (typeof raw.surface !== 'string' || typeof raw.paidAtCheckout !== 'boolean') return null;
+    return { at: raw.at, product: raw.product === null ? null : raw.product.slice(0, 40), surface: raw.surface.slice(0, 40), paidAtCheckout: raw.paidAtCheckout };
 }
 
 export class FunnelTelemetry {
@@ -93,9 +114,30 @@ export class FunnelTelemetry {
     private timer: NodeJS.Timeout | null = null;
     private state: StoredState | null = null;
     private meetingStartedAt: number | null = null;
+    /** process_gone: subscribed to the lifecycle tracker, and how many this run has reported. */
+    private processGoneWired = false;
+    private processGoneSent = 0;
+    /** A process_gone report was queued this run: registration may work (slowly) during a meeting. */
+    private crashReportWaiting = false;
     private meetingWasFirst = false;
+    // The running meeting is a Resume of a saved one (2026-11-02).
+    private meetingWasResumed = false;
+    /** What to answer presses in the running meeting, by what they gave (src/lib/funnel/answerPress.mjs). */
+    private meetingPresses: Record<AnswerPressKind, number> = { answered: 0, message: 0, empty: 0, failed: 0 };
+    /** Presses still running, by when they started. */
+    private pressesWaiting = new Map<number, number>();
+    private pressSeq = 0;
+    /** Bumped at every meeting start and end: a press that finishes after its meeting counts nowhere. */
+    private meetingEpoch = 0;
+    /** The running meeting's notepad, for meeting_ended: counts and yes/no only, never the notes. */
+    private meetingNotepad: { surface: MeetingSurface; open: boolean; typed: boolean; asks: number; recipes: number } | null = null;
+    /** notepad_used keys already queued today, in memory, so a keystroke never reads the state file. */
+    private notepadSentDay = '';
+    private notepadSent = new Set<string>();
     /** This launch. A meeting note on disk written by any other launch was never ended. */
     private readonly bootId: string = getAppSessionId() || randomUUID();
+    /** The previous run's end has been looked at this launch (reportPreviousRun). */
+    private previousRunChecked = false;
 
     public static getInstance(): FunnelTelemetry {
         if (!FunnelTelemetry.instance) FunnelTelemetry.instance = new FunnelTelemetry();
@@ -153,13 +195,15 @@ export class FunnelTelemetry {
                 ...normalizeFunnelState(raw),
                 newInstall: raw?.newInstall === true,
                 featuresDay: typeof raw?.featuresDay === 'string' ? raw.featuresDay : '',
-                featuresUsed: Array.isArray(raw?.featuresUsed) ? raw.featuresUsed.filter((f: unknown) => typeof f === 'string').slice(0, 50) : [],
+                featuresUsed: Array.isArray(raw?.featuresUsed) ? raw.featuresUsed.filter((f: unknown) => typeof f === 'string').slice(0, 200) : [],
                 tokens: raw?.tokens && typeof raw.tokens === 'object' && !Array.isArray(raw.tokens)
                     ? Object.fromEntries(Object.entries(raw.tokens).filter(([, v]) => typeof v === 'string').slice(-MAX_STORED_TOKENS)) as Record<string, string>
                     : {},
                 openMeeting: normalizeOpenMeeting(raw?.openMeeting),
                 failuresDay: typeof raw?.failuresDay === 'string' ? raw.failuresDay : '',
                 failuresReported: Array.isArray(raw?.failuresReported) ? raw.failuresReported.filter((f: unknown) => typeof f === 'string').slice(0, 50) : [],
+                runEndReported: typeof raw?.runEndReported === 'string' ? raw.runEndReported.slice(0, 120) : '',
+                lastCheckout: normalizeLastCheckout(raw?.lastCheckout),
             };
         }
         return this.state;
@@ -209,6 +253,24 @@ export class FunnelTelemetry {
         return name === 'funnel' ? dev : new URL(name, dev).toString();
     }
 
+    /**
+     * The install token this server signed for this install (registering it
+     * first if needed), for other routes that vouch for an install the same
+     * way: shared Auto Answer transcripts (premium/electron/autoAnswer/training). Never throws.
+     */
+    public async installToken(installId: string): Promise<string | undefined> {
+        // Sharing transcripts is its own consent: a user who turned Usage
+        // statistics off but agreed to share still needs the token, or every
+        // upload is refused (401) forever. Registration only, for this call;
+        // funnel events stay off.
+        this.tokenForSharing += 1;
+        try {
+            const r = await this.getRegistrar().ensureToken(installId);
+            return typeof (r as any)?.token === 'string' ? (r as any).token : undefined;
+        } catch { return undefined; } finally { this.tokenForSharing -= 1; }
+    }
+    private tokenForSharing = 0;
+
     private getRegistrar(): InstallRegistrar {
         if (!this.registrar) {
             this.registrar = createInstallRegistrar({
@@ -222,9 +284,13 @@ export class FunnelTelemetry {
                 // found inside a packaged app on either platform.
                 yieldFn: () => new Promise<void>((resolve) => { setImmediate(resolve); }),
                 sleep: (ms) => new Promise<void>((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); }),
-                isEnabled: () => this.isEnabled(),
-                // Never during a meeting: it waits, and so do the events.
-                shouldPause: () => this.meetingStartedAt !== null,
+                isEnabled: () => this.isEnabled() || this.tokenForSharing > 0,
+                // Not during a meeting: it waits, and so do the events. Except
+                // when a crash report is waiting (process_gone): then it works
+                // slowly through the meeting, so the crash is not held until
+                // the meeting ends and lost if the person gives up on the app.
+                shouldPause: () => this.meetingStartedAt !== null && !this.crashReportWaiting,
+                restMs: () => (this.meetingStartedAt !== null ? INSTALL_MEETING_REST_MS : 0),
                 loadToken: (installId) => this.loadState().tokens[installId],
                 saveToken: (installId, token) => {
                     const st = this.loadState();
@@ -274,7 +340,37 @@ export class FunnelTelemetry {
 
     /** Record one event. Never throws. */
     public track(eventType: string, props?: FunnelProps): FunnelTrackResult {
-        try { return this.getClient().track(eventType, props); } catch { return 'error'; }
+        let result: FunnelTrackResult;
+        try { result = this.getClient().track(eventType, props); } catch { return 'error'; }
+        // Both ways a checkout link leaves (the open-external IPC and a window
+        // opened by the page) end here, so both are remembered. Only a queued
+        // event is: with Usage statistics off nothing is written.
+        if (eventType === 'checkout_opened' && result === 'queued') this.rememberCheckout(props);
+        return result;
+    }
+
+    private rememberCheckout(props?: FunnelProps): void {
+        try {
+            const paid = ['api', 'pro', 'api_pro'].includes(String(this.snapshot?.().entitlement));
+            const st = this.loadState();
+            st.lastCheckout = {
+                at: Date.now(),
+                product: typeof props?.product === 'string' ? props.product : null,
+                surface: typeof props?.surface === 'string' ? props.surface : 'other',
+                paidAtCheckout: paid,
+            };
+            this.saveState();
+        } catch { /* a survey hint is never worth a failed checkout */ }
+    }
+
+    /**
+     * The last checkout this install opened with Usage statistics on, or null.
+     * Also null while Usage statistics is off now: the survey card it feeds
+     * must not ask then. The stored value is kept, so turning statistics back
+     * on brings it back.
+     */
+    public lastCheckout(): LastCheckout | null {
+        try { return this.isEnabled() ? this.loadState().lastCheckout : null; } catch { return null; }
     }
 
     /** ipcHandlers hands this in once it can answer; until then events carry no entitlement. */
@@ -282,6 +378,8 @@ export class FunnelTelemetry {
         this.snapshot = () => {
             try { return fn(); } catch { return { entitlement: 'none', hasOwnAi: false, hasApiKey: false, hasPro: false, meetingAi: 'none' }; }
         };
+        // The earliest point an event carries its entitlement.
+        this.reportPreviousRunNow();
     }
 
     /** ipcHandlers hands this in too: the device and the credentials, read fresh each time. */
@@ -301,6 +399,11 @@ export class FunnelTelemetry {
             // start the one-time registration puzzle.
             const first = setTimeout(() => { void this.tick(); }, FIRST_TICK_MS);
             first.unref?.();
+            this.reportPreviousRunNow();
+            if (!this.processGoneWired) {
+                this.processGoneWired = true;
+                LifecycleTracker.getInstance().onProcessGone((info) => { this.processGone(info); });
+            }
         } catch (e: any) {
             console.warn('[Funnel] start failed:', e?.message || e);
         }
@@ -321,6 +424,83 @@ export class FunnelTelemetry {
 
     // ── What the main process reports for itself ─────────────────────────────
 
+    /**
+     * How the previous run ended (app_run_ended), once per run. Called as soon
+     * as the app can (the IPC handlers hand in the snapshot resolver, and
+     * start()), so a run that dies within seconds still reports the one
+     * before it: a crash loop is the case this exists for. Also called before
+     * a cut-off meeting note is cleared or replaced, because that note is what
+     * says a meeting was running when the run ended. Changes `st`; the caller saves.
+     * @returns whether `st` changed
+     */
+    private reportPreviousRun(st: StoredState): boolean {
+        if (this.previousRunChecked) return false;
+        try {
+            const tracker = LifecycleTracker.getInstance();
+            let bootAt: number | null = null;
+            try { bootAt = Date.now() - os.uptime() * 1000; } catch { /* unknown */ }
+            const summary = summarizeRunEnd(tracker.readPreviousSessionMarker(), app.getVersion(), {
+                lastLogAt: tracker.getPriorLogWrite(), bootAt,
+            });
+            if (!summary || summary.key === st.runEndReported) { this.previousRunChecked = true; return false; }
+            const inMeeting = cutOffMeeting(st.openMeeting, this.bootId) !== null;
+            const result = this.track('app_run_ended', { ...summary.props, in_meeting: inMeeting });
+            // Not sent (analytics off, no install id yet, a failure): try again
+            // on the next tick. Refused as invalid: it never will be.
+            if (result !== 'queued' && result !== 'duplicate') {
+                if (result === 'invalid') this.previousRunChecked = true;
+                return false;
+            }
+            this.previousRunChecked = true;
+            st.runEndReported = summary.key;
+            return true;
+        } catch {
+            this.previousRunChecked = true;
+            return false;
+        }
+    }
+
+    /**
+     * A window or helper process died and the app kept running (process_gone,
+     * 2026-12-07). Sent now, not at the next tick: app_run_ended only reaches
+     * us when the app is opened again, so a crash that made someone give up
+     * was never seen. At most PROCESS_GONE_PER_RUN per run (runEnd.mjs).
+     */
+    public processGone(info: ProcessGoneInfo): FunnelTrackResult {
+        try {
+            if (!this.isEnabled()) return 'disabled';
+            const props = processGoneProps({
+                kind: info.kind,
+                reason: info.reason,
+                url: info.url,
+                quitting: info.quitting,
+                startedAt: Date.now() - process.uptime() * 1000,
+                now: Date.now(),
+                nth: this.processGoneSent + 1,
+                inMeeting: this.meetingStartedAt !== null,
+            });
+            if (!props) return 'invalid';
+            const result = this.track('process_gone', { ...props });
+            if (result === 'queued') {
+                this.processGoneSent++;
+                this.crashReportWaiting = true;
+                void this.getClient().dispatchOnce().catch(() => { /* sent at the next tick */ });
+            }
+            return result;
+        } catch {
+            return 'error';
+        }
+    }
+
+    /** reportPreviousRun on its own, with the state loaded and saved. */
+    private reportPreviousRunNow(): void {
+        if (this.previousRunChecked) return;
+        try {
+            const st = this.loadState();
+            if (this.reportPreviousRun(st)) this.saveState();
+        } catch { /* analytics never blocks startup */ }
+    }
+
     /** First run, once; and one snapshot per local calendar day the app is open. */
     private reportLifecycle(): void {
         if (!this.isEnabled()) return;
@@ -338,6 +518,7 @@ export class FunnelTelemetry {
             st.firstRunSent = true;
             changed = true;
         }
+        if (this.reportPreviousRun(st)) changed = true;
         // A meeting a past launch never saw end: the app was closed or crashed
         // while it ran. Reported once, then forgotten.
         const cutOff = cutOffMeeting(st.openMeeting, this.bootId);
@@ -358,6 +539,7 @@ export class FunnelTelemetry {
                 has_api_key: s.hasApiKey,
                 has_pro: s.hasPro,
                 meetings_total: st.meetings,
+                surface: this.currentSurface(),
             });
             if (queued === 'queued') { st.lastActiveDay = day; changed = true; }
         }
@@ -368,23 +550,42 @@ export class FunnelTelemetry {
      * @param answersSoFar how many answers the session log holds as the meeting
      *        starts; the meeting's own count is the difference at the end.
      */
-    public meetingStarted(answersSoFar = 0): void {
+    /** What a meeting opens on this install now (Settings › Overlay). */
+    private currentSurface(): MeetingSurface {
+        try { return normalizeMeetingSurface(SettingsManager.getInstance().get('meetingSurface')); } catch { return 'overlay'; }
+    }
+
+    /**
+     * @param surface what this meeting opened on (main's start plan), the overlay or the notepad.
+     * @param notepadOpen whether the notepad is up as it starts (its 'show' can fire before this).
+     * @param resumed a Resume of a saved meeting: reported as such, never the first, not counted again.
+     */
+    public meetingStarted(answersSoFar = 0, surface?: MeetingSurface, notepadOpen?: boolean, resumed = false): void {
         try {
             if (!this.isEnabled()) return;
             const st = this.loadState();
-            st.meetings += 1;
+            // A resume continues a meeting already counted.
+            if (!resumed) st.meetings += 1;
             this.meetingStartedAt = Date.now();
-            const first = st.newInstall && st.meetings === 1;
+            const first = !resumed && st.newInstall && st.meetings === 1;
             // Written down so a meeting the app never sees end is still counted
             // (reportLifecycle, at the next launch). A note left by an earlier
-            // launch is reported before it is replaced.
+            // launch is reported before it is replaced, and so is how that
+            // launch ended, while the note can still say a meeting was running.
+            this.reportPreviousRun(st);
             const cutOff = cutOffMeeting(st.openMeeting, this.bootId);
             if (cutOff) this.track('meeting_cut_off', cutOff);
             st.openMeeting = { startedAt: this.meetingStartedAt, seenAt: this.meetingStartedAt, first, boot: this.bootId };
             this.saveState();
             this.answersAtMeetingStart = Number.isInteger(answersSoFar) && answersSoFar > 0 ? answersSoFar : 0;
+            this.resetPresses();
             this.meetingWasFirst = first;
-            this.track('meeting_started', { first: this.meetingWasFirst, ai: this.snapshot?.().meetingAi ?? 'none' });
+            this.meetingWasResumed = resumed === true;
+            const meetingSurface = surface ?? this.currentSurface();
+            // A notepad meeting opens the notepad at the start: it was open.
+            this.meetingNotepad = { surface: meetingSurface, open: meetingSurface === 'notepad' || notepadOpen === true, typed: false, asks: 0, recipes: 0 };
+            // `resumed` only on a resume, so every other meeting_started is exactly as before.
+            this.track('meeting_started', { first: this.meetingWasFirst, ai: this.snapshot?.().meetingAi ?? 'none', surface: meetingSurface, ...(this.meetingWasResumed ? { resumed: true } : {}) });
         } catch { /* never into a meeting */ }
     }
 
@@ -396,7 +597,17 @@ export class FunnelTelemetry {
             this.meetingStartedAt = null;
             // The meeting ended where the app could see it: nothing to recover.
             try { const st = this.loadState(); if (st.openMeeting) { st.openMeeting = null; this.saveState(); } } catch { /* best effort */ }
-            const props: FunnelProps = { minutes, first: this.meetingWasFirst };
+            const props: FunnelProps = { minutes, first: this.meetingWasFirst, ...(this.meetingWasResumed ? { resumed: true } : {}) };
+            this.meetingWasResumed = false;
+            const np = this.meetingNotepad;
+            this.meetingNotepad = null;
+            if (np) {
+                props.surface = np.surface;
+                props.notepad_open = np.open;
+                props.notes_typed = np.typed;
+                props.asks = np.asks;
+                props.recipes = np.recipes;
+            }
             if (Number.isInteger(answersNow)) {
                 // The log is cleared when a meeting starts on some paths and not
                 // on others; either way the meeting's own count is not negative.
@@ -405,8 +616,36 @@ export class FunnelTelemetry {
                     : (answersNow as number);
                 props.answers = Math.max(0, n);
             }
+            Object.assign(props, answerPressProps(this.meetingPresses, [...this.pressesWaiting.values()], Date.now()));
+            this.resetPresses();
             this.track('meeting_ended', props);
         } catch { /* never into a meeting */ }
+    }
+
+    private resetPresses(): void {
+        this.meetingEpoch += 1;
+        this.meetingPresses = { answered: 0, message: 0, empty: 0, failed: 0 };
+        this.pressesWaiting.clear();
+    }
+
+    /**
+     * A What to answer press started. Returns what to call with what it gave;
+     * outside a meeting, or once the meeting it started in has ended, that
+     * counts nothing. Never throws.
+     */
+    public answerPressStarted(now: number = Date.now()): (kind: AnswerPressKind) => void {
+        if (this.meetingStartedAt === null) return () => {};
+        const epoch = this.meetingEpoch;
+        const id = ++this.pressSeq;
+        this.pressesWaiting.set(id, now);
+        let done = false;
+        return (kind) => {
+            if (done) return;
+            done = true;
+            if (epoch !== this.meetingEpoch) return;
+            this.pressesWaiting.delete(id);
+            if (kind in this.meetingPresses) this.meetingPresses[kind] += 1;
+        };
     }
 
     /**
@@ -422,6 +661,57 @@ export class FunnelTelemetry {
             if (st.featuresUsed.includes(feature)) return 'duplicate';
             const result = this.track('feature_used', { feature });
             if (result === 'queued') { st.featuresUsed.push(feature); this.saveState(); }
+            return result;
+        } catch {
+            return 'error';
+        }
+    }
+
+    /**
+     * Someone switched what a meeting opens (Settings › Overlay). Only a real
+     * change is reported: `from` is the setting before the switch.
+     */
+    public meetingSurfaceSet(from: MeetingSurface, to: MeetingSurface): FunnelTrackResult {
+        try {
+            if (from === to) return 'duplicate';
+            return this.track('meeting_surface_set', { to });
+        } catch {
+            return 'error';
+        }
+    }
+
+    /**
+     * Something was done in the notepad. Counted into the running meeting
+     * (meeting_ended: notepad_open, notes_typed, asks, recipes) every time, and
+     * reported as notepad_used at most once per action, recipe and phase per
+     * local day. `phase` defaults to whether a meeting is running.
+     */
+    public notepadUsed(action: string, opts: { recipe?: string; phase?: 'idle' | 'live' | 'ended' } = {}): FunnelTrackResult {
+        try {
+            if (!(NOTEPAD_ACTIONS as readonly string[]).includes(action)) return 'invalid';
+            const recipe = opts.recipe ? opts.recipe.replace(/-/g, '_') : undefined;
+            if (recipe !== undefined && !(NOTE_RECIPE_IDS as readonly string[]).includes(recipe)) return 'invalid';
+            const np = this.meetingNotepad;
+            if (np && this.meetingStartedAt !== null) {
+                if (action === 'opened') np.open = true;
+                if (action === 'notes_typed') np.typed = true;
+                if (action === 'ask') np.asks += 1;
+                if (action === 'recipe') np.recipes += 1;
+            }
+            if (!this.isEnabled()) return 'disabled';
+            const phase = opts.phase ?? (this.meetingStartedAt !== null ? 'live' : 'idle');
+            const day = localDay(Date.now());
+            if (this.notepadSentDay !== day) { this.notepadSentDay = day; this.notepadSent = new Set(); }
+            const key = `np:${action}:${recipe ?? ''}:${phase}`;
+            if (this.notepadSent.has(key)) return 'duplicate';
+            // Shared with feature_used's once-a-day list, so a relaunch the same day does not repeat it.
+            const st = this.loadState();
+            if (st.featuresDay !== day) { st.featuresDay = day; st.featuresUsed = []; }
+            if (st.featuresUsed.includes(key)) { this.notepadSent.add(key); return 'duplicate'; }
+            const props: FunnelProps = { action, phase };
+            if (recipe) props.recipe = recipe;
+            const result = this.track('notepad_used', props);
+            if (result === 'queued') { st.featuresUsed.push(key); this.notepadSent.add(key); this.saveState(); }
             return result;
         } catch {
             return 'error';
@@ -478,14 +768,18 @@ export class FunnelTelemetry {
 
     /**
      * Attribution for a link that is about to leave the app. Returns the URL to
-     * open: unchanged unless it is a checkout link and telemetry is on.
+     * open: unchanged unless it is a checkout link and telemetry is on. Then it
+     * is tagged and goes to Dodo by way of heynatively.com/checkout, which adds
+     * the affiliate who referred this person, if any (checkoutLinks.mjs
+     * viaWebsiteCheckout). With Usage statistics off the link is opened exactly
+     * as given, so it does not pass through the website either.
      */
     public tagOutgoingUrl(url: string, surface?: string): { url: string; checkout: boolean; product: string | null; surface: string } {
         const where = typeof surface === 'string' && /^[a-z0-9_]{1,40}$/.test(surface) ? surface : 'other';
         try {
             if (!this.isEnabled()) return { url, checkout: false, product: null, surface: where };
             const tagged = tagCheckoutUrl(url, { installId: this.installId(), surface: where });
-            return { ...tagged, surface: where };
+            return { ...tagged, url: tagged.checkout ? viaWebsiteCheckout(tagged.url) : tagged.url, surface: where };
         } catch {
             return { url, checkout: false, product: null, surface: where };
         }

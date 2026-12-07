@@ -334,8 +334,43 @@ export function isSmallReferenceCorpus(files: ReadonlyArray<{ content?: string |
 // from general knowledge reads nothing from a pack this size (only a SMALL
 // corpus is read on a FAST turn, see the orchestrator), and a larger corpus
 // keeps retrieval as it was.
-/** Whole-pack threshold, in the packer's estimateTokens units (~4 chars/token). */
-export const WHOLE_PACK_MAX_TOKENS = 12000;
+//
+// 24,000 SINCE 2026-10-09 (was 12,000). The benchmark's packs were all under
+// 12,000, so the old figure had never been tested from above. Four realistic
+// packs of about 20,700 tokens (the same fictional companies and courses with
+// 4 to 6 more documents each, 361 questions, deepseek-flash, the bundled
+// embedding model): with pieces retrieved the answer was right on 54.3 % of
+// the questions and 48 % of the facts it needed were in the request (42 % on
+// a spoken turn, which searches by keyword with that model); read whole, 87.0 %
+// and all of them, the same as the small pack scores (85.9 %). Calculations
+// 39 -> 84 of 105; questions that need three or more documents 0 -> 6 of 9.
+// A spoken turn's first word came 0.76 s EARLIER (no retrieval and no awaited
+// rerank), a typed turn's 0.43 s later, and the request is about 30,000 tokens
+// instead of 8,000. 48,000 was measured too and is not safe: see X1 in the
+// benchmark log. The claim pass's cap (CLAIM_VERIFIER_MATERIAL_MAX_CHARS)
+// moves with this figure, so the pass still sees what the answer saw.
+//
+// 24,000 AGAIN SINCE 2026-11-14 (F-LAT-09, measured in the real app). For one
+// day this was 10,000 with packs above it retrieved at a 10,000-token budget.
+// A graded A/B (gpt-6.1-sol handbook of 42 sections cut at 5k/10k/15k/23k/37k
+// tokens, 13 questions each from easy to "hardest" plus one the file does not
+// answer, typed and heard, judged against the full handbook) showed what that
+// cost: on 10k-24k-token packs retrieval missed a needed passage on 4 of 24
+// asks per size where the whole read missed none; two-section questions fell
+// 29 -> 24 of 30, the 15k pack 26 -> 21 of 26, one unanswerable question got
+// an invented answer, and typed answers came 0.3-0.7 s LATER (embed + search).
+// So packs up to 24,000 are read whole again (fastest, nothing missing), and
+// only a pack LARGER than that is retrieved, with the larger evidence budget
+// below: on the 37k pack it gave 20 of 24 asks every needed passage against
+// 18 of 24 at the old 1,600-2,400-token budget, with equal accuracy.
+// The prompt therefore still steps DOWN past 24,000 (about 96k characters
+// whole, about 40k retrieved); accuracy was chosen over a smooth size curve.
+export const WHOLE_PACK_MAX_TOKENS = 24000;
+
+/** Evidence budget for a turn that retrieves from a pack LARGER than the whole-pack size (F-LAT-09): about 40k characters, four to six times the policy budget. */
+export const LARGE_PACK_EVIDENCE_TOKENS = 10000;
+/** Accepted-evidence floor for such a turn, so the budget can actually be filled with retrieved passages. */
+export const LARGE_PACK_ACCEPTED_EVIDENCE = 16;
 
 /**
  * What the prompt packer charges for one evidence item beyond its text: the

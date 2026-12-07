@@ -189,7 +189,8 @@ describe('wiring', () => {
     const start = ipc.indexOf('if (!callerOwnsPrompt && isContextIntelligenceV3Enabled()) {');
     const v3 = ipc.slice(start, ipc.indexOf('} catch (v3Err: any) {', start));
     assert.match(v3, /pp\.asksAboutTheQuestion\(String\(message \|\| ''\)\) \? null : new pp\.PreambleStreamGate\(\)/);
-    assert.match(v3, /const emitV3Visible = \(visible: string\) => \{\s*if \(!visible\) return;\s*finalText \+= visible;\s*event\.sender\.send\('gemini-stream-token', visible/);
+    // (2026-11-06: the latency trace's first-token mark sits between the two.)
+    assert.match(v3, /const emitV3Visible = \(visible: string\) => \{\s*if \(!visible\) return;\s*finalText \+= visible;\s*(?:chatTrace\.markFirstUseful\(\{ path: 'v3' \}\);\s*)?event\.sender\.send\('gemini-stream-token', visible/);
     const loop = v3.slice(v3.indexOf('for await (const tok of v3Stream.stream)'), v3.indexOf("event.sender.send('gemini-stream-done'"));
     assert.doesNotMatch(loop, /finalText \+= tok/, 'raw tokens never reach finalText');
     assert.ok(loop.indexOf('v3PreambleGate.flush()') > 0, 'flushed before done');
@@ -197,7 +198,8 @@ describe('wiring', () => {
 
   test('hotkey: the gate runs only where the post-stream strip runs, before the first paint', () => {
     assert.match(engine, /const preambleGate = \(!isSpeculative && !codingGate && !isCodingAnswerType\(answerPlan\.answerType\)\)/);
-    assert.match(engine, /const paintBuffered = \(token: string\): void => \{\s*if \(preambleGate\) \{\s*token = preambleGate\.push\(token\);\s*if \(!token\) return;/);
+    // `gatedBy` (2026-11-30): the experience gate's end-of-stream flush and the own-answer gate's tail have been through the preamble gate already.
+    assert.match(engine, /const paintBuffered = \(token: string, gatedBy: 'none' \| 'experience' \| 'all' = 'none'\): void => \{\s*if \(preambleGate && gatedBy === 'none'\) \{\s*token = preambleGate\.push\(token\);\s*if \(!token\) return;/);
     assert.match(engine, /unpainted = stripPlanningPreamble\(fullAnswer\)\.text;/);
     assert.match(engine, /if \(!isSpeculative && fullAnswer && !isCodingAnswerType\(answerPlan\.answerType\)\) \{\s*try \{\s*const \{ stripPlanningPreamble \}/);
   });

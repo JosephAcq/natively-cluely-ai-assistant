@@ -4,6 +4,7 @@
 extern crate napi_derive;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use capture_thread::{CaptureThread, SlotState};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -13,7 +14,10 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use ringbuf::traits::Consumer;
 
 pub mod audio_config;
+pub mod capture_log;
+mod capture_thread;
 pub mod channel_state;
+mod fault_injection;
 pub mod license;
 pub mod microphone;
 pub mod resampler;
@@ -28,9 +32,24 @@ pub mod stealth_window;
 // macOS and Windows implementations live side by side in the module.
 pub mod capture_exclusion;
 
+// Undetectable mode: whether the screen is mirrored to a projector or another
+// display (a mirror is not a capture, so the app hides its windows instead).
+// macOS and Windows implementations live side by side in the module.
+pub mod display_mirror;
+
 // Meeting detection: which processes hold a microphone, and the visible windows
 // (owner + title). macOS and Windows implementations side by side.
 pub mod meeting_signals;
+
+// Who speaks in a desktop call: the meeting app's (Zoom, Teams) accessibility
+// tree, flattened for the JS solvers. macOS AX and Windows UI Automation side
+// by side; read on a worker thread.
+pub mod call_tree;
+
+// Apple Calendar for Natively's calendar sources: EventKit's permission and the
+// events of every calendar the Calendar app shows, read on a worker thread.
+// macOS only; every other OS answers "unsupported" / null with the same exports.
+pub mod calendar_events;
 
 #[cfg(target_os = "macos")]
 pub mod keyboard_tap;
@@ -46,8 +65,16 @@ pub mod keyboard_tap;
 // though only keyboard_hook_windows uses it.
 pub mod app_chord;
 
+// Paste / select all / copy / cut inside the overlay's text box while stealth
+// typing is engaged (both hooks). Pure, so it unit-tests on every platform.
+pub mod edit_shortcut;
+
 #[cfg(target_os = "windows")]
 pub mod keyboard_hook_windows;
+
+// Windows: a no-activate window's clicks are delivered, not eaten (MA_NOACTIVATE).
+#[cfg(target_os = "windows")]
+pub mod no_activate_window;
 
 use crate::audio_config::{CHUNK_BATCH_COUNT, CHUNK_BATCH_TIMEOUT_MS, DSP_POLL_MS};
 use crate::resampler::Resampler;
@@ -194,7 +221,7 @@ fn report_speech_edge(
 #[napi]
 pub struct SystemAudioCapture {
     stop_signal: Arc<AtomicBool>,
-    capture_thread: Option<thread::JoinHandle<()>>,
+    capture_thread: CaptureThread,
     /// Shared atomic EMITTED sample rate — the rate of the PCM actually handed to
     /// JS/STT. Equals CANONICAL_STT_RATE (16000) when the resampler is active,
     /// or the native rate if resampler init failed (passthrough). Updated by the
@@ -208,17 +235,28 @@ pub struct SystemAudioCapture {
     /// "coreaudio", "wasapi"); empty until init completes. main.ts compares
     /// it with the requested backend to notice a silent fallback.
     active_backend: Arc<Mutex<String>>,
+    /// "sys#<n>" — tells instances apart in the capture log (the app builds a
+    /// fresh one per meeting and per recovery).
+    log_id: String,
+    /// start() calls on this instance; each run's lines carry its number.
+    runs: u32,
 }
+
+static NEXT_SYSTEM_CAPTURE_ID: AtomicU32 = AtomicU32::new(1);
 
 #[napi]
 impl SystemAudioCapture {
     #[napi(constructor)]
     pub fn new(device_id: Option<String>) -> napi::Result<Self> {
-        println!("[SystemAudioCapture] Created (device: {:?})", device_id);
+        let log_id = format!("sys#{}", NEXT_SYSTEM_CAPTURE_ID.fetch_add(1, Ordering::Relaxed));
+        capture_log::record(format!("[SystemAudioCapture] {} created (device: {:?})", log_id, device_id));
+        if let Some(faults) = fault_injection::describe() {
+            capture_log::record(format!("[SystemAudioCapture] {} {}", log_id, faults));
+        }
 
         Ok(SystemAudioCapture {
             stop_signal: Arc::new(AtomicBool::new(false)),
-            capture_thread: None,
+            capture_thread: CaptureThread::new(),
             // Emitted rate is the canonical STT rate by default (resampler active).
             sample_rate: Arc::new(AtomicU32::new(CANONICAL_STT_RATE)),
             // Native default 48kHz (standard macOS CoreAudio rate) until the
@@ -226,6 +264,8 @@ impl SystemAudioCapture {
             native_sample_rate: Arc::new(AtomicU32::new(48000)),
             device_id,
             active_backend: Arc::new(Mutex::new(String::new())),
+            log_id,
+            runs: 0,
         })
     }
 
@@ -259,10 +299,31 @@ impl SystemAudioCapture {
         on_speech_ended: Option<ThreadsafeFunction<bool>>,
         on_speech_edge: Option<ThreadsafeFunction<SpeechEdgeEvent>>,
     ) -> napi::Result<()> {
-        // Guard against double-start — prevents spawning concurrent threads
-        if self.capture_thread.is_some() {
-            return Err(napi::Error::from_reason("Capture already running"));
+        // Guard against double-start — prevents spawning concurrent threads.
+        // A thread that already ended (failed init, stream stopped by the
+        // system) is joined here and does not block a restart.
+        match self.capture_thread.check() {
+            SlotState::Running => {
+                capture_log::record(format!(
+                    "[SystemAudioCapture] {} start refused: run {} is still capturing",
+                    self.log_id, self.runs
+                ));
+                return Err(napi::Error::from_reason("Capture already running"));
+            }
+            SlotState::Reaped { join } => capture_log::record(format!(
+                "[SystemAudioCapture] {} run {} had ended on its own; joined in {} ms before restarting",
+                self.log_id,
+                self.runs,
+                join.as_millis()
+            )),
+            SlotState::Idle => {}
         }
+        self.runs += 1;
+        let tag = format!("{} run {}", self.log_id, self.runs);
+        capture_log::record(format!(
+            "[SystemAudioCapture] {}: starting (device: {:?})",
+            tag, self.device_id
+        ));
 
         let tsfn = callback;
         let speech_ended_tsfn = on_speech_ended;
@@ -278,14 +339,33 @@ impl SystemAudioCapture {
         let device_id = self.device_id.clone();
 
         // ALL init + DSP runs in background thread — start() returns INSTANTLY
-        self.capture_thread = Some(thread::spawn(move || {
+        self.capture_thread.spawn(move |ending| {
+            let run_started = Instant::now();
+            // Dev builds with the fault-injection feature only: fail this
+            // run's init the way a busy or missing output does. cfg'd out of
+            // the statements, not left to the optimiser, so shipped binaries
+            // carry none of it.
+            #[cfg(feature = "fault-injection")]
+            let inject_init_failure = fault_injection::take_init_failure();
+            let open = |id: Option<String>| {
+                #[cfg(feature = "fault-injection")]
+                if inject_init_failure {
+                    return Err(anyhow::anyhow!("injected init failure (fault-injection)"));
+                }
+                speaker::SpeakerInput::new(id)
+            };
             // 1. SpeakerInput Init (takes 5-7 seconds — runs OFF main thread)
             println!("[SystemAudioCapture] Background init starting...");
-            let input = match speaker::SpeakerInput::new(device_id.clone()) {
+            let input = match open(device_id.clone()) {
                 Ok(i) => i,
                 Err(e) => {
-                    println!("[SystemAudioCapture] Init failed: {}. Trying default...", e);
-                    match speaker::SpeakerInput::new(None) {
+                    capture_log::record(format!(
+                        "[SystemAudioCapture] {}: init on requested device failed after {} ms: {}. Trying default...",
+                        tag,
+                        run_started.elapsed().as_millis(),
+                        e
+                    ));
+                    match open(None) {
                         Ok(i) => i,
                         Err(e2) => {
                             let msg = format!(
@@ -293,6 +373,12 @@ impl SystemAudioCapture {
                                 e2
                             );
                             eprintln!("{}", msg);
+                            capture_log::record(format!(
+                                "[SystemAudioCapture] {}: ended, default device init failed too after {} ms",
+                                tag,
+                                run_started.elapsed().as_millis()
+                            ));
+                            ending.set();
                             // Notify JS so it can emit 'error' and reset isRecording
                             tsfn.call(
                                 Err(napi::Error::from_reason(msg)),
@@ -312,6 +398,8 @@ impl SystemAudioCapture {
                         e
                     );
                     eprintln!("{}", msg);
+                    capture_log::record(format!("[SystemAudioCapture] {}: ended, stream() failed: {}", tag, e));
+                    ending.set();
                     tsfn.call(
                         Err(napi::Error::from_reason(msg)),
                         ThreadsafeFunctionCallMode::NonBlocking,
@@ -329,6 +417,8 @@ impl SystemAudioCapture {
                 None => {
                     let msg = "[SystemAudioCapture] FATAL: Failed to get consumer".to_string();
                     eprintln!("{}", msg);
+                    capture_log::record(format!("[SystemAudioCapture] {}: ended, no ring-buffer consumer", tag));
+                    ending.set();
                     tsfn.call(
                         Err(napi::Error::from_reason(msg)),
                         ThreadsafeFunctionCallMode::NonBlocking,
@@ -363,6 +453,19 @@ impl SystemAudioCapture {
                 "[SystemAudioCapture] Background init complete. Native: {}Hz, Emitted: {}Hz. DSP starting.",
                 native_rate, emitted_rate
             );
+            let capture_started = Instant::now();
+            capture_log::record(format!(
+                "[SystemAudioCapture] {}: capturing on {} after {} ms (native {} Hz, emitted {} Hz{})",
+                tag,
+                stream.backend_name(),
+                run_started.elapsed().as_millis(),
+                native_rate,
+                emitted_rate,
+                if resampler.is_none() && native_rate != CANONICAL_STT_RATE { ", resampler unavailable" } else { "" }
+            ));
+            // Dev builds with the fault-injection feature only.
+            let mut injected_stop_after = fault_injection::stop_after();
+            let mut frames_sent: u64 = 0;
 
             // 2. DSP loop with silence suppression + WebRTC VAD.
             // Suppressor operates on the EMITTED-rate stream, so its internal VAD
@@ -396,10 +499,27 @@ impl SystemAudioCapture {
                 // the reason to JS as a capture error (the SystemAudioCapture
                 // wrapper emits 'error' → main.ts rebuilds the capture), and
                 // end this thread.
-                if let Some(reason) = stream.take_stop_error() {
+                let stop_error = stream.take_stop_error().or_else(|| {
+                    let due = injected_stop_after.is_some_and(|after| capture_started.elapsed() >= after);
+                    if !due {
+                        return None;
+                    }
+                    // Spent only when it fires; another run may have used it up.
+                    injected_stop_after = None;
+                    fault_injection::take_stop().then(|| "injected system stop (fault-injection)".to_string())
+                });
+                if let Some(reason) = stop_error {
                     let msg = format!("[SystemAudioCapture] Capture stream stopped by the system: {}", reason);
                     eprintln!("{}", msg);
+                    capture_log::record(format!(
+                        "[SystemAudioCapture] {}: ended, stream stopped by the system after {} ms ({} frames sent): {}",
+                        tag,
+                        capture_started.elapsed().as_millis(),
+                        frames_sent,
+                        reason
+                    ));
                     emitter.flush(&tsfn);
+                    ending.set();
                     tsfn.call(
                         Err(napi::Error::from_reason(msg)),
                         ThreadsafeFunctionCallMode::NonBlocking,
@@ -441,6 +561,7 @@ impl SystemAudioCapture {
 
                     match action {
                         FrameAction::Send(data) => {
+                            frames_sent += 1;
                             let bytes = i16_slice_to_le_bytes(&data);
                             emitter.push(&bytes, &tsfn);
                         }
@@ -482,8 +603,16 @@ impl SystemAudioCapture {
             // Flush any remaining batched audio before exit.
             emitter.flush(&tsfn);
             println!("[SystemAudioCapture] DSP thread stopped.");
+            if stop_signal.load(Ordering::Relaxed) {
+                capture_log::record(format!(
+                    "[SystemAudioCapture] {}: stopped after {} ms of capture ({} frames sent)",
+                    tag,
+                    capture_started.elapsed().as_millis(),
+                    frames_sent
+                ));
+            }
             // stream is dropped here → SpeakerStream::Drop calls stop_with_ch
-        }));
+        });
 
         Ok(())
     }
@@ -491,8 +620,14 @@ impl SystemAudioCapture {
     #[napi]
     pub fn stop(&mut self) {
         self.stop_signal.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
+        let started = Instant::now();
+        if self.capture_thread.join() {
+            capture_log::record(format!(
+                "[SystemAudioCapture] {} stop: run {} joined in {} ms",
+                self.log_id,
+                self.runs,
+                started.elapsed().as_millis()
+            ));
         }
     }
 }
@@ -520,6 +655,8 @@ pub struct MicrophoneCapture {
     sample_rate: Arc<AtomicU32>,
     /// Shared atomic NATIVE hardware rate — diagnostics / HFP detection only.
     native_sample_rate: Arc<AtomicU32>,
+    /// Channels the device delivers (one is kept) — diagnostics only.
+    channel_count: Arc<AtomicU32>,
     /// Stores the requested device ID for recreation on restart.
     device_id: Option<String>,
     /// Holds the live CPAL stream. Recreated on each start().
@@ -551,6 +688,7 @@ impl MicrophoneCapture {
             capture_thread: None,
             sample_rate: Arc::new(AtomicU32::new(emitted_rate)),
             native_sample_rate: Arc::new(AtomicU32::new(native_rate)),
+            channel_count: Arc::new(AtomicU32::new(input.channels() as u32)),
             device_id,
             input: Some(input),
         })
@@ -568,6 +706,13 @@ impl MicrophoneCapture {
     #[napi]
     pub fn get_native_sample_rate(&self) -> u32 {
         self.native_sample_rate.load(Ordering::Acquire)
+    }
+
+    /// Channels the device delivers before one is kept (2-4 on many laptop
+    /// mic arrays) — diagnostics only; the emitted PCM is always mono.
+    #[napi]
+    pub fn get_channel_count(&self) -> u32 {
+        self.channel_count.load(Ordering::Acquire)
     }
 
     #[napi]
@@ -593,6 +738,7 @@ impl MicrophoneCapture {
                 Ok(i) => {
                     let rate = i.sample_rate();
                     self.native_sample_rate.store(rate, Ordering::Release);
+                    self.channel_count.store(i.channels() as u32, Ordering::Release);
                     let emitted = if rate == CANONICAL_STT_RATE { rate } else { CANONICAL_STT_RATE };
                     self.sample_rate.store(emitted, Ordering::Release);
                     self.input = Some(i);
@@ -617,6 +763,8 @@ impl MicrophoneCapture {
 
         let native_rate = input_ref.sample_rate();
         self.native_sample_rate.store(native_rate, Ordering::Release);
+        // The DSP thread publishes the rate it really emits (see below).
+        let sample_rate_shared = self.sample_rate.clone();
 
         let mut consumer = input_ref
             .take_consumer()
@@ -644,6 +792,13 @@ impl MicrophoneCapture {
                 }
             };
             let emitted_rate = if resampler.is_some() { CANONICAL_STT_RATE } else { native_rate };
+            // Declare what is really emitted, as SystemAudioCapture does. A
+            // failed resampler passed native-rate PCM while get_sample_rate()
+            // still said 16000: STT then heard 48 kHz audio as 16 kHz — three
+            // times slow — and ElevenLabs returned Cyrillic nonsense for
+            // English (measured 2026-11-03: "Ага." for an English sentence).
+            // Stored before the first chunk, so JS reads it on chunk one.
+            sample_rate_shared.store(emitted_rate, Ordering::Release);
 
             let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
                 native_sample_rate: emitted_rate,
@@ -841,4 +996,93 @@ pub fn screen_capture_displays_available() -> bool {
 #[napi]
 pub fn get_default_output_device_id() -> String {
     speaker::default_output_device_uid()
+}
+
+/// Name of the current default input device (cpal), the id get_input_devices
+/// uses for it. Empty string when there is none. JS polls it during a meeting
+/// that captures from the default mic, and reopens the mic when it changes:
+/// cpal binds a stream to the device it opened, so without this a new default
+/// (USB headset plugged in, mic changed in system settings) went unheard while
+/// the old one stayed open. Call only while the mic is already capturing: on
+/// macOS cpal::default_host() registers the process with the CoreAudio HAL.
+#[napi]
+pub fn get_default_input_device_id() -> String {
+    microphone::default_input_device_name()
+}
+
+/// macOS: the "System Audio Recording" grant the Core Audio tap needs:
+/// "granted", "denied", or "unknown" (not asked yet, or unreadable). Read
+/// through a private TCC call loaded at run time (see
+/// speaker/audio_capture_permission.rs); only ever used to explain silence,
+/// never to refuse capture. "unknown" on other platforms.
+#[napi]
+pub fn get_system_audio_recording_permission() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        speaker::audio_capture_permission::audio_capture_permission()
+            .as_str()
+            .to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "unknown".to_string()
+    }
+}
+
+#[napi(object)]
+pub struct OutputDevicePeak {
+    pub id: String,
+    pub peak: f64,
+}
+
+#[napi(object)]
+pub struct OutputRouteProbe {
+    /// Live output peak (0.0–1.0) of every active render endpoint.
+    pub peaks: Vec<OutputDevicePeak>,
+    /// eConsole default render endpoint.
+    pub default_id: String,
+    /// eCommunications default render endpoint — where Teams/Zoom/Discord play.
+    pub comms_id: String,
+}
+
+/// Runs the probe on a libuv worker: activating every endpoint's meter is a
+/// handful of COM calls that can stall while audiosrv reconfigures (a
+/// Bluetooth headset connecting), and main.ts polls it every second — on the
+/// Electron main thread that would freeze IPC and the overlay.
+pub struct OutputRouteProbeTask;
+
+impl napi::Task for OutputRouteProbeTask {
+    type Output = OutputRouteProbe;
+    type JsValue = OutputRouteProbe;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(OutputRouteProbe {
+                peaks: speaker::windows::output_device_peaks()
+                    .into_iter()
+                    .map(|(id, peak)| OutputDevicePeak { id, peak: peak as f64 })
+                    .collect(),
+                default_id: speaker::default_output_device_uid(),
+                comms_id: speaker::windows::default_communications_device_uid().unwrap_or_default(),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(OutputRouteProbe { peaks: Vec::new(), default_id: String::new(), comms_id: String::new() })
+        }
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// Windows: where audio is actually playing right now (see
+/// speaker::windows::output_device_peaks) plus both role defaults. Empty
+/// elsewhere — macOS has no per-device output meter, and JS treats an empty
+/// probe as "no evidence".
+#[napi]
+pub fn probe_output_routes() -> napi::bindgen_prelude::AsyncTask<OutputRouteProbeTask> {
+    napi::bindgen_prelude::AsyncTask::new(OutputRouteProbeTask)
 }

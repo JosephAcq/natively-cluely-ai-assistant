@@ -50,13 +50,14 @@ const SPEECH_PROVIDERS = {
   azure: { label: 'Azure Speech', key: 'hasAzureKey' },
   ibmwatson: { label: 'IBM Watson', key: 'hasIbmWatsonKey' },
   soniox: { label: 'Soniox', key: 'hasSonioxKey' },
+  qwen: { label: 'Qwen ASR', key: 'hasQwenAsrKey' },
   'local-whisper': { label: 'Local Models', onDevice: true },
 };
 
 /** Every credential that lets Active Model answer without anything else. */
 const AI_KEY_FLAGS = [
   'hasNativelyKey', 'hasGeminiKey', 'hasGroqKey', 'hasOpenaiKey', 'hasClaudeKey', 'hasDeepseekKey',
-  'hasNvidiaNimKey', 'hasOpenrouterKey', 'hasFluxionKey', 'hasAgentRouterKey',
+  'hasNvidiaNimKey', 'hasOpenrouterKey', 'hasFluxionKey', 'hasAgentRouterKey', 'hasOpencodeKey',
 ];
 
 /**

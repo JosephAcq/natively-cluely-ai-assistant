@@ -80,7 +80,7 @@ export interface RetrievalConfidence {
 }
 
 /** See ModeRetrievedContext.degradedReason. */
-export type RetrievalDegradedReason = 'embedding_unavailable' | 'local_lexical' | 'hybrid_threw';
+export type RetrievalDegradedReason = 'embedding_unavailable' | 'local_lexical' | 'hybrid_threw' | 'no_chunk_vectors';
 
 export interface ModeRetrievedContext {
     chunks: ModeRetrievedChunk[];
@@ -93,6 +93,9 @@ export interface ModeRetrievedContext {
      * and so reads FALSE when the query embed hard-failed mid-turn
      * (`hybrid_threw`) — the most common degraded case, and the one that was
      * invisible in the [V3] line. Absent = the semantic arm ran.
+     * 'no_chunk_vectors' (2026-11-13): an embedder was up but no chunk had a
+     * vector in the active space, so cosine scored nothing. Any reason here
+     * means `usedHybrid` is false.
      */
     degradedReason?: RetrievalDegradedReason;
     /**
@@ -159,6 +162,9 @@ const MODE_INDEX_EMBED_BATCH = Number(process.env.NATIVELY_MODE_INDEX_EMBED_BATC
  * space". See performHybridRetrieval for the crash this bounds.
  */
 export const QUERY_EPHEMERAL_EMBED_MAX = Number(process.env.NATIVELY_QUERY_EPHEMERAL_EMBED_MAX) || 24;
+
+/** Persisted chunk vectors kept in memory across questions (~8 KB each at 2048 dims: 10,000 ≈ 80 MB). */
+export const PERSISTED_VECTOR_CACHE_MAX = 10_000;
 
 /**
  * F22 — the LOCAL ONNX embedder needs a much smaller indexing batch.
@@ -547,6 +553,7 @@ export class ModeHybridRetriever {
      * Update the index state for a file after embedding its chunks
      */
     private updateIndexState(fileId: string, contentHash: string, chunkCount: number, status: ModeReferenceIndexStatus = 'ready', embeddingSpace: string | null = null, embeddedChunkCount: number = 0): void {
+        this.dropPersistedVectors(fileId);
         try {
             this.db.prepare(`
                 INSERT OR REPLACE INTO mode_reference_index_state (file_id, file_hash, indexed_at, chunk_count, status, embedding_space, embedded_chunk_count)
@@ -561,6 +568,7 @@ export class ModeHybridRetriever {
      * Remove index state for a deleted file
      */
     private removeIndexState(fileId: string): void {
+        this.dropPersistedVectors(fileId);
         try {
             this.db.prepare('DELETE FROM mode_reference_index_state WHERE file_id = ?').run(fileId);
         } catch (e) {
@@ -577,7 +585,12 @@ export class ModeHybridRetriever {
         // A space mismatch means the stored vectors are unusable with the
         // current provider — report as pending so the UI shows re-indexing.
         const activeSpace = this.embeddingPipeline.getActiveSpaceKey?.();
-        if (state.status === 'ready' && activeSpace && state.embeddingSpace !== activeSpace) {
+        // Unless a stand-in is only covering for the primary those vectors are
+        // in: they are kept, not re-indexed (isKeptForPrimary), so "pending"
+        // would be a badge that never resolves until the primary returns, and
+        // then flips back by itself.
+        if (state.status === 'ready' && activeSpace && state.embeddingSpace !== activeSpace
+            && !this.isKeptForPrimary(state, null, activeSpace)) {
             return { status: 'pending', chunkCount: state.chunkCount, embeddedChunkCount: 0 };
         }
         // A file whose tail never embedded is reported as pending for exactly the
@@ -590,6 +603,22 @@ export class ModeHybridRetriever {
             return { status: 'pending', chunkCount: state.chunkCount, embeddedChunkCount: state.embeddedChunkCount };
         }
         return { status: state.status, chunkCount: state.chunkCount, embeddedChunkCount: state.embeddedChunkCount };
+    }
+
+    /**
+     * Whether a file's vectors are held for the primary embedder while a
+     * stand-in covers for it: some are stored, in a space that is not the
+     * active one, for this content (when `contentHash` is given).
+     */
+    private isKeptForPrimary(
+        state: { fileHash: string; embeddingSpace: string | null; embeddedChunkCount: number } | null,
+        contentHash: string | null,
+        activeSpace: string | null | undefined,
+    ): boolean {
+        if (!state || !state.embeddingSpace || !activeSpace || state.embeddingSpace === activeSpace) return false;
+        if (state.embeddedChunkCount <= 0) return false;
+        if (contentHash !== null && state.fileHash !== contentHash) return false;
+        return this.embeddingPipeline.isRunningOnStandIn?.() === true;
     }
 
     /**
@@ -714,6 +743,14 @@ export class ModeHybridRetriever {
         if (state && state.status === 'ocr_required' && state.fileHash === contentHash) {
             return;
         }
+        // Never migrate a file INTO a stand-in's space (EmbeddingPipeline
+        // .isRunningOnStandIn). Vectors already in the primary's space stay where
+        // they are and are used again the moment it is back; re-indexing here
+        // deleted them, re-embedded at the stand-in's width, and reversed it all
+        // after the demotion. Files with nothing embedded yet still index now.
+        if (this.isKeptForPrimary(state, contentHash, activeSpace)) {
+            return;
+        }
 
         const chunks = this.chunkText(content);
         if (chunks.length === 0) return;
@@ -797,10 +834,23 @@ export class ModeHybridRetriever {
         // file that is still indexing.
         const previous = this.getIndexState(file.id);
         if (previous && previous.fileHash !== contentHash) {
-            try { this.db.prepare('DELETE FROM mode_reference_chunks WHERE file_id = ?').run(file.id); this.chunkCache.delete(file.id); }
+            try { this.db.prepare('DELETE FROM mode_reference_chunks WHERE file_id = ?').run(file.id); this.chunkCache.delete(file.id); this.dropPersistedVectors(file.id); }
             catch (e) { console.warn('[ModeHybridRetriever] could not clear a stale index before re-indexing:', e); }
         }
-        this.updateIndexState(file.id, contentHash, chunks.length, 'indexing', activeSpace, 0);
+        // Pick up where a stopped run left off. A rate limit mid-file keeps the
+        // embedded prefix (the partial branch below), and every retry used to
+        // embed the file again from chunk 0 — so it met the same rate limit at
+        // the same place, and 30 PDFs spent hours re-buying the same vectors.
+        // The same document uploaded to two modes is two file ids with one
+        // content hash. Each used to be embedded on its own, so the user paid
+        // twice for identical vectors. Seed this file from the copy that has the
+        // most of them; loadResumablePrefix then checks every reused row's text.
+        const ownPrefix = previous && previous.fileHash === contentHash && previous.embeddingSpace === activeSpace
+            && previous.chunkCount === chunks.length ? previous.embeddedChunkCount : 0;
+        const seeded = this.seedFromIdenticalFile(file.id, contentHash, activeSpace, chunks.length, ownPrefix);
+        const resumeState = seeded ? this.getIndexState(file.id) : previous;
+        const resumeVectors = this.loadResumablePrefix(file.id, resumeState, contentHash, activeSpace, chunks);
+        this.updateIndexState(file.id, contentHash, chunks.length, 'indexing', activeSpace, resumeVectors.length);
         try {
             // Large files (e.g. a 14k-row CSV → hundreds of chunks) can't be embedded
             // in ONE call: the pipeline wraps a single getEmbeddingsWithFallback in a
@@ -823,8 +873,10 @@ export class ModeHybridRetriever {
             const INDEX_BATCH = providerMax && providerMax > 0
                 ? Math.min(configuredBatch, providerMax)
                 : configuredBatch;
-            const plan = planEmbedBatches(chunks, INDEX_BATCH, MODE_INDEX_EMBED_BATCH_CHARS);
-            if (plan.length === 1) {
+            const resumeAt = resumeVectors.length;
+            if (resumeAt > 0) console.log(`[ModeHybridRetriever] ${file.fileName}: resuming at chunk ${resumeAt}/${chunks.length}`);
+            const plan = planEmbedBatches(chunks.slice(resumeAt), INDEX_BATCH, MODE_INDEX_EMBED_BATCH_CHARS);
+            if (plan.length === 1 && resumeAt === 0) {
                 const result = await this.embedSubBatchWithRetry(chunks, file.fileName);
                 const embeddings = result.embeddings;
                 const wrote = this.persistChunks(file.id, chunks, embeddings, result.space);
@@ -845,15 +897,37 @@ export class ModeHybridRetriever {
                 // the remaining chunks kept as lexical-only text), and mark the file
                 // 'ready' as long as a meaningful fraction embedded — a partially
                 // vectorized large CSV massively outperforms an all-lexical one.
-                const embeddedVectors: number[][] = [];
-                let embeddingSpace: string | null = null;
+                const embeddedVectors: number[][] = [...resumeVectors];
+                let embeddingSpace: string | null = resumeVectors.length > 0 ? activeSpace : null;
                 let failedOffset = -1;
                 for (const slice of plan) {
                     const start = embeddedVectors.length;
                     try {
                         const result = await this.embedSubBatchWithRetry(slice, file.fileName);
+                        // One file, one space. A sustained outage can promote the
+                        // fallback between two sub-batches; its vectors used to be
+                        // appended to the primary's and the whole file stored under
+                        // whichever space came last. Stop at the switch instead:
+                        // the prefix keeps its own space, the tail stays lexical,
+                        // and the resume above finishes it in the right space.
+                        if (embeddingSpace && result.space !== embeddingSpace) {
+                            failedOffset = start;
+                            console.warn(`[ModeHybridRetriever] ${file.fileName}: embedding space changed at offset ${start} (${embeddingSpace} → ${result.space}); keeping ${embeddedVectors.length} embedded + rest lexical.`);
+                            break;
+                        }
                         embeddedVectors.push(...result.embeddings);
                         embeddingSpace = result.space;
+                        // Checkpoint every sub-batch as it lands. The vectors used
+                        // to live only in this array until the file finished, so a
+                        // quit, crash or power loss mid-file threw away everything
+                        // already paid for, left the row at 'indexing' with the
+                        // count it started with, and the launch sweep bought the
+                        // whole prefix again (customer report 2026-11-30: the same
+                        // batches billed again after relaunches until the quota
+                        // ran out). loadResumablePrefix resumes from this count.
+                        if (this.checkpointSubBatch(file.id, chunks, start, result.embeddings, embeddingSpace)) {
+                            this.updateIndexState(file.id, contentHash, chunks.length, 'indexing', embeddingSpace, embeddedVectors.length);
+                        }
                         console.log(`[ModeHybridRetriever] ${file.fileName}: embedded ${embeddedVectors.length}/${chunks.length} chunks`);
                     } catch (batchErr) {
                         failedOffset = start;
@@ -904,10 +978,60 @@ export class ModeHybridRetriever {
             }
         } catch (e) {
             console.warn(`[ModeHybridRetriever] indexFile failed for ${file.fileName}:`, e instanceof Error ? e.message : e);
+            // Sub-batches checkpointed before the throw are paid for. Rewriting
+            // the file as lexical-only here deleted them, and the retry bought
+            // them again; keep them and record how many, so the retry resumes.
+            const kept = this.keepCheckpointOnFailure(file.id, contentHash, chunks);
+            if (kept > 0) {
+                emitIngestDebug('failed', 0, `${e instanceof Error ? e.message : String(e)} (kept ${kept} embedded chunks for the retry)`);
+                return;
+            }
             // Keep the chunk text for lexical retrieval; mark failed for retry.
             this.persistChunks(file.id, chunks, null, null);
             this.updateIndexState(file.id, contentHash, chunks.length, 'failed', null, 0);
             emitIngestDebug('failed', 0, e instanceof Error ? e.message : String(e));
+        }
+    }
+
+    /**
+     * The vectors a stopped run already stored for this file, in chunk order,
+     * when they can be reused as they are: same content hash, same space, a
+     * contiguous prefix from chunk 0 whose text still matches the chunker's
+     * output. Anything else returns [] and the file is embedded from the start.
+     */
+    private loadResumablePrefix(
+        fileId: string,
+        state: ModeReferenceIndexState | null,
+        contentHash: string,
+        activeSpace: string | null,
+        chunks: string[],
+    ): number[][] {
+        if (!state || !activeSpace) return [];
+        if (state.fileHash !== contentHash || state.embeddingSpace !== activeSpace) return [];
+        if (state.chunkCount !== chunks.length) return [];
+        const want = state.embeddedChunkCount;
+        // A COMPLETE prefix is reusable too: a run whose vectors all landed but
+        // whose final write threw, or a file seeded from an identical copy. The
+        // batch loop then has nothing to embed and goes straight to the write.
+        if (want <= 0 || want > chunks.length) return [];
+        try {
+            const rows = this.db.prepare(`
+                SELECT chunk_index, text, embedding FROM mode_reference_chunks
+                WHERE file_id = ? AND embedding IS NOT NULL AND embedding_space = ?
+                ORDER BY chunk_index LIMIT ?
+            `).all(fileId, activeSpace, want) as Array<{ chunk_index: number; text: string; embedding: Buffer }>;
+            if (rows.length !== want) return [];
+            const out: number[][] = [];
+            for (let i = 0; i < rows.length; i++) {
+                const row = rows[i];
+                if (row.chunk_index !== i || row.text !== chunks[i]) return [];
+                const buf = row.embedding;
+                out.push(Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4)));
+            }
+            return out;
+        } catch (e) {
+            console.warn('[ModeHybridRetriever] could not read the stored prefix; embedding from the start:', e);
+            return [];
         }
     }
 
@@ -925,6 +1049,7 @@ export class ModeHybridRetriever {
      * The caller must not record success it did not get.
      */
     private persistChunks(fileId: string, chunks: string[], embeddings: number[][] | null, space: string | null): boolean {
+        this.dropPersistedVectors(fileId);
         try {
             const del = this.db.prepare('DELETE FROM mode_reference_chunks WHERE file_id = ?');
             const ins = this.db.prepare(`
@@ -945,6 +1070,110 @@ export class ModeHybridRetriever {
         } catch (e) {
             console.warn('[ModeHybridRetriever] persistChunks failed:', e);
             return false;
+        }
+    }
+
+    /**
+     * Write one embedded sub-batch (chunks `start` .. `start + vectors.length - 1`)
+     * while the file is still indexing, so a run that dies part-way keeps what it
+     * paid for. Touches only those rows: rewriting the whole file per batch would
+     * be quadratic on a file of thousands of chunks. The final persistChunks
+     * still rewrites every row once the file ends.
+     *
+     * Returns whether the rows landed; on false the caller leaves the checkpoint
+     * count where it was, so a resume never trusts vectors that are not there
+     * (loadResumablePrefix also re-reads and checks every row it reuses).
+     */
+    private checkpointSubBatch(fileId: string, chunks: string[], start: number, vectors: number[][], space: string | null): boolean {
+        if (!space || vectors.length === 0) return false;
+        try {
+            const upsert = this.db.prepare(`
+                INSERT INTO mode_reference_chunks (file_id, chunk_index, text, embedding, embedding_space, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_id, chunk_index) DO UPDATE SET
+                    text = excluded.text, embedding = excluded.embedding,
+                    embedding_space = excluded.embedding_space, created_at = excluded.created_at
+            `);
+            const txn = this.db.transaction(() => {
+                const now = Date.now();
+                for (let k = 0; k < vectors.length; k++) {
+                    const i = start + k;
+                    upsert.run(fileId, i, chunks[i], Buffer.from(new Float32Array(vectors[k]).buffer), space, now);
+                }
+            });
+            txn();
+            this.dropPersistedVectors(fileId);
+            return true;
+        } catch (e) {
+            console.warn('[ModeHybridRetriever] checkpointSubBatch failed (the file still completes; only crash-resume is lost):', e);
+            return false;
+        }
+    }
+
+    /**
+     * Copy the embedded prefix of another file with the SAME content hash, space
+     * and chunk count into this one, when it has more than this file already
+     * has. Returns whether anything was copied (the state row then reads
+     * 'indexing' with the copied count). Local rows only: no network, no cost.
+     */
+    private seedFromIdenticalFile(fileId: string, contentHash: string, activeSpace: string | null, chunkCount: number, ownPrefix: number): boolean {
+        if (!activeSpace || chunkCount <= 0) return false;
+        try {
+            const donor = this.db.prepare(`
+                SELECT file_id, embedded_chunk_count AS n FROM mode_reference_index_state
+                WHERE file_hash = ? AND embedding_space = ? AND chunk_count = ? AND file_id != ? AND embedded_chunk_count > ?
+                ORDER BY embedded_chunk_count DESC LIMIT 1
+            `).get(contentHash, activeSpace, chunkCount, fileId, ownPrefix) as { file_id: string; n: number } | undefined;
+            if (!donor) return false;
+            const txn = this.db.transaction(() => {
+                this.db.prepare(`
+                    INSERT INTO mode_reference_chunks (file_id, chunk_index, text, embedding, embedding_space, created_at)
+                    SELECT ?, chunk_index, text, embedding, embedding_space, ? FROM mode_reference_chunks
+                    WHERE file_id = ? AND embedding IS NOT NULL AND embedding_space = ? AND chunk_index < ?
+                    ON CONFLICT(file_id, chunk_index) DO UPDATE SET
+                        text = excluded.text, embedding = excluded.embedding,
+                        embedding_space = excluded.embedding_space, created_at = excluded.created_at
+                `).run(fileId, Date.now(), donor.file_id, activeSpace, donor.n);
+            });
+            txn();
+            this.dropPersistedVectors(fileId);
+            this.updateIndexState(fileId, contentHash, chunkCount, 'indexing', activeSpace, donor.n);
+            console.log(`[ModeHybridRetriever] ${fileId}: reusing ${donor.n}/${chunkCount} vectors from identical file ${donor.file_id}`);
+            return true;
+        } catch (e) {
+            console.warn('[ModeHybridRetriever] seedFromIdenticalFile failed; embedding this copy on its own:', e);
+            return false;
+        }
+    }
+
+    /**
+     * After an error escaped the batch loop: keep the sub-batches already
+     * checkpointed for this content, give every other chunk a lexical row, and
+     * mark the file 'failed' WITH its embedded count so the retry resumes.
+     * Returns how many embedded chunks were kept (0 = nothing usable; the caller
+     * then falls back to the all-lexical write).
+     */
+    private keepCheckpointOnFailure(fileId: string, contentHash: string, chunks: string[]): number {
+        try {
+            const state = this.getIndexState(fileId);
+            if (!state || !state.embeddingSpace) return 0;
+            const kept = this.loadResumablePrefix(fileId, state, contentHash, state.embeddingSpace, chunks).length;
+            if (kept === 0) return 0;
+            const ins = this.db.prepare(`
+                INSERT OR IGNORE INTO mode_reference_chunks (file_id, chunk_index, text, embedding, embedding_space, created_at)
+                VALUES (?, ?, ?, NULL, NULL, ?)
+            `);
+            const txn = this.db.transaction(() => {
+                const now = Date.now();
+                for (let i = kept; i < chunks.length; i++) ins.run(fileId, i, chunks[i], now);
+            });
+            txn();
+            this.dropPersistedVectors(fileId);
+            this.updateIndexState(fileId, contentHash, chunks.length, 'failed', state.embeddingSpace, kept);
+            return kept;
+        } catch (e) {
+            console.warn('[ModeHybridRetriever] keepCheckpointOnFailure failed; falling back to lexical-only:', e);
+            return 0;
         }
     }
 
@@ -999,6 +1228,7 @@ export class ModeHybridRetriever {
     }
 
     public removeFileIndex(fileId: string): void {
+        this.dropPersistedVectors(fileId);
         try {
             this.db.prepare('DELETE FROM mode_reference_chunks WHERE file_id = ?').run(fileId);
         } catch (e) {
@@ -1014,19 +1244,60 @@ export class ModeHybridRetriever {
      * — a space mismatch is treated as un-indexed (degrade to lexical), never
      * compared cross-space.
      */
-    private loadPersistedEmbeddings(fileIds: string[], space: string): Map<string, number[]> {
-        const out = new Map<string, number[]>();
+    /**
+     * Persisted vectors held in memory between questions (autopilot 2026-11-27). Reading every chunk vector back from
+     * SQLite and copying it into a JS array on EVERY question made retrieval over a ~500k-token reference file cost
+     * ~0.7 s before the model call (dispatch p50 739 ms against 16 ms for a 10k file, 60 questions each). Keyed by file
+     * id and stamped with that file's index-state row; every write to either table drops the entry (see
+     * dropPersistedVectors), and a stamp mismatch re-reads, so a stale vector is never served. Bounded by
+     * PERSISTED_VECTOR_CACHE_MAX vectors, oldest file first. Pure JS memory: same on macOS and Windows.
+     */
+    private persistedVecCache = new Map<string, { space: string; stamp: string; vecs: Map<number, Float32Array> }>();
+
+    private dropPersistedVectors(fileId?: string): void {
+        if (fileId === undefined) this.persistedVecCache.clear();
+        else this.persistedVecCache.delete(fileId);
+    }
+
+    private persistedVectorStamp(fileId: string): string | null {
+        const st = this.getIndexState(fileId);
+        return st ? `${st.fileHash}|${st.indexedAt}|${st.chunkCount}|${st.embeddedChunkCount}|${st.status}|${st.embeddingSpace ?? ''}` : null;
+    }
+
+    private loadPersistedEmbeddings(fileIds: string[], space: string): Map<string, ArrayLike<number>> {
+        const out = new Map<string, ArrayLike<number>>();
         if (fileIds.length === 0) return out;
         try {
-            const placeholders = fileIds.map(() => '?').join(',');
-            const rows = this.db.prepare(`
-                SELECT file_id, chunk_index, embedding FROM mode_reference_chunks
-                WHERE file_id IN (${placeholders}) AND embedding IS NOT NULL AND embedding_space = ?
-            `).all(...fileIds, space) as any[];
-            for (const row of rows) {
-                const buf: Buffer = row.embedding;
-                const vec = Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4));
-                out.set(`${row.file_id}:${row.chunk_index}`, vec);
+            for (const fileId of fileIds) {
+                const stamp = this.persistedVectorStamp(fileId);
+                let entry = stamp !== null ? this.persistedVecCache.get(fileId) : undefined;
+                // Least recently used: a hit moves to the end, so two files that both fit are not evicted in turn.
+                if (entry && entry.space === space && entry.stamp === stamp) { this.persistedVecCache.delete(fileId); this.persistedVecCache.set(fileId, entry); }
+                if (!entry || entry.space !== space || entry.stamp !== stamp) {
+                    const rows = this.db.prepare(`
+                        SELECT chunk_index, embedding FROM mode_reference_chunks
+                        WHERE file_id = ? AND embedding IS NOT NULL AND embedding_space = ?
+                    `).all(fileId, space) as any[];
+                    const vecs = new Map<number, Float32Array>();
+                    for (const row of rows) {
+                        const buf: Buffer = row.embedding;
+                        // A copy, not a view: the row's Buffer is not ours to keep.
+                        vecs.set(row.chunk_index, new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)));
+                    }
+                    entry = { space, stamp: stamp ?? '', vecs };
+                    if (stamp !== null) {
+                        this.persistedVecCache.delete(fileId);
+                        this.persistedVecCache.set(fileId, entry);
+                        let total = 0;
+                        for (const e of this.persistedVecCache.values()) total += e.vecs.size;
+                        for (const [id, e] of this.persistedVecCache) {
+                            if (total <= PERSISTED_VECTOR_CACHE_MAX || id === fileId) break;
+                            total -= e.vecs.size;
+                            this.persistedVecCache.delete(id);
+                        }
+                    }
+                }
+                for (const [i, v] of entry.vecs) out.set(`${fileId}:${i}`, v);
             }
         } catch (e) {
             console.warn('[ModeHybridRetriever] loadPersistedEmbeddings failed:', e);
@@ -1039,6 +1310,8 @@ export class ModeHybridRetriever {
      */
     private getModeFileChunks(files: ModeReferenceFile[]): ChunkCandidate[] {
         const candidates: ChunkCandidate[] = [];
+        const metaIds: string[] = [];
+        const metaArrays: string[][] = [];
 
         for (const file of files) {
             if (!file.content.trim()) continue;
@@ -1056,6 +1329,8 @@ export class ModeHybridRetriever {
                 chunks = this.chunkText(content);
                 this.chunkCache.set(file.id, { hash: contentHash, chunks });
             }
+            metaIds.push(file.id);
+            metaArrays.push(chunks);
 
             for (let i = 0; i < chunks.length; i++) {
                 candidates.push({
@@ -1069,6 +1344,7 @@ export class ModeHybridRetriever {
             }
         }
 
+        this.fullPoolMeta.set(candidates, { ids: metaIds, arrays: metaArrays });
         return candidates;
     }
 
@@ -1148,12 +1424,29 @@ export class ModeHybridRetriever {
 
     private lexicalStatsFor(pool: ChunkCandidate[]): { stats: LexicalStats | null; index: Map<string, number> } {
         if (this.lexicalStatsCache?.pool === pool) return this.lexicalStatsCache;
+        // ACROSS QUESTIONS (autopilot 2026-11-27): getModeFileChunks() returns a new array every retrieve(), so the
+        // identity check above never held from one question to the next and a ~500k-token file rebuilt its idf table
+        // (~150 ms) on every question. A FULL pool built from the same per-file chunk arrays (chunkCache, stable while
+        // the content is unchanged), in the same order, has the same texts at the same positions: reuse its stats.
+        // Optional: a caller that borrows this method with its own `this` (LexicalFloorScaleF23) has no pool meta.
+        const meta = this.fullPoolMeta?.get(pool);
+        const prev = this.lexicalStatsByChunks;
+        if (meta && prev && prev.ids.length === meta.ids.length
+            && prev.ids.every((id, i) => id === meta.ids[i] && prev.arrays[i] === meta.arrays[i])) {
+            this.lexicalStatsCache = { pool, stats: prev.stats, index: prev.index };
+            return this.lexicalStatsCache;
+        }
         const stats = buildLexicalStats(pool.map((c) => c.text));
         const index = new Map<string, number>();
         pool.forEach((c, i) => index.set(`${c.sourceId}:${c.chunkIndex}`, i));
         this.lexicalStatsCache = { pool, stats, index };
+        if (meta) this.lexicalStatsByChunks = { ids: meta.ids, arrays: meta.arrays, stats, index };
         return this.lexicalStatsCache;
     }
+
+    /** Which per-file chunk arrays a full pool from getModeFileChunks() was built from, in order. */
+    private fullPoolMeta = new WeakMap<ChunkCandidate[], { ids: string[]; arrays: string[][] }>();
+    private lexicalStatsByChunks: { ids: string[]; arrays: string[][]; stats: LexicalStats | null; index: Map<string, number> } | null = null;
 
     private idfQueryWords = new WeakMap<Set<string>, Set<string>>();
 
@@ -1263,7 +1556,7 @@ export class ModeHybridRetriever {
     /**
      * Compute cosine similarity between query embedding and chunk embedding
      */
-    private computeVectorScore(queryEmbedding: number[], chunkEmbedding: number[]): number {
+    private computeVectorScore(queryEmbedding: ArrayLike<number>, chunkEmbedding: ArrayLike<number>): number {
         if (queryEmbedding.length !== chunkEmbedding.length) return 0;
 
         let dotProduct = 0;
@@ -1326,14 +1619,16 @@ export class ModeHybridRetriever {
         // (2026-09-19, owner's decision): only an EXPLICIT "no meeting" lifts it.
         if (meetingActive === false) return false;
         if (keylessManualRetrievalForcedLexical()) return true;
-        // IN A MEETING (2026-10-04, owner's pick "smart search for typed too"): a
-        // TYPED question queries the vectors. A heard turn keeps the keyword
-        // search it has had since July — with it the confidence gate reads
-        // "low" and the bundled rerank is awaited, which the owner decided on
-        // 2026-10-03 to keep as it is. Lifting the rule for every turn (the
-        // first version of this change) gave heard turns vector scores, the
-        // gate stopped firing, and the rerank stopped running on them.
-        return surface !== 'manual';
+        // IN A MEETING every turn queries the vectors (owner decision
+        // 2026-11-14, F-ACC-06): typed questions since 2026-10-04, heard turns
+        // now too, so a heard paraphrase ("how long do we keep raw data?")
+        // finds "retention window: 14 days". Accepted cost: with vector
+        // scores the confidence gate reads "low" less often, so the bundled
+        // rerank (~0.5 s) runs on fewer heard turns, and the local model
+        // embeds each heard question. NATIVELY_KEYLESS_LEXICAL_MANUAL_RETRIEVAL=1
+        // still forces keyword-only search for every turn.
+        void surface;
+        return false;
     }
 
     /**
@@ -1746,8 +2041,19 @@ export class ModeHybridRetriever {
         if (this.isEmbeddingAvailable() && !usingLexicalForLocalManualQuery) {
             try {
                 markH4HybridStage('perform_hybrid_enter', { candidateCount: allCandidates.length });
-                candidates = await this.performHybridRetrieval(allCandidates, queryWords, queryText, adaptiveThreshold, files, queryEmbedRetryBudgetMs);
+                const vectorStats = { scored: 0, withVector: 0 };
+                candidates = await this.performHybridRetrieval(allCandidates, queryWords, queryText, adaptiveThreshold, files, queryEmbedRetryBudgetMs, vectorStats);
                 markH4HybridStage('perform_hybrid_exit', { candidateCount: candidates.length });
+                // NO CHUNK HAD A VECTOR (F-ACC-06, 2026-11-13). An embedder is up
+                // but none of this corpus is indexed in the active space yet, and
+                // more chunks are missing than the hot path may embed
+                // (QUERY_EPHEMERAL_EMBED_MAX): every chunk scored lexically while
+                // the turn reported itself as hybrid. Same chunks, same order —
+                // only the report and this log line change.
+                if (vectorStats.scored > 0 && vectorStats.withVector === 0) {
+                    degradedReason = 'no_chunk_vectors';
+                    console.warn(`[ModeHybridRetriever] no chunk of ${vectorStats.scored} has a vector in the active space yet; this turn is lexical-only (cosine contributed nothing), vectors are being built in the background`);
+                }
                 // EMPTY-HYBRID FLOOR (2026-09-07, always answer). A paraphrased live
                 // question ("did we get paged or did a customer tell us") against a
                 // two-chunk mode scored every chunk under MIN_COMBINED_SCORE and the
@@ -1801,9 +2107,10 @@ export class ModeHybridRetriever {
         } else {
             degradedReason = usingLexicalForLocalManualQuery ? 'local_lexical' : 'embedding_unavailable';
             if (usingLexicalForLocalManualQuery) {
-                console.warn('[ModeHybridRetriever] Local ONNX provider active for manual query; using lexical fallback');
+                // Only with NATIVELY_KEYLESS_LEXICAL_MANUAL_RETRIEVAL=1 since 2026-11-14.
+                console.warn('[ModeHybridRetriever] Local ONNX provider in a meeting with NATIVELY_KEYLESS_LEXICAL_MANUAL_RETRIEVAL=1: this turn is lexical-only (no query embed, cosine not used)');
             } else {
-                console.warn('[ModeHybridRetriever] Embedding provider unavailable, using lexical fallback');
+                console.warn('[ModeHybridRetriever] Embedding provider unavailable, using lexical fallback (no embeddings: this turn is lexical-only, not hybrid)');
             }
             this.emitFallbackTelemetry({
                 reason: 'embedding_unavailable',
@@ -2175,7 +2482,8 @@ export class ModeHybridRetriever {
                 })),
                 formattedContext: finalContext,
                 usedFallback,
-                usedHybrid: !usedFallback,
+                // A degraded turn is lexical whatever the provider is (F-ACC-06).
+                usedHybrid: !usedFallback && !degradedReason,
                 ...(degradedReason ? { degradedReason } : {}),
                 ...(confidence ? { confidence } : {})
             };
@@ -2197,7 +2505,10 @@ export class ModeHybridRetriever {
             })),
             formattedContext,
             usedFallback,
-            usedHybrid: this.isEmbeddingAvailable(),
+            // Was `isEmbeddingAvailable()`: a heard local-embedder turn, a query
+            // embed that threw, or a corpus with no vectors yet all reported
+            // "hybrid" while scoring lexically (F-ACC-06, 2026-11-13).
+            usedHybrid: !usedFallback && !degradedReason,
             ...(degradedReason ? { degradedReason } : {}),
             ...(confidence ? { confidence } : {})
         };
@@ -2463,12 +2774,20 @@ export class ModeHybridRetriever {
         minScore: number = MIN_COMBINED_SCORE,
         files: ModeReferenceFile[] = [],
         queryEmbedRetryBudgetMs?: number,
+        /** Filled in: how many chunks were scored, and how many had a vector to compare (F-ACC-06). */
+        vectorStats?: { scored: number; withVector: number },
     ): Promise<ChunkCandidate[]> {
         // Embed query — the ONLY embedding round-trip on the hot path (PI v3,
         // W3). Chunk vectors are persisted at UPLOAD time (indexFile) and
         // loaded from SQLite below; the per-question cost is one query embed
         // + a cosine loop, instead of the old re-embed-every-chunk JIT path
         // that burned the latency budget on every turn.
+        // Sub-stage timings for the E2E stage trace (same switches as markH4HybridStage in retrieve()).
+        const h4 = process.env.NATIVELY_E2E === '1' && process.env.NATIVELY_H4_STAGE_TRACE === '1';
+        const h4t0 = Date.now();
+        const h4mark = (stage: string, details: Record<string, unknown> = {}) => {
+            if (h4) console.log('[TRACE:H4-HYBRID-INNER]', JSON.stringify({ stage, atMs: Date.now() - h4t0, ...details }));
+        };
         let queryEmbedding: number[];
         try {
             queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(
@@ -2483,6 +2802,7 @@ export class ModeHybridRetriever {
             throw new Error('Query embedding failed: ' + error + healthNote);
         }
 
+        h4mark('query_embedded');
         const activeSpace = this.embeddingPipeline.getActiveSpaceKey?.() ?? null;
         const fileIds = [...new Set(candidates.map(c => c.sourceId))];
         // Space identity gate: vectors are only comparable within the same
@@ -2520,13 +2840,14 @@ export class ModeHybridRetriever {
             console.warn(`[ModeHybridRetriever] ${staleFileIds.size} file(s) were indexed under an older chunker/content hash — ignoring their stored vectors this turn and re-indexing in the background`);
         }
         const freshFileIds = fileIds.filter((id) => !staleFileIds.has(id));
-        const persisted = activeSpace && freshFileIds.length ? this.loadPersistedEmbeddings(freshFileIds, activeSpace) : new Map<string, number[]>();
+        const persisted = activeSpace && freshFileIds.length ? this.loadPersistedEmbeddings(freshFileIds, activeSpace) : new Map<string, ArrayLike<number>>();
 
         // Chunks WITHOUT a usable persisted vector (cold DB, brand-new upload,
         // provider/space change) keep the pre-W3 behavior: batch-embed them
         // ephemerally for THIS query so semantic matching never regresses.
         // Once upload-time indexing lands (kicked below), this list is empty
         // and the hot path is one query embed + a cosine loop.
+        h4mark('vectors_loaded', { persisted: persisted.size });
         const missing = candidates.filter(c => !persisted.has(`${c.sourceId}:${c.chunkIndex}`));
         diagLog('HYBRID performHybrid vectors', { activeSpace, totalCandidates: candidates.length, persistedHits: persisted.size, missingCount: missing.length });
         const ephemeral = new Map<string, number[]>();
@@ -2620,7 +2941,9 @@ export class ModeHybridRetriever {
         // embed failure) — their score is lexical-only and must be judged on
         // the lexical scale (F23), not against the combined floor.
         const vectorless = new Set<string>();
+        h4mark('ephemeral_done');
         const lexical = this.lexicalScores(candidates, queryWords);
+        h4mark('lexical_scored');
         for (let ci = 0; ci < candidates.length; ci++) {
             const candidate = candidates[ci];
             const key = `${candidate.sourceId}:${candidate.chunkIndex}`;
@@ -2630,6 +2953,11 @@ export class ModeHybridRetriever {
             if (!vec) vectorless.add(key);
             const vectorScore = vec ? this.computeVectorScore(queryEmbedding, vec) : 0;
             scored.push({ ...candidate, ftsScore, vectorScore, ...(anchorScore > 0 ? { anchorScore } : {}) });
+        }
+        h4mark('cosine_scored');
+        if (vectorStats) {
+            vectorStats.scored = candidates.length;
+            vectorStats.withVector = candidates.length - vectorless.size;
         }
 
         // Filter by minimum combined score (adaptive — see retrieve()).
@@ -2890,9 +3218,17 @@ export class ModeHybridRetriever {
                 if (list) list.push(c);
                 else byFile.set(c.sourceId, [c]);
             }
+            // When every file's floor fits, all of it is reserved, as before.
+            // When it cannot (2026-10-29: a mode with 30 PDFs, 12 slots), the
+            // floor used to fill all 12 with one chunk from each of 12 files, so
+            // the file the question was about got one chunk and eleven barely
+            // related files got the rest. Now half the slots are reserved, for
+            // the files that rank best (byFile is in best-chunk order), and the
+            // other half go by score.
+            const reserved = byFile.size * PER_FILE_FLOOR <= topK ? topK : Math.ceil(topK / 2);
             for (let round = 0; round < PER_FILE_FLOOR; round++) {
                 for (const list of byFile.values()) {
-                    if (selected.length >= topK) break;
+                    if (selected.length >= reserved) break;
                     const c = list[round];
                     if (c) tryAdd(c);
                 }

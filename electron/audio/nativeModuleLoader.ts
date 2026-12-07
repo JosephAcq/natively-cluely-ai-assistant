@@ -1,3 +1,4 @@
+import os from 'os';
 import path from 'path';
 
 export interface AudioDeviceInfo {
@@ -19,6 +20,10 @@ export interface NativeModule {
   // existing shipped binaries don't have it — main.ts checks `typeof` before
   // calling. Requires a binary rebuild (cargo build --release).
   getDefaultOutputDeviceId?: () => string;
+  // Same contract for the default microphone (cpal device name).
+  getDefaultInputDeviceId?: () => string;
+  // macOS System Audio Recording grant: "granted" | "denied" | "unknown".
+  getSystemAudioRecordingPermission?: () => string;
   // macOS-only: apply NSPanel-nonactivating + becomesKeyOnlyIfNeeded +
   // hidesOnDeactivate=NO + the right collectionBehavior on the overlay
   // window so clicks/keystrokes don't activate Natively (foreground app
@@ -46,6 +51,25 @@ export interface NativeModule {
   // can't say. Optional: a binary without them means no native signals.
   getMicUsers?: () => Array<{ pid?: number; bundleId?: string; path?: string }> | null;
   getVisibleWindows?: () => Array<{ pid: number; owner: string; title: string; path?: string }> | null;
+  // Undetectable while presenting (native-module/src/display_mirror.rs, #630):
+  // whether the screen is mirrored to a projector or another display. macOS
+  // CGDisplayIsInMirrorSet, Windows QueryDisplayConfig clone paths. Optional:
+  // a binary without it means the windows are never hidden for a mirror.
+  getDisplayMirrorState?: () => { mirrored: boolean; wireless: boolean; mirroredDisplays: number };
+  // Who speaks in a desktop call (native-module/src/call_tree.rs): the app's
+  // windows as flattened accessibility trees, read on a worker thread. macOS
+  // AX (needs Accessibility; `trusted: false` without it, never a prompt),
+  // Windows UI Automation. Null for a pid that is not a running app or on
+  // another OS. Optional: a binary without it means no desktop call names.
+  readCallTree?: (
+    pid: number,
+    options?: { maxNodes?: number; maxDepth?: number; budgetMs?: number; maxWindows?: number } | null,
+  ) => Promise<{
+    trusted: boolean;
+    truncated: boolean;
+    elapsedMs: number;
+    windows: Array<{ title: string; nodes: Array<{ depth: number; role: string; name: string; description: string; value: string; id: string }> }>;
+  } | null>;
   // Stealth keyboard interception. macOS: CGEventTap. Windows:
   // WH_KEYBOARD_LL low-level hook (native-module/src/keyboard_hook_windows.rs)
   // exposing this IDENTICAL surface. Engaged by StealthKeyboardManager; the
@@ -203,6 +227,17 @@ function getNativeBinaryName(): string {
     return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
 }
 
+/**
+ * One line per candidate for the always-on failure log: the first line of the
+ * error (dlopen's reason; Node appends a multi-line "Require stack"), with the
+ * home directory shown as ~ so a shared log does not carry the user's name.
+ */
+export function describeLoadFailure(filePath: string, message: string, home: string = os.homedir()): string {
+    const firstLine = String(message).split('\n')[0].trim();
+    const redact = (text: string) => (home ? text.split(home).join('~') : text);
+    return `${redact(filePath)}: ${redact(firstLine)}`;
+}
+
 // undefined = not yet attempted, null = attempted but failed, object = loaded
 let cached: NativeModule | null | undefined = undefined;
 
@@ -278,6 +313,7 @@ export function loadNativeModule(): NativeModule | null {
         ? [devPath, devFallbackPath, ...(packagedPath ? [packagedPath] : [])]
         : [...(packagedPath ? [packagedPath] : []), devPath, devFallbackPath];
 
+    const failures: string[] = [];
     for (const filePath of candidates) {
         try {
             const mod = require(filePath);
@@ -293,13 +329,22 @@ export function loadNativeModule(): NativeModule | null {
             // "failed to load from all paths" error below still fires loudly
             // if every candidate fails.
             const msg = err instanceof Error ? err.message : String(err);
+            failures.push(describeLoadFailure(filePath, msg));
             if (verboseLogging) {
                 console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
             }
         }
     }
 
-    console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+    // Every reason, always: the packaged path's dlopen error ("Symbol not found",
+    // "The specified module could not be found", a wrong architecture) is the
+    // only clue to why a user has no microphone and no system audio at all, and
+    // without verboseLogging it used to be dropped.
+    console.error(
+        `[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths ` +
+        `(${process.platform} ${process.arch}, ${process.getSystemVersion?.() ?? 'unknown OS version'}):\n  ` +
+        failures.join('\n  ')
+    );
     cached = null;
     return null;
 }

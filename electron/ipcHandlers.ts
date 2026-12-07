@@ -1,21 +1,37 @@
 // ipcHandlers.ts
 
 import * as crypto from 'crypto';
+import { prewarmPreparedJpeg } from './services/screen/preparedJpeg';
 import { repairCapReached, endsInsideFence } from './llm/repairCap';
 import { AntigravityService, initializeAntigravityLifecycle } from './services/AntigravityService';
 import { buildEmbeddingConfig } from './rag/embeddingConfigIdentity';
-import { app, BrowserWindow, dialog, desktopCapturer, ipcMain, nativeImage, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, desktopCapturer, ipcMain, nativeImage, safeStorage, screen, shell, systemPreferences } from 'electron';
+import { startChatWebSearch } from './services/webSearch/chatWebSearch';
 import { setOpenAtLogin, getOpenAtLogin } from './utils/windowsTaskbarPolicy';
+import { normalizeMeetingSurface } from './utils/meetingSurface';
+import { isDeletableScreenshotPath } from './utils/screenshotPathPolicy';
+import { openInNotepadBlockReason, resumeBlockReason } from './services/meeting/meetingResume';
 import { micSettingsUri } from '../src/lib/micPermissionPolicy.mjs';
 import { resolveMacScreenStatus } from '../src/lib/permissionAttentionPolicy.mjs';
+import { applyPermissionsCardEvent, normalizePermissionsCardRecord } from '../src/lib/permissionsCardPolicy.mjs';
+import { guideFactsFromSources } from '../src/lib/onboarding/firstRunGuide.mjs';
+import { configureGuideStore, dispatchGuideFromWindow, getGuideState, guideScreenshotTaken, guideStopLockedMs, guideSurfaceSet } from './services/firstRunGuideStore';
+import { DEMO_VIDEO_URL, demoFilmOpenOptions } from '../src/lib/demoVideoUrl';
 import { hasOwnAiKey, resolveExpiredTrial } from '../src/lib/trialPolicy.mjs';
 import { CARDS, OUTCOMES } from '../src/lib/cards/cardPolicy.mjs';
 import { TRIAL_CAMPAIGN, TRIAL_PROMO_ID, runTrialCampaignReset } from '../src/lib/trialCampaign.mjs';
+import { autoTrialFollowUp, runAutoTrial, shouldAutoStartTrial } from '../src/lib/trial/autoTrial.mjs';
+import { shouldEndTrialForUsedAllowance, isTrialAllowanceLow } from '../src/lib/trial/trialAllowance.mjs';
+import { onNativelyPlanLimit } from './llm/nativelyPlanLimitEvents';
 import { stripGistTrailer } from '../src/lib/displayMarkup';
 import { CardLedger } from './services/cards/CardLedger';
 import { funnelTelemetry } from './services/FunnelTelemetry';
 import { checkFunnelProps, SURFACES as FUNNEL_SURFACES } from '../src/lib/funnel/funnelCatalog.mjs';
 import { mapTrialStartResult, resolveEntitlement, resolveMeetingAi, trialCardActionForChoice, usesLocalModel } from '../src/lib/funnel/funnelState.mjs';
+import { loadNativeModule } from './audio/nativeModuleLoader';
+import { classifyAnswerPress } from '../src/lib/funnel/answerPress.mjs';
+/** Where a trial's hardware id came from when LicenseManager's native module gave none (funnel trial_start_result.hwid_from). */
+type TrialHwidFrom = 'native_reload' | 'ioreg' | 'registry' | 'machine_id_file' | 'none';
 import { nativePromptsBlocked, UNDETECTABLE_REFUSAL_ERROR, UNDETECTABLE_REFUSAL_MESSAGES } from './services/stealthPromptGate';
 import { TEXT_PLACEHOLDER_RE } from './utils/curlPlaceholderPolicy';
 import { routeOverlayUiAction } from './utils/overlayUiActionRouter';
@@ -32,7 +48,8 @@ import { PHONE_THUMB_MAX_CHARS, PhoneMirrorService } from './services/PhoneMirro
 import { sanitizeContextEnvelope } from './services/browser-context/sanitize';
 import { formatEnvelopeForPrompt } from './services/browser-context/formatEnvelopeForPrompt';
 import { BrowserMetadataClassifierService } from './services/browser-context/BrowserMetadataClassifierService';
-import type { BrowserContextCategory, SafeWebsiteMetadata } from './services/browser-context/types';
+import { autoContextVerdict, buildAutoContextRequest, codingAutoAttachEnabled } from './services/browser-context/autoContextRequest';
+import type { SafeWebsiteMetadata } from './services/browser-context/types';
 import { SettingsManager } from './services/SettingsManager';
 import { RERANK_CANDIDATE_POOL, resolveRerankPoolSize } from './services/modes/rerankPool';
 import { buildRerankProbe } from './services/reranking/rerankProbe';
@@ -46,8 +63,11 @@ import { AI_RESPONSE_LANGUAGES, RECOGNITION_LANGUAGES } from './config/languages
 import { resolveCodingPromptSignals } from './llm/codingPromptSignals';
 import { resolveDiagramTurn, v3DiagramTurn, withDiagramContract, withDiagramTurnBlock, withMeetingSpeechForDiagramTurn, liveQuestionWantsADrawing, spokenRouteCarriesContract, undecidedTurnAnsweredInWords, turnStartsAFreshDesign, DIAGRAM_SPEECH_WINDOW_SECONDS, type DiagramTurn } from './llm/diagramPromptSignals';
 import { registerDiagramIpc, broadcastDiagramsEnabled } from './services/diagram/diagramIpc';
+import { registerAssistIpc } from './services/assist/assistIpc';
+import { registerOutputsIpc } from './services/outputs/outputsIpc';
+import { registerOrganiseIpc, reindexOrganisePeople, organiseFolderMeetingIds, organiseScopeMeetingIds } from './services/organise/organiseIpc';
 import { isBareCodeRequest, looksLikeCodingAnswer, buildPriorCodingContextBlock as buildPriorCodingBlockForV3 } from './llm/codingFollowup';
-import { planAnswer, formatAnswerPlanForPrompt, isCodingAnswerType, validateAnswerStructure, validateProfileOutput, validateProfileEvidence, buildProfileRepairInstruction, raceStreamWithDeadline, firstUsefulDeadlineMs, totalHardTimeoutMs, repairDeadlineMs, LIVE_LOCAL_FIRST_USEFUL_TIMEOUT_MS, CODING_REGEN_ABORT_CHARS, isStealthEvasionQuestion, stripProfileTokensFromCoding, isBareFollowUp, isRefinementFollowUp, buildContextFreeClarification, sanitizeCandidateAnswer, acceptRepairedAnswer, CANDIDATE_VOICE_ANSWER_TYPES, detectAssistantVoiceMisfire, ASSISTANT_VOICE_ANSWER_TYPES, piTelemetry, classifyProviderError, detectExplicitCodingContract, isCodingContinuation, buildPriorCodingContextBlock, buildCodingContractPrompt, explicitContractProducesCode, CODING_VERIFICATION_INSTRUCTION, humanizeDirectiveFor, detectCorporateFiller, humanizeForAnswerType, applySpeakabilityBudget, compressTechnicalConcept, checkCodeCompleteness, varySpokenOpening, type ExplicitCodingContract, type AnswerType } from './llm';
+import { planAnswer, formatAnswerPlanForPrompt, isCodingAnswerType, validateAnswerStructure, validateProfileOutput, validateProfileEvidence, buildProfileRepairInstruction, raceStreamWithDeadline, firstUsefulDeadlineMs, totalHardTimeoutMs, repairDeadlineMs, LIVE_LOCAL_FIRST_USEFUL_TIMEOUT_MS, CODING_REGEN_ABORT_CHARS, stripProfileTokensFromCoding, isBareFollowUp, isRefinementFollowUp, buildContextFreeClarification, sanitizeCandidateAnswer, acceptRepairedAnswer, CANDIDATE_VOICE_ANSWER_TYPES, detectAssistantVoiceMisfire, ASSISTANT_VOICE_ANSWER_TYPES, piTelemetry, classifyProviderError, detectExplicitCodingContract, isCodingContinuation, buildPriorCodingContextBlock, buildCodingContractPrompt, explicitContractProducesCode, CODING_VERIFICATION_INSTRUCTION, humanizeDirectiveFor, detectCorporateFiller, humanizeForAnswerType, applySpeakabilityBudget, compressTechnicalConcept, checkCodeCompleteness, varySpokenOpening, type ExplicitCodingContract, type AnswerType } from './llm';
 
 /**
  * First-token budget for a post-answer repair/regeneration stream.
@@ -109,10 +129,11 @@ function repairFirstUsefulMs(llmHelper: any, minMs: number = 7000, turnKey?: obj
     minMs,
   });
 }
-import { stripPriorAssistantTurns } from './llm/conversationHistoryPolicy';
+import { stripPriorAssistantTurns, SPEECH_WINDOW_SECONDS } from './llm/conversationHistoryPolicy';
 import { performanceHooks, applyAdaptiveTtft, secondaryStreamObserver } from './llm/performance/wiring';
 import { estimateTokens as _estimatePerfTokens } from './llm/modelCapabilities';
 import { DEEPSEEK_DEFAULT_MODEL, isDeepseekModelId } from './llm/deepseekModels';
+import { isOpenAiModelId } from './llm/openaiModels';
 import { mintTurnId } from './llm/turnIdentity';
 import type { StreamRouteOptions } from './llm/streamContextPolicy';
 import { buildProfileJitPrompt } from './llm/ProfileJitPromptBuilder';
@@ -120,7 +141,7 @@ import { decideSessionWritePolicy, type FinalGenerationMode, type SessionWriteDe
 import { stripEmbeddedAnswerContract } from './llm/stripEmbeddedAnswerContract';
 import { isCodeVerificationEnabled } from './llm/codeVerification/verificationEnabled';
 import { CodingStreamGate } from './llm/codingStreamGate';
-import { PiLatencyTrace } from './services/telemetry/PiLatencyTracer';
+import { PiLatencyTrace, tracerNow } from './services/telemetry/PiLatencyTracer';
 import { beginTrace, commitTrace } from './intelligence/IntelligenceTrace';
 import { ProfileTreeService } from './intelligence/ProfileTreeService';
 import { isIntelligenceFlagEnabled, getSourceOwnerEnforcementStage } from './intelligence/intelligenceFlags';
@@ -172,7 +193,7 @@ function resolveManualChatBasePrompt(
   return withDiagramContract(CHAT_MODE_PROMPT, diagramTurn, { tier, surface });
 }
 import { isAssistantIdentityQuestion, profileFactsReady } from './llm/manualProfileIntelligence';
-import { spokenLineAlreadyInTranscript } from './llm/spokenLineAlreadyInTranscript';
+import { spokenLineAlreadyInTranscript, SPOKEN_DEDUPE_TAIL_LINES } from './llm/spokenLineAlreadyInTranscript';
 import { buildManualProfileEvidenceRoute } from './llm/profileAnswerBackend';
 import { DOC_GROUNDED_TOKEN_BUDGET } from './services/ModeContextRetriever';
 import { isProfileIntelligenceAllowed } from './context-intelligence/policies/mode-policy-registry';
@@ -191,6 +212,18 @@ import {
   type DirectAssistRequestInput,
   type DirectAssistStreamEvent,
 } from './direct-assist';
+import { nativelyApiBase } from './services/nativelyApiBase';
+import { startPhonePress, PHONE_LABELS, liveHelperLabel } from './services/phoneMirrorLiveAnswers';
+import { proRefusal } from './services/proGate';
+
+/**
+ * The one export of the private premium licenseVerifyPolicy that this file
+ * calls, typed here rather than with `typeof import('../premium/…')`. A
+ * type-level import makes `typecheck:electron` open the private file, and fork
+ * pull requests do not have it: since 2026-11-21 every fork PR failed Build
+ * Smoke on this line alone. ForkSafePremiumTypeImports2026_11_25 guards it.
+ */
+type LicenseVerifyPolicyModule = { normalizePastedKey(raw: unknown): string };
 
 type DirectAssistSource = 'typed' | 'stt' | 'screenshot';
 
@@ -256,28 +289,28 @@ const DIRECT_ASSIST_IMAGE_MIMES: Readonly<Record<string, string>> = Object.freez
  * ring. They previously derived it independently — typed chat off a webContents
  * id, what-to-answer off the meeting id — so each surface built a history the
  * other could not read, and a screenshot described on one was invisible to the
- * other. `fallbackKey` covers a turn with no engine at all, where nothing else
- * is going to read the ring either.
+ * other. Outside a meeting the overlay's typed chat shares the key its hotkeys
+ * use, and any other window keeps its own (chatConversationKey). `fallbackKey`
+ * is the sender's webContents id.
  */
 function v3ConversationSessionId(appState: AppState, fallbackKey: string | number): string {
-  const {
-    resolveConversationSessionId, NO_CONVERSATION_SCOPE,
-  } = require('./context-intelligence/question/conversation-state-store') as
+  const { chatConversationKey } = require('./context-intelligence/question/conversation-state-store') as
     typeof import('./context-intelligence/question/conversation-state-store');
+  let engineKey: string | undefined;
   try {
     const manager = appState.getIntelligenceManager?.() as
       { conversationSessionId?: () => string } | undefined;
-    const key = manager?.conversationSessionId?.();
-    // `NO_CONVERSATION_SCOPE` means the engine has no meeting and no session, so
-    // its key is a shared bucket rather than an identity. Returning it here was
-    // truthy, so the per-sender fallback below was unreachable and every window
-    // — typed chat, what-to-answer, assist — collapsed into one ring. That is
-    // the failure the comment at IntelligenceEngine.conversationSessionId
-    // documents, and it made the renderer-destroyed clear below wipe the live
-    // ring that what-to-answer and assist were using.
-    if (key && key !== NO_CONVERSATION_SCOPE) return key;
-  } catch { /* no engine on this turn — fall through */ }
-  return resolveConversationSessionId(null, fallbackKey);
+    engineKey = manager?.conversationSessionId?.();
+  } catch { /* no engine on this turn — the sender's own key */ }
+  return chatConversationKey(engineKey, { id: fallbackKey, isOverlay: isOverlaySender(appState, fallbackKey) });
+}
+
+/** Whether `senderId` is the overlay window's renderer. */
+function isOverlaySender(appState: AppState, senderId: string | number): boolean {
+  try {
+    const overlay = appState.getWindowHelper?.()?.getOverlayWindow?.();
+    return Boolean(overlay && !overlay.isDestroyed() && overlay.webContents.id === Number(senderId));
+  } catch { return false; }
 }
 
 function isDirectAssistCanonicalPathInsideRoot(root: string, candidate: string): boolean {
@@ -316,13 +349,48 @@ const GATE_GENERIC_TOKENS = new Set<string>([
 
 let appleSpeechLocalesCache: { available: boolean; supported: string[]; installed: string[]; reserved: string[]; maxReserved: number } | null = null;
 
+/** The running licence re-check schedule (services/licenceRecheck.ts), once IPC is up. */
+let licenceRecheck: import('./services/licenceRecheck').LicenceRecheck | null = null;
+let proWatchTimer: ReturnType<typeof setInterval> | null = null;
+/**
+ * Re-read Pro now instead of at the next 30 s watch. Called after the AI model
+ * or the speech-to-text provider changes: a Pro pack's Pro follows both
+ * (services/packs/packProRule.ts). A no-op until the Pro watch exists.
+ */
+let checkProNow: () => void = () => {};
+
+/** The licence as the windows are told it (the Pro pack rule applied). */
+function licencePremiumForWindows(): boolean {
+  try {
+    const { isLicencePremium, forgetLicenceFacts } = require('./services/proAccess') as typeof import('./services/proAccess');
+    // Windows are told after an activation or a re-check: read the licence fresh.
+    forgetLicenceFacts();
+    return isLicencePremium();
+  } catch {
+    return false;
+  }
+}
+
+/** Ask the licence server now (wake from sleep, a usage read without Pro); spaced and single-flight. */
+export function triggerLicenceRecheck(reason: import('./services/licenceRecheck').RecheckReason): void {
+  void licenceRecheck?.trigger(reason);
+}
+
 export function initializeIpcHandlers(appState: AppState): void {
+  // Each handler as registered, so main can run the very flow a window asks
+  // for (the Pro pack restore re-selects a mode through modes:set-active).
+  const registeredHandlers = new Map<string, (event: any, ...args: any[]) => any>();
   const safeHandle = (
     channel: string,
     listener: (event: any, ...args: any[]) => Promise<any> | any,
   ) => {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, listener);
+    registeredHandlers.set(channel, listener);
+  };
+  const applyActiveMode = async (id: string | null): Promise<any> => {
+    const handler = registeredHandlers.get('modes:set-active');
+    return handler ? handler(null, id) : { success: false, error: 'not_ready' };
   };
 
   const safeOn = (
@@ -336,6 +404,26 @@ export function initializeIpcHandlers(appState: AppState): void {
   // System-design diagram artifacts: repair, export, the feature switch and
   // the Phone Mirror render path. One module, registered once here.
   registerDiagramIpc(appState, safeHandle);
+  // Meeting outputs: export, Slack, Notion, CRM notes, the local MCP server, follow-up style.
+  registerOutputsIpc(appState, safeHandle);
+
+  // Folders, tags, People and Companies (services/organise). One module.
+  registerOrganiseIpc(appState, safeHandle);
+
+  // Brief me, the daily brief and You owe, the catch-up after back-to-back
+  // meetings, the "Last time" recap and reminder drafts (services/assist).
+  registerAssistIpc(safeHandle, {
+    getSetting: (key) => (SettingsManager.getInstance() as any).get(key),
+    setSetting: (key, value) => (SettingsManager.getInstance() as any).set(key, value),
+    sender: () => {
+      const { CalendarManager } = require('./services/CalendarManager');
+      const cm = CalendarManager.getInstance();
+      const status = cm.getConnectionStatus?.() ?? {};
+      const google = (cm.getSourceStatuses?.() ?? []).some((s: any) => s?.id === 'google' && s?.state === 'connected');
+      return { name: appState.getCurrentUserName?.() ?? status.name ?? null, email: status.email ?? null, google };
+    },
+    openExternal: (url) => shell.openExternal(url),
+  });
 
   // ── Expired free trial (toaster policy Phase 0) ─────────────────────────
   // Defined above every safeHandle registration: source-contract tests scan
@@ -356,7 +444,17 @@ export function initializeIpcHandlers(appState: AppState): void {
   const isLicensed = (): boolean => {
     try {
       const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      if (LicenseManager.getInstance().isPremium() === true) return true;
+      const lm = LicenseManager.getInstance();
+      if (lm.isPremium() === true) return true;
+      // A licence the seller no longer stands behind (held as refunded or on a
+      // payment hold, or unconfirmed past the offline limit) stays on disk but
+      // is not one the user holds: it must not spare the trial wipe or hide the
+      // Trial ended card. Only a file this session cannot read still counts.
+      if (typeof lm.storedLicenceState === 'function') {
+        const state = lm.storedLicenceState();
+        if (state === 'held' || state === 'none') return false;
+        if (state === 'unreadable') return true;
+      }
     } catch {
       /* premium module unavailable: fall through to the file check */
     }
@@ -376,7 +474,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // ── Funnel telemetry (electron/services/FunnelTelemetry.ts) ─────────────
   // The one place that answers "what can this install do right now" for a
   // funnel event. Booleans and enums only: no key, no email, no model name.
-  funnelTelemetry.setSnapshotResolver(() => {
+  const funnelSnapshot = () => {
     const { CredentialsManager } = require('./services/CredentialsManager');
     const cm = CredentialsManager.getInstance();
     const nativelyKey = cm.getNativelyApiKey();
@@ -391,7 +489,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         licensed: hasPro,
         hasRealApiKey: hasApiKey,
         hasTrialToken: !!cm.getTrialToken(),
-        trialExpired: !!trialExpiresAt && new Date(trialExpiresAt).getTime() <= Date.now(),
+        trialExpired: !!trialExpiresAt && trialTimeIsUp(),
         hasOwnAi,
       }),
       hasOwnAi,
@@ -399,7 +497,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       hasPro,
       meetingAi: resolveMeetingAi({ defaultModel, hasOwnAi }),
     };
-  });
+  };
+  funnelTelemetry.setSnapshotResolver(funnelSnapshot);
   // Who this is. The device id is the hardware id the app already sends for
   // trials and licences; the trial token and the key go out as headers, and the
   // server works the trial and the account out from them. The trial sentinel is
@@ -478,6 +577,9 @@ export function initializeIpcHandlers(appState: AppState): void {
       }
     }
 
+    // 2a. "Cue Cards": what the user wrote about themselves, drafts included.
+    step('own-answers', () => (require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore')).wipeOwnAnswers());
+
     // 2b. PII BACKSTOP (2026-07-02): also wipe the profile OKF packs (name/
     //     companies/education) — the raw DELETE above does not cover the
     //     knowledge_sources/packs/cards rows.
@@ -522,7 +624,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       if (!token) return none;
       const expiresAt = cm.getTrialExpiresAt();
       const expired = opts.serverExpired === true
-        || (!!expiresAt && new Date(expiresAt).getTime() <= Date.now());
+        || (!!expiresAt && trialTimeIsUp());
       if (!expired) return none;
 
       const trialId = cm.getTrialStartedAt() || expiresAt || 'unknown-trial';
@@ -538,10 +640,36 @@ export function initializeIpcHandlers(appState: AppState): void {
         wipedForThisTrial: sm.get('trialExpiryWipedFor') === trialId,
       });
 
+      // A trial user who saved a free (Standard) key, or whose licence was
+      // revoked during the trial, skips endExpiredTrialRuntime's clean-up.
+      try { standDownIfNoPro('trial ended'); } catch { /* best effort; the read-time checks still hold */ }
       if (decision.wipe && !expiryWipeAttempted.has(trialId)) {
         expiryWipeAttempted.add(trialId);
+        // What there was to remove, read before the wipe. A user on their own
+        // AI keys gets no "Trial ended" card (resolveExpiredTrial), so without
+        // the overlay notice their résumé disappeared without a word. Read from
+        // the table the wipe empties, so a trial that ran out while the app was
+        // closed counts too (the knowledge engine may not be loaded yet at the
+        // startup read); the engine's own state covers a database it cannot open.
+        let had = { resume: false, jd: false };
+        try {
+          const db = DatabaseManager.getInstance().getDb();
+          const rows = db?.prepare?.("SELECT type, COUNT(*) AS n FROM knowledge_documents WHERE type IN ('resume', 'job_description') GROUP BY type").all?.() as Array<{ type: string; n: number }> | undefined;
+          for (const row of rows ?? []) {
+            if (row.type === 'resume' && row.n > 0) had.resume = true;
+            if (row.type === 'job_description' && row.n > 0) had.jd = true;
+          }
+        } catch { /* no such table yet: nothing was uploaded */ }
+        try {
+          const status = appState.getKnowledgeOrchestrator()?.getStatus?.();
+          had = { resume: had.resume || status?.hasResume === true, jd: had.jd || status?.hasActiveJD === true };
+        } catch { /* the table is the record */ }
         const wiped = wipeTrialProfileData();
         if (wiped.success) sm.set('trialExpiryWipedFor', trialId);
+        // Only when the steps that delete them ran clean: never say "removed" about a file still there.
+        if ((had.resume || had.jd) && !wiped.failed.includes('knowledge') && !wiped.failed.includes('sqlite:knowledge_documents')) {
+          noteProStandDown({ removedResume: had.resume, removedJd: had.jd });
+        }
       }
       if (decision.clearToken) {
         cm.clearTrialToken();
@@ -591,6 +719,73 @@ export function initializeIpcHandlers(appState: AppState): void {
     settleExpiredTrial('credentials changed');
   };
 
+  // Separate from credentials-changed: a refreshed catalogue is not a credential
+  // change, so it must not settle trials or re-run the credential listeners.
+  const broadcastLiveCatalogUpdated = (provider?: string, models?: { id: string; label?: string }[]): void => {
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) {
+        win.webContents.send('models-catalog-updated', { provider, models });
+      }
+    });
+  };
+
+  try {
+    const { LiveModelCatalogService } = require('./services/LiveModelCatalogService');
+    LiveModelCatalogService.getInstance().setOnUpdated((provider: string, models: { id: string; label: string }[]) => {
+      broadcastLiveCatalogUpdated(provider, models);
+      if (provider === 'agentrouter') void followAgentRouterCatalogue(models);
+      // The service commits ids only. OpenCode's routing metadata (protocol,
+      // Go-or-paid base, vision) is applied here, AFTER the service's
+      // key-rotation and supersede guards have passed; the fetch behind it is
+      // a cache hit on the save path.
+      if (provider === 'opencode') {
+        void discoverOpencodeModels().catch((e: any) => console.warn('[IPC] OpenCode catalogue apply failed:', e?.message));
+      }
+    });
+  } catch (e: any) {
+    console.warn('[IPC] Could not initialize LiveModelCatalogService update listener:', e?.message);
+  }
+
+  /**
+   * AgentRouter retires models between releases (agentRouter.ts fact 7). When a
+   * fresh catalogue no longer lists the user's preferred AgentRouter model, move
+   * the preference to pickAgentRouterModel()'s choice, then let the
+   * runtime-default repair replace a retired default (isRetiredId treats an id
+   * the catalogue dropped as retired). A model the user picked that is still
+   * listed is never touched.
+   */
+  const followAgentRouterCatalogue = async (models: { id: string; label?: string }[]): Promise<void> => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const { isAgentRouterModelRetired, pickAgentRouterModel } = require('./llm/agentRouter') as typeof import('./llm/agentRouter');
+      const cm = CredentialsManager.getInstance();
+      const ids = models.map((m) => m.id);
+      const preferred: string | undefined = cm.getPreferredModel?.('agentrouter');
+      let changed = false;
+      if (preferred && isAgentRouterModelRetired(preferred, ids)) {
+        const next = pickAgentRouterModel(undefined, ids);
+        console.log(`[IPC] AgentRouter retired ${preferred}; preferred model is now ${next}`);
+        cm.setPreferredModel('agentrouter', next);
+        changed = true;
+      }
+      if (await refreshRuntimeDefaultIfUnavailable()) changed = true;
+      if (changed) broadcastCredentialsChanged();
+    } catch (e: any) {
+      console.warn('[IPC] Could not follow the AgentRouter catalogue:', e?.message);
+    }
+  };
+
+  // A saved key re-reads that provider's catalogue (forced: the old one belonged
+  // to the previous key). Not awaited, so a slow /models never delays the save.
+  const triggerLiveCatalogRefresh = (provider: import('./services/LiveModelCatalogService').LiveCatalogProvider, apiKey?: string) => {
+    if (apiKey?.trim()) {
+      try {
+        const { LiveModelCatalogService } = require('./services/LiveModelCatalogService');
+        LiveModelCatalogService.getInstance().refreshProvider(provider, true).catch(() => {});
+      } catch { /* optional */ }
+    }
+  };
+
   /**
    * Re-sync the runtime after the stored Natively credential changed OUTSIDE the
    * `set-natively-api-key` handler — i.e. from the trial paths, which write the
@@ -615,7 +810,37 @@ export function initializeIpcHandlers(appState: AppState): void {
    * server, have it refused, and call revertNativelyAutoDefaults() — undoing the
    * promotion this exists to apply.
    */
+  /**
+   * Hand the embedder the Natively credential that is stored NOW.
+   *
+   * NativelyEmbeddingProvider captures its key at construction, and nothing on
+   * the key paths rebuilt it — only boot, a Gemini/OpenAI key save and the
+   * Ollama pull did. So a customer who upgraded mid-meeting (Pro key cancelled,
+   * Ultra key pasted) kept embedding with the cancelled key: every /v1/embed
+   * answered 403 subscription_inactive, once a minute, and meeting memory and
+   * reference-file retrieval were dark until the app restarted (2026-11-16, 80+
+   * minutes of 403s from one Ultra customer).
+   *
+   * Cheap to call: EmbeddingPipeline.initialize() re-resolves only when
+   * embeddingConfigChanged() says an input moved (the key, the trial token).
+   */
+  const refreshNativelyEmbeddings = (reason: string): void => {
+    try {
+      const ragManager = appState.getRAGManager?.();
+      if (!ragManager) return;
+      ragManager.initializeEmbeddings(buildEmbeddingConfig())
+        .then(() => {
+          appState.scheduleModeReferenceIndexRetry?.();
+          return ragManager.retryPendingEmbeddings?.();
+        })
+        .catch((e: any) => console.warn(`[IPC] embeddings refresh after ${reason} failed:`, e?.message));
+    } catch (e: any) {
+      console.warn(`[IPC] embeddings refresh after ${reason} failed:`, e?.message);
+    }
+  };
+
   const syncNativelyModelRuntime = (): void => {
+    refreshNativelyEmbeddings('Natively credential change');
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const cm = CredentialsManager.getInstance();
@@ -663,14 +888,26 @@ export function initializeIpcHandlers(appState: AppState): void {
       // 410'd on every call. Repair it the same way.
       const { isNvidiaNimRetiredModelId } =
         require('./llm/nvidiaNimModels') as typeof import('./llm/nvidiaNimModels');
+      // AgentRouter's retired set is not a list in the code: it is whatever the
+      // key's last fetched catalogue stopped listing (agentRouter.ts fact 7).
+      const { isAgentRouterModelRetired, pickAgentRouterModel } =
+        require('./llm/agentRouter') as typeof import('./llm/agentRouter');
+      const agentrouterCatalogueIds: string[] = (cm.getCloudFetchedModels?.('agentrouter') || []).map((m: any) => m?.id);
       const isRetiredId = (modelId: string): boolean =>
         _isRetiredGroqId(modelId) ||
-        (!!modelId && modelId.startsWith('nvidia_nim/') && isNvidiaNimRetiredModelId(modelId));
+        (!!modelId && modelId.startsWith('nvidia_nim/') && isNvidiaNimRetiredModelId(modelId)) ||
+        isAgentRouterModelRetired(modelId, agentrouterCatalogueIds);
       // Which provider a model id belongs to. Mirrors the family checks below, kept
       // as one helper so the disabled-provider test and the credential test can
       // never disagree about what a given id is. The renderer's
       // isProviderEnabled() in AIProvidersSettings.tsx must use the same names.
       const providerFamily = (modelId: string): string => {
+        // OpenCode FIRST. Its ids are the vendors' OWN (`claude-sonnet-5-5`,
+        // `gpt-6.1-sol`, `gemini-3.8-flash`), so every gateway check and every
+        // vendor predicate below would claim one. Classified late, the request is
+        // gated by — and billed to — the user's real vendor key, and nothing
+        // about the answer looks wrong.
+        if (modelId.startsWith('opencode/')) return 'opencode';
         if (modelId === 'natively') return 'natively';
         if (modelId.startsWith('antigravity:')) return 'antigravity';
         if (modelId.startsWith('codex-cli')) return 'codex-cli';
@@ -703,11 +940,10 @@ export function initializeIpcHandlers(appState: AppState): void {
         if (modelId.startsWith('ollama-')) return 'ollama';
         if (modelId.startsWith('gemini-') || modelId.startsWith('models/')) return 'gemini';
         if (isKnownGroqModel(modelId)) return 'groq';
-        // o4- included deliberately: modelFetcher.ts admits /^o[134]/, so o4-* ids reach
-        // here. Omitting it made providerFamily return 'unknown', so the disabled-provider
-        // check below never matched and switching OpenAI off did NOT hide o4 models from
-        // routing. Keep this a superset of the fetcher's admitted prefixes.
-        if (modelId.startsWith('gpt-') || modelId.startsWith('o1-') || modelId.startsWith('o3-') || modelId.startsWith('o4-') || modelId.includes('openai')) return 'openai';
+        // isOpenAiModelId is the predicate the fetcher admits ids with, so every
+        // fetched OpenAI id classifies here. A gap made providerFamily return
+        // 'unknown' and switching OpenAI off did NOT hide o4 models from routing.
+        if (isOpenAiModelId(modelId) || modelId.includes('openai')) return 'openai';
         if (modelId.startsWith('claude-')) return 'claude';
         // THE shared predicate (deepseekModels.ts); the `/^deepseek-v/i` that
         // stood here missed `deepseek-flash`, DeepSeek's current id.
@@ -754,6 +990,7 @@ export function initializeIpcHandlers(appState: AppState): void {
           if (!enabledForFamily.includes(allowListId)) return false;
         } else if (enabledForFamily.length > 0 && !enabledForFamily.includes(allowListId)) return false;
 
+        if (modelId.startsWith('opencode/')) return has(cm.getOpencodeApiKey());
         if (modelId === 'natively') return has(cm.getNativelyApiKey());
         if (modelId.startsWith('codex-cli')) return codexConfig.enabled === true && codexSignedIn;
         if (modelId.startsWith('antigravity:')) return AntigravityService.getInstance().getStatus().signedIn
@@ -778,7 +1015,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         // Check Groq before the broad OpenAI catch-all so Groq-hosted ids such as
         // openai/gpt-oss-120b are gated by the Groq key, not the OpenAI key.
         if (isKnownGroqModel(modelId)) return has(cm.getGroqApiKey());
-        if (modelId.startsWith('gpt-') || modelId.startsWith('o1-') || modelId.startsWith('o3-') || modelId.startsWith('o4-') || modelId.includes('openai')) return has(cm.getOpenaiApiKey());
+        if (isOpenAiModelId(modelId) || modelId.includes('openai')) return has(cm.getOpenaiApiKey());
         if (modelId.startsWith('claude-')) return has(cm.getClaudeApiKey());
         if (isDeepseekModelId(modelId)) return has(cm.getDeepseekApiKey());
         // Intentional conservative fallback: unknown model ids may belong to saved
@@ -804,15 +1041,18 @@ export function initializeIpcHandlers(appState: AppState): void {
       // modelAvailable() classifies. Do not re-prefix.
       const fluxionFallbackModel: string | null = cm.getPreferredModel?.('fluxion') || null;
       // Stored prefixed like the two above. Unlike them it has a default when
-      // the user never promoted one: AGENTROUTER_DEFAULT_MODEL (DeepSeek, the
-      // one model not rationed per day). modelAvailable() still gates it on the
+      // the user never promoted one: AGENTROUTER_DEFAULT_MODEL (the fastest
+      // model), and either is swapped for a catalogue entry when the fetched
+      // catalogue no longer lists it. modelAvailable() still gates it on the
       // key, the disabled switch and the allow-list.
       const agentrouterFallbackModel: string =
-        cm.getPreferredModel?.('agentrouter')
-        || (require('./llm/agentRouter') as typeof import('./llm/agentRouter')).AGENTROUTER_DEFAULT_MODEL;
+        pickAgentRouterModel(cm.getPreferredModel?.('agentrouter'), agentrouterCatalogueIds);
       // Same contract again: stored fully prefixed (`ninerouter/<alias>/<model>`),
       // the form modelAvailable() classifies. Do not re-prefix.
       const ninerouterFallbackModel: string | null = cm.getPreferredModel?.('ninerouter') || null;
+      // Same contract again: stored fully prefixed (`opencode/<model>`), the
+      // form modelAvailable() classifies. Do not re-prefix.
+      const opencodeFallbackModel: string | null = cm.getPreferredModel?.('opencode') || null;
       if (has(cm.getLitellmBaseURL())) {
         try {
           const baseURL = (cm.getLitellmBaseURL() || 'http://localhost:4000/v1').replace(/\/+$/, '');
@@ -893,6 +1133,12 @@ export function initializeIpcHandlers(appState: AppState): void {
         // falls through to `allProviders.find(...)` -> null and is told "No AI
         // providers configured" while holding a working instance.
         : (ninerouterFallbackModel && modelAvailable(ninerouterFallbackModel)) ? ninerouterFallbackModel
+        // OpenCode earns the same cheap rung: its preferred model is stored
+        // prefixed, and modelAvailable() already enforces the key, the disabled
+        // switch and the allow-list. Without it an OpenCode-only user whose
+        // default went stale is told they have no provider while holding a
+        // working key.
+        : (opencodeFallbackModel && modelAvailable(opencodeFallbackModel)) ? opencodeFallbackModel
         : antigravityFallback ? antigravityFallback
         : allProviders.find((p: any) => modelAvailable(p?.id))?.id
           || null;
@@ -906,6 +1152,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       if (cm.getDefaultModel() !== defaultModel) return null;
       cm.setDefaultModel(next);
       llmHelper.setModel(next, allProviders);
+      // A Pro pack's Pro follows the AI and speech-to-text (packs/packProRule.ts).
+      checkProNow();
       // Same two listeners as every other model change. Converted alongside the
       // rest rather than left as the one surviving broadcast — an untargeted
       // straggler is how this class of fix keeps coming back.
@@ -940,48 +1188,190 @@ export function initializeIpcHandlers(appState: AppState): void {
     return escapeXmlText(clipped);
   };
 
-  /**
-   * Returns true if the user has an active premium license OR an unexpired free trial.
-   * Used to gate profile intelligence features (resume upload, JD upload, company research, etc.).
-   */
+  // Pro or an unexpired trial (services/proAccess.ts): gates Profile
+  // Intelligence features (resume upload, JD upload, company research, etc.).
   const isProOrTrialActive = (): boolean => {
-    // 1. Full premium license (Dodo / Gumroad / Natively API subscription)
-    try {
-      const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      if (LicenseManager.getInstance().isPremium()) return true;
-    } catch {
-      /* premium module not available */
-    }
-
-    // 2. Active free trial (token present and not expired)
-    try {
-      const { CredentialsManager } = require('./services/CredentialsManager');
-      const cm = CredentialsManager.getInstance();
-      const token = cm.getTrialToken();
-      if (!token) return false;
-      const expiresAt = cm.getTrialExpiresAt();
-      if (!expiresAt) return false;
-      return new Date(expiresAt).getTime() > Date.now();
-    } catch {
-      return false;
-    }
+    const { isProOrTrialActive: check } = require('./services/proAccess') as typeof import('./services/proAccess');
+    return check();
   };
+  // Pro modes and Profile Intelligence ask this every time an answer reads
+  // them, not only when they are switched on (ModesManager.modeLockedWithoutPro,
+  // KnowledgeOrchestrator.isKnowledgeMode).
+  try {
+    const { setModesProAccessCheck } = require('./services/ModesManager') as typeof import('./services/ModesManager');
+    setModesProAccessCheck(isProOrTrialActive);
+  } catch (e: any) {
+    console.warn('[IPC] Pro check for modes not wired:', e?.message || e);
+  }
+  // The Answer length (Settings › Overlay) the length planner reads each turn
+  // (llm/answerLength.ts). Pro is checked on every read, like the modes above,
+  // so a lapsed licence answers at Smart at once.
+  try {
+    const { registerAnswerLengthProvider, effectiveAnswerLength } = require('./llm/answerLength') as typeof import('./llm/answerLength');
+    registerAnswerLengthProvider(() =>
+      effectiveAnswerLength(SettingsManager.getInstance().get('answerLength'), isProOrTrialActive()));
+  } catch (e: any) {
+    console.warn('[IPC] Answer length not wired, answers stay Smart:', e?.message || e);
+  }
+  try {
+    const { KnowledgeOrchestrator } = require('../premium/electron/knowledge/KnowledgeOrchestrator');
+    KnowledgeOrchestrator.setProAccessCheck(isProOrTrialActive);
+  } catch {
+    /* premium module absent: there is no knowledge mode to gate */
+  }
+  // Is the free trial over? Server verdict or the trial clock, never the
+  // computer's clock alone (services/trialClock.ts). A declaration so the
+  // handlers above it can call it.
+  function trialTimeIsUp(): boolean {
+    const { trialTimeIsUp: check } = require('./services/proAccess') as typeof import('./services/proAccess');
+    return check();
+  }
 
   // Clears premium-only context when the pro license is lost.
-  const clearActiveModeOnLicenseLoss = (): void => {
+  /**
+   * Remember what going without Pro switched off and tell the windows: the
+   * overlay shows it as a banner until it is closed or Pro is back
+   * (services/proStandDownNotice.ts). Never throws.
+   */
+  const noteProStandDown = (patch: import('./services/proStandDownNotice').ProStandDownPatch): void => {
+    try {
+      const { recordProStandDown } = require('./services/proStandDownNotice') as typeof import('./services/proStandDownNotice');
+      const notice = recordProStandDown(SettingsManager.getInstance(), patch);
+      if (!notice) return;
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('pro:stand-down-notice', notice);
+      });
+    } catch { /* a notice, never a blocker */ }
+  };
+
+  /** The notice is closed, or Pro is back: forget it and take the banner down. Never throws. */
+  const forgetProStandDown = (): void => {
+    try {
+      const { clearProStandDownNotice, readProStandDownNotice } = require('./services/proStandDownNotice') as typeof import('./services/proStandDownNotice');
+      const sm = SettingsManager.getInstance();
+      if (!readProStandDownNotice(sm)) return;
+      clearProStandDownNotice(sm);
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('pro:stand-down-notice', null);
+      });
+    } catch { /* a notice, never a blocker */ }
+  };
+
+  /**
+   * `notice: false` when the user switched Pro off themselves (deactivating
+   * the licence) and so already knows. `pack`: which provider left Natively
+   * API and paused a Pro pack's Pro; the mode comes back with it.
+   */
+  const clearActiveModeOnLicenseLoss = (opts: { notice?: boolean; pack?: import('./services/proStandDownNotice').ProStandDownPackBlock } = {}): void => {
     try {
       // Through ModesManager, not DatabaseManager, so the active-mode snapshot
       // is invalidated with the write. Clearing the row directly left every
       // answer surface still holding the premium mode it had cached — the
       // context this function exists to remove.
-      const { ModesManager } = require('./services/ModesManager');
+      const { ModesManager, modeNeedsPro } = require('./services/ModesManager') as typeof import('./services/ModesManager');
+      // Read before the clear: afterwards there is no trace of which mode it was.
+      const stored = ModesManager.getInstance().getStoredActiveMode();
       ModesManager.getInstance().setActiveMode(null);
+      if (opts.notice !== false && stored && modeNeedsPro(stored)) {
+        noteProStandDown({ modeName: stored.name, pack: opts.pack ?? null });
+      }
       BrowserWindow.getAllWindows().forEach((win) => {
         if (!win.isDestroyed()) win.webContents.send('modes-active-cleared');
       });
       console.log('[IPC] Premium-only context cleared due to license loss');
     } catch (e) {
       /* non-fatal */
+    }
+  };
+
+  /**
+   * Without Pro or a trial, switch off what is still switched on: Profile
+   * Intelligence and a Pro mode. Answers already ignore both (they ask Pro on
+   * every read); this makes the switches say so too. Runs after every licence
+   * check and when a trial ends, so a licence revoked while a trial was running
+   * (recheckLicence skips the stand-down then) is stood down once the trial
+   * goes, whichever way it goes. Returns whether anything changed. Never throws.
+   */
+  // True while a pack in use takes Pro over from a plan whose licence just went
+  // (runLicenceRecheck's onLost): Pro is off for those few seconds, and a stand-
+  // down then would switch off what the pack's Pro keeps (2026-11-18).
+  let packTakingOverPro = false;
+  const standDownIfNoPro = (reason: string): boolean => {
+    try {
+      if (packTakingOverPro) return false;
+      if (isProOrTrialActive()) return false;
+      let changed = false;
+      try {
+        const orchestrator = appState.getKnowledgeOrchestrator();
+        if (orchestrator?.isKnowledgeModeSwitchedOn?.()) {
+          orchestrator.setKnowledgeMode(false);
+          changed = true;
+          console.log(`[IPC] Knowledge mode switched off (${reason}): no Pro licence or trial`);
+        }
+      } catch { /* ignore */ }
+      try {
+        const { ModesManager, modeNeedsPro } = require('./services/ModesManager') as typeof import('./services/ModesManager');
+        if (modeNeedsPro(ModesManager.getInstance().getStoredActiveMode())) {
+          const stored = ModesManager.getInstance().getStoredActiveMode();
+          // A Pro pack's Pro went off because the AI or speech-to-text moved
+          // off Natively API: remember the mode, so switching back puts it
+          // back (restorePackStandDown). Used once, the next time Pro is back.
+          let block: import('./services/packs/packProRule').PackProBlock = null;
+          try {
+            const { currentPackProBlock } = require('./services/proAccess') as typeof import('./services/proAccess');
+            const { SettingsManager } = require('./services/SettingsManager');
+            // Pro lost any other way (the pack ran out, a plan lapsed): nothing
+            // is put back later, so a stale mode cannot return weeks on.
+            block = stored?.id ? currentPackProBlock() : null;
+            SettingsManager.getInstance().set('packProStandDownModeId', block !== null ? stored!.id : null);
+          } catch { /* the mode is not put back: the user picks it again */ }
+          // The notice says the mode comes back with Natively API, not "get Pro":
+          // a pack owner already paid for it.
+          clearActiveModeOnLicenseLoss({ pack: block });
+          changed = true;
+        }
+      } catch { /* ignore */ }
+      return changed;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Pro is back: put back what standDownIfNoPro switched off, so a Pro pack
+   * owner who moved the AI or speech-to-text off Natively API and back finds
+   * things as they left them (2026-11-16).
+   *   - Profile Intelligence: its saved setting is never cleared by a stand-down,
+   *     only the live switch; launch restores it from the setting when Pro is
+   *     there (main.ts), and this does the same without a relaunch. A user who
+   *     switched it off themselves saved false, so it stays off.
+   *   - The Pro mode: put back only when the pack rule cleared it and no mode
+   *     was picked since, through the same flow as the mode picker.
+   * Never throws.
+   */
+  const restorePackStandDown = async (): Promise<void> => {
+    try {
+      const { restoreAfterPackStandDown } = require('./services/packs/packProRule') as typeof import('./services/packs/packProRule');
+      const { SettingsManager } = require('./services/SettingsManager');
+      const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
+      const sm = SettingsManager.getInstance();
+      const mm = ModesManager.getInstance();
+      const orchestrator = appState.getKnowledgeOrchestrator();
+      const done = await restoreAfterPackStandDown({
+        proActive: isProOrTrialActive,
+        packLicence: () => (require('./services/proAccess') as typeof import('./services/proAccess')).licenceIsPack(),
+        knowledgeSetting: () => sm.get('knowledgeMode'),
+        knowledgeSwitchedOn: () => Boolean(orchestrator?.isKnowledgeModeSwitchedOn?.()),
+        setKnowledge: (on) => orchestrator?.setKnowledgeMode(on),
+        savedModeId: () => sm.get('packProStandDownModeId'),
+        clearSavedModeId: () => { sm.set('packProStandDownModeId', null); },
+        activeModeId: () => mm.getStoredActiveMode()?.id ?? null,
+        modeExists: (id) => mm.getModes().some((m: any) => m.id === id),
+        applyMode: (id) => applyActiveMode(id),
+      });
+      if (done.knowledge || done.modeId) console.log(`[IPC] Pro is back: Profile Intelligence ${done.knowledge ? 'on again' : 'unchanged'}, mode ${done.modeId ? 'put back' : 'unchanged'}`);
+    } catch (e: any) {
+      console.warn('[IPC] putting Pro switches back failed:', e?.message ?? e);
     }
   };
 
@@ -1009,7 +1399,9 @@ export function initializeIpcHandlers(appState: AppState): void {
    * caller sees a key that is no longer the sentinel and returns immediately —
    * which is what keeps two reconfigureSttProvider() rebuilds from racing.
    */
-  const endExpiredTrialRuntime = async (reason: string): Promise<boolean> => {
+  // `endedBy` says what ended it, for the funnel: its 30 minutes, or its AI
+  // allowance before them (endTrialForUsedAllowance below).
+  const endExpiredTrialRuntime = async (reason: string, endedBy: 'clock' | 'allowance' = 'clock'): Promise<boolean> => {
     let sttNeedsRebuild = false;
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
@@ -1036,7 +1428,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         premium = LicenseManager.getInstance().isPremium();
       } catch { /* premium module absent — treat as not premium */ }
       if (!premium) clearActiveModeOnLicenseLoss();
-      funnelTelemetry.track('trial_expired');
+      funnelTelemetry.track('trial_expired', { reason: endedBy });
     } catch (e: any) {
       console.warn('[IPC] endExpiredTrialRuntime failed:', e?.message);
       return false;
@@ -1050,6 +1442,45 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
     return true;
   };
+
+  // ── The trial ends when its AI allowance does (2026-11-03) ────────────────
+  // A trial's 60,000 AI tokens ran out after eight or nine meeting answers,
+  // about eleven minutes before its clock (src/lib/trial/trialAllowance.mjs).
+  // The server refused every question after that while the overlay still
+  // counted down, and the answer failed as "check your API keys". Now the
+  // refusal ends the trial: its stored expiry moves to now, so every reader of
+  // that time agrees it is over (the status poll, the startup read, the
+  // overlay's clock), and the runtime stands down exactly as at 30 minutes.
+  // The broadcast puts up the "Free trial ended" card and banner at once
+  // rather than at the next 30 s poll. Idempotent: the expiry write is
+  // synchronous, so a second refusal in flight finds the trial already over.
+  const endTrialForUsedAllowance = async (limit: { code: string; onTrial: boolean }): Promise<void> => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const cm = CredentialsManager.getInstance();
+      const token = cm.getTrialToken();
+      if (!shouldEndTrialForUsedAllowance({
+        code: limit.code,
+        onTrial: limit.onTrial,
+        hasTrialToken: !!token,
+        holdsTrialKey: cm.getNativelyApiKey() === TRIAL_SENTINEL_KEY,
+        expiresAt: cm.getTrialExpiresAt() ?? null,
+      })) return;
+      const endedAt = new Date().toISOString();
+      cm.setTrialToken(token, endedAt, cm.getTrialStartedAt() || endedAt);
+      console.log('[IPC] Trial AI allowance used: ending the trial now');
+      await endExpiredTrialRuntime('Trial AI allowance used', 'allowance');
+      const settled = settleExpiredTrial('trial AI allowance used');
+      // A licence or key superseded it: settleExpiredTrial has already said so.
+      if (!cm.getTrialToken()) return;
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('trial-ended', { choice: 'allowance', expiresAt: endedAt, showEndedCard: settled.showEndedCard });
+      });
+    } catch (e: any) {
+      console.warn('[IPC] endTrialForUsedAllowance failed:', e?.message || e);
+    }
+  };
+  onNativelyPlanLimit((limit) => { void endTrialForUsedAllowance(limit); });
 
   // --- NEW Test Helper ---
   safeHandle('test-release-fetch', async () => {
@@ -1104,12 +1535,59 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('license:activate', async (event, key: string) => {
     try {
       const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      const result = await LicenseManager.getInstance().activateLicense(key);
+      const lm = LicenseManager.getInstance();
+      // The Natively key whose licence this activation may replace: put back if
+      // the pasted pack key cannot be saved for the AI (below).
+      let keyBefore: string | undefined;
+      try {
+        const { CredentialsManager } = require('./services/CredentialsManager');
+        const cmBefore = CredentialsManager.getInstance();
+        keyBefore = cmBefore.getNativelyPackApiKey?.() || cmBefore.getMainNativelyApiKey?.();
+      } catch { /* no key to put back */ }
+      let result = await lm.activateLicense(key);
       funnelTelemetry.keyEntered('pro_licence', result?.success ? 'ok' : 'invalid');
       if (result?.success) {
+        // A Pro pack key pasted here (2026-11-19): the licence alone left the
+        // buyer paywalled, because a pack gives Pro only with the AI and
+        // speech-to-text on Natively API, and nothing saved the key for them.
+        // Saved as if pasted under AI Providers (a plan key already there keeps
+        // its place and the pack is held beside it), then the pack switch runs.
+        // A plan key pasted here is left as before: licence only.
+        let details: { provider?: string; plan?: string } | null = null;
+        try { details = lm.getLicenseDetails(); } catch { /* not a pack, as far as we can tell */ }
+        const { isPackLicence } = require('./services/packs/packProRule') as typeof import('./services/packs/packProRule');
+        if (isPackLicence(details?.provider, details?.plan)) {
+          const { normalizePastedKey } = require('../premium/electron/services/licenseVerifyPolicy') as LicenseVerifyPolicyModule;
+          const pasted = normalizePastedKey(key);
+          const { CredentialsManager } = require('./services/CredentialsManager');
+          const cm = CredentialsManager.getInstance();
+          if (pasted && pasted !== cm.getMainNativelyApiKey() && pasted !== cm.getNativelyPackApiKey()) {
+            const saveKey = registeredHandlers.get('set-natively-api-key');
+            const saved = saveKey
+              ? await Promise.resolve(saveKey({}, pasted)).catch((e: any) => ({ success: false, error: e?.message }))
+              : { success: false, error: 'set-natively-api-key not registered' };
+            if (!saved?.success) {
+              // Not saved (a second pack key while one is in use: one pack key
+              // per customer; or the store refused). Its licence would show Pro
+              // the AI can never use: put back the licence of the key in use and
+              // say why, rather than report success.
+              console.warn('[IPC] license:activate: pack licence stored, but saving its key for the AI failed:', saved?.error);
+              if (keyBefore && keyBefore !== TRIAL_SENTINEL_KEY && keyBefore !== pasted) {
+                await Promise.resolve(lm.activateWithApiKey(keyBefore)).catch(() => null);
+              }
+              result = { success: false, error: saved?.error || 'Could not save this pack key.' };
+            }
+          }
+          checkProNow();
+        } else {
+          proWatch.check();
+        }
+        // What the windows show is what holds now: a pack off Natively API, or
+        // a licence just put back, is not "Pro on".
+        const isPremiumNow = licencePremiumForWindows();
         BrowserWindow.getAllWindows().forEach((win) => {
           if (!win.isDestroyed())
-            win.webContents.send('license-status-changed', { isPremium: true });
+            win.webContents.send('license-status-changed', { isPremium: isPremiumNow });
         });
         // A licence supersedes an EXPIRED trial (a running one keeps going: the
         // licence is the Pro app, not AI access).
@@ -1124,19 +1602,18 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { success: false, error: 'Premium features not available in this build.' };
     }
   });
-  safeHandle('license:check-premium', async () => {
-    try {
-      const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      return LicenseManager.getInstance().isPremium();
-    } catch {
-      return false;
-    }
-  });
+  safeHandle('license:check-premium', async () => licencePremiumForWindows());
 
+  // A Pro pack whose AI or speech-to-text is off Natively API reads as no Pro,
+  // with `packProPaused` naming which ('ai' | 'stt' | 'both') so Settings can
+  // say why. The licence itself stays stored (services/packs/packProRule.ts).
   safeHandle('license:get-details', async () => {
     try {
       const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      return LicenseManager.getInstance().getLicenseDetails();
+      const details = LicenseManager.getInstance().getLicenseDetails();
+      const { currentPackProBlock } = require('./services/proAccess') as typeof import('./services/proAccess');
+      const block = details?.isPremium ? currentPackProBlock() : null;
+      return block ? { ...details, isPremium: false, packProPaused: block } : details;
     } catch {
       return { isPremium: false };
     }
@@ -1144,13 +1621,321 @@ export function initializeIpcHandlers(appState: AppState): void {
   // Async variant: performs Dodo server-side revocation check on startup.
   // Returns false only if the server definitively revokes the key.
   // Network errors fail-open (returns cached sync result).
-  safeHandle('license:check-premium-async', async () => {
+  // The server licence check (services/licenceRecheck.ts runs it at launch,
+  // every 6 hours, on wake and after a usage read without Pro). The server
+  // revoking a licence the local file still held (a lapsed subscription, a
+  // refund) stands the Pro features down now, as license:deactivate does,
+  // instead of leaving Profile Intelligence on for the rest of the session. A
+  // trial still running keeps them. Returns false only on a definite answer;
+  // network errors fail open.
+  const runLicenceRecheck = async (): Promise<boolean> => {
+    let lm: any;
     try {
-      const { LicenseManager } = require('../premium/electron/services/LicenseManager');
-      return await LicenseManager.getInstance().isPremiumAsync();
+      lm = require('../premium/electron/services/LicenseManager').LicenseManager.getInstance();
     } catch {
       return false;
     }
+    const { recheckLicence } = require('./services/proAccess') as typeof import('./services/proAccess');
+    const tell = (isPremium: boolean) => BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) win.webContents.send('license-status-changed', { isPremium });
+    });
+    return recheckLicence(lm, {
+      stillAllowed: isProOrTrialActive,
+      onLost: async () => {
+        // The plan's licence went while a pack is in use: the plan may have
+        // ended, and the pack includes Pro (services/packs/nativelyPackFallback.ts
+        // moves it to the pack key). The pack takes Pro over FIRST; only if Pro
+        // is still gone after that is anything switched off. Switching off
+        // first left Profile Intelligence and the Pro mode off for good once
+        // the pack's Pro arrived (live test 2026-11-18).
+        try {
+          const { currentNativelyPackFallback } = require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback');
+          const fb = currentNativelyPackFallback();
+          if (fb?.state().inUse) {
+            packTakingOverPro = true;
+            try { await fb.check('licence lost'); } finally { packTakingOverPro = false; }
+            if (isProOrTrialActive()) {
+              console.log('[IPC] the plan\'s licence went; the pack in use took Pro over: Pro switches kept');
+              tell(licencePremiumForWindows());
+              return;
+            }
+          }
+        } catch { packTakingOverPro = false; /* not wired */ }
+        try {
+          const orchestrator = appState.getKnowledgeOrchestrator();
+          if (orchestrator) {
+            orchestrator.setKnowledgeMode(false);
+            console.log('[IPC] Knowledge mode auto-disabled: licence revoked by the server');
+          }
+        } catch { /* ignore */ }
+        clearActiveModeOnLicenseLoss();
+        tell(false);
+      },
+      onRestored: () => tell(licencePremiumForWindows()),
+    });
+  };
+  safeHandle('license:check-premium-async', async () => (await runLicenceRecheck()) && licencePremiumForWindows());
+  // Whatever changes Pro (a check, an activation, a trial starting or running
+  // out), what follows it outside the per-use checks follows within 30 s:
+  // Profile Intelligence and a Pro mode switched off, the MCP server and local
+  // API stopped, or started again when Pro is back.
+  const { createProWatch, PRO_WATCH_EVERY_MS } = require('./services/licenceRecheck') as typeof import('./services/licenceRecheck');
+  const proWatch = createProWatch(isProOrTrialActive, (allowed) => {
+    console.log(`[IPC] Pro ${allowed ? 'available' : 'gone'}: connector servers and Pro switches follow`);
+    if (!allowed) standDownIfNoPro('Pro gone');
+    // Back: "needs Pro" is no longer true, so the notice goes.
+    else forgetProStandDown();
+    try {
+      void require('./services/outputs/outputsIpc').syncConnectorServersWithPro();
+    } catch { /* connectors module absent */ }
+    // Some flips have no broadcast of their own: a Pro pack's Pro going off
+    // and on as the AI or speech-to-text provider moves (packs/packProRule.ts).
+    // Put back what the stand-down switched off, then tell the windows the
+    // licence as they should show it (they re-read the switches on it).
+    void (allowed ? restorePackStandDown() : Promise.resolve()).finally(() => {
+      const isPremium = licencePremiumForWindows();
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('license-status-changed', { isPremium });
+      });
+    });
+  });
+  try {
+    const { setLiveAiModelReader } = require('./services/proAccess') as typeof import('./services/proAccess');
+    setLiveAiModelReader(
+      () => appState.processingHelper?.getLLMHelper?.()?.getCurrentModelId?.(),
+      // Fast Response can answer on the user's own provider while the main model is Natively API.
+      () => appState.processingHelper?.getLLMHelper?.()?.fastResponseFamilyNow?.() ?? null,
+    );
+  } catch { /* the saved default model is read instead */ }
+  // A Pro pack moves the AI and speech-to-text to Natively API once per pack
+  // key, and puts them back when the pack is gone (packs/packNativelySwitch.ts).
+  // Runs wherever Pro is re-read: launch (a pack bought on an older version),
+  // every Pro watch, and right after an activation or a provider change.
+  let packSwitchRun: Promise<void> | null = null;
+  let packGoneSince: number | null = null;
+  // Fast Response Mode, live and in every window, as set-groq-fast-text-mode
+  // does after its save.
+  const applyFastModeLive = (on: boolean): void => {
+    appState.processingHelper?.getLLMHelper?.()?.setGroqFastTextMode?.(on);
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) win.webContents.send('groq-fast-text-changed', on);
+    });
+  };
+  // A cleared or refused key puts back a Fast Response Mode the pack turned
+  // off; CredentialsManager saves it, this makes it live.
+  try { require('./services/CredentialsManager').CredentialsManager.getInstance().setPackFastModeListener(applyFastModeLive); } catch { /* applied at the next launch */ }
+  // ...and the embedding choice the switch replaced: through the Retrieval
+  // settings path (provider check, re-index), after the credentials save that
+  // called it, and only while embeddings are still on auto (a pin made since stands).
+  try {
+    require('./services/CredentialsManager').CredentialsManager.getInstance().setPackEmbeddingListener((choice: { mode?: string; provider?: string }) => {
+      setTimeout(() => {
+        try {
+          const { SettingsManager } = require('./services/SettingsManager');
+          const now = SettingsManager.getInstance().get('embedding') as { mode?: string } | undefined;
+          if ((now?.mode ?? 'auto') !== 'auto') return;
+          const handler = registeredHandlers.get('embedding:set-config');
+          if (handler) void Promise.resolve(handler({}, choice)).catch((e: any) => console.warn('[IPC] embedding put-back failed:', e?.message ?? e));
+        } catch (e: any) { console.warn('[IPC] embedding put-back failed:', e?.message ?? e); }
+      }, 0);
+    });
+  } catch { /* the user picks it again */ }
+  // Keys the server said are not live (refused, a pack that is over), and keys
+  // it did not answer for: asked again only after a while, not every 30 s.
+  const keyStateQuietUntil = new Map<string, number>();
+  // natively_switch reports, de-duplicated per key for the whole run.
+  let switchReporter: ((r: import('./services/packs/packNativelySwitch').PackSwitchReport) => void) | null = null;
+  let packSwitchEnteredAgain = false;
+  const reconcilePackSwitchNow = (opts: { entered?: boolean } = {}): void => {
+    if (packSwitchRun) {
+      // An entered key must not be lost to a background run already going.
+      if (opts.entered) packSwitchEnteredAgain = true;
+      return;
+    }
+    const entered = !!opts.entered;
+    packSwitchRun = (async () => {
+      const { reconcilePackSwitch, createSwitchReporter } = require('./services/packs/packNativelySwitch') as typeof import('./services/packs/packNativelySwitch');
+      const { isPackLicence } = require('./services/packs/packProRule') as typeof import('./services/packs/packProRule');
+      const { storedLicenceFacts } = require('./services/proAccess') as typeof import('./services/proAccess');
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const { createHash } = require('node:crypto') as typeof import('node:crypto');
+      const licence = storedLicenceFacts();
+      if (!licence) return; // unreadable is not "no licence": nothing is put back on a guess
+      const cm = CredentialsManager.getInstance();
+      // A locked Keychain or unavailable DPAPI reads the licence file as "no
+      // licence" without throwing. Nothing moves until the store reads again:
+      // a restore on that guess, then the pack seen again, would switch twice.
+      if (cm.isCredentialStoreDegraded?.() || !safeStorage?.isEncryptionAvailable?.()) return;
+      const llm = () => appState.processingHelper?.getLLMHelper?.();
+      const { SettingsManager } = require('./services/SettingsManager');
+      const settings = SettingsManager.getInstance();
+      const fingerprint = (key: string | undefined): string | null =>
+        key && key !== TRIAL_SENTINEL_KEY ? createHash('sha256').update(key).digest('hex').slice(0, 16) : null;
+      const keyById = new Map<string, string>();
+      const rerankerProvider = (): string | null => ((settings.get('reranker') as { provider?: string } | undefined)?.provider) ?? null;
+      const embedding = () => (settings.get('embedding') as import('./services/packs/packNativelySwitch').EmbeddingChoice | undefined) ?? null;
+      const result = await reconcilePackSwitch({
+        facts: () => {
+          // The pack's own key: the held pack key, else the saved key. Not the
+          // key in use, which flips to the plan key while the licence stays the pack.
+          const key: string | undefined = cm.getNativelyPackApiKey?.() || cm.getMainNativelyApiKey?.();
+          const keyId = fingerprint(key);
+          if (keyId && key) keyById.set(keyId, key);
+          const helper = llm();
+          const savedModel: string | null = cm.getDefaultModel() ?? null;
+          const scopes = settings.get('providerDataScopes') as { reference_files?: boolean } | undefined;
+          return {
+            licencePremium: licence.isPremium,
+            licenceProvider: licence.provider,
+            licenceIsPack: isPackLicence(licence.provider, licence.plan),
+            keyId,
+            mainKeyId: fingerprint(cm.getMainNativelyApiKey?.()),
+            memory: cm.getNativelyPackSwitch() ?? null,
+            savedModel,
+            liveModel: helper?.getCurrentModelId?.() ?? savedModel,
+            sttProvider: cm.getSttProvider() ?? null,
+            rerankerProvider: rerankerProvider(),
+            embedding: embedding(),
+            // Same rule as the reranker promotion (CredentialsManager): document
+            // text leaves this device only if the privacy settings allow it.
+            documentsStayLocal: scopes?.reference_files === false,
+            // No AI helper yet: nothing moves until it is up.
+            aiReady: !!helper,
+            entered,
+          };
+        },
+        savedModel: () => cm.getDefaultModel() ?? null,
+        sttProvider: () => cm.getSttProvider() ?? null,
+        rerankerProvider,
+        embedding,
+        // As the Retrieval settings save them: the same handlers, the same checks
+        // and, for embeddings, the same re-index.
+        setReranker: (provider) => {
+          const current = (settings.get('reranker') as Record<string, unknown> | undefined) ?? {};
+          return !!settings.set('reranker', { ...current, provider });
+        },
+        setEmbedding: async (choice) => {
+          const handler = registeredHandlers.get('embedding:set-config');
+          if (!handler) return false;
+          const res = await Promise.resolve(handler({}, choice)).catch(() => null);
+          return !!res?.success;
+        },
+        keyState: async (keyId) => {
+          // fetchKeyUsage is declared further down this function: wait for it.
+          await null;
+          const quiet = keyStateQuietUntil.get(keyId);
+          if (quiet && Date.now() < quiet) return null;
+          const key = keyById.get(keyId);
+          if (!key) return null;
+          const { usedUp, packIsOver } = require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback');
+          const usage = await fetchKeyUsage(key);
+          if (usage.ok && !usage.pack?.ended) return { live: true, usedUp: usedUp(usage) ?? new Set() };
+          // Refused or over: asked again in 6 h (a renewal, a new pack). No
+          // answer at all (offline, a 5xx): in 10 minutes.
+          keyStateQuietUntil.set(keyId, Date.now() + (packIsOver(usage) ? 6 * 3_600_000 : 10 * 60_000));
+          return packIsOver(usage) ? { live: false } : null;
+        },
+        meetingActive: () => appState.getIsMeetingActive?.() === true,
+        write: (change, memory) => cm.applyNativelyPackSwitch(change, memory),
+        beforeChange: () => {
+          try { require('./services/packs/packClockWiring').getPackMeetingClock().countsChanged(); } catch { /* no clock: nothing to bill */ }
+        },
+        // The running AI, the overlay's model chip and Settings follow the saved model.
+        applyModel: () => syncNativelyModelRuntime(),
+        fastFamilyNow: () => llm()?.fastResponseFamilyNow?.() ?? null,
+        fastModeOn: () => {
+          const { SettingsManager } = require('./services/SettingsManager');
+          return Boolean(SettingsManager.getInstance().get('groqFastTextMode'));
+        },
+        // As set-groq-fast-text-mode does: saved, live, and every window told.
+        setFastMode: (on) => {
+          const { SettingsManager } = require('./services/SettingsManager');
+          if (!SettingsManager.getInstance().set('groqFastTextMode', on)) return false;
+          applyFastModeLive(on);
+          return true;
+        },
+        applyStt: async () => {
+          try { await appState.reconfigureSttProvider(); } finally { broadcastCredentialsChanged(); }
+        },
+        goneConfirmed: (gone) => {
+          if (!gone) { packGoneSince = null; return false; }
+          const now = Date.now();
+          if (packGoneSince === null || now < packGoneSince) { packGoneSince = now; return false; }
+          return now - packGoneSince >= 20_000; // the next 30 s watch, not the same moment
+        },
+        log: (m) => console.log(`[IPC] ${m}`),
+        // natively_switch (funnel catalogue): flags only, no setting value, key or id.
+        report: (r) => {
+          switchReporter ??= createSwitchReporter((props) => funnelTelemetry.track('natively_switch', props));
+          switchReporter(r);
+        },
+      });
+      // Pro follows at once, not at the next 30 s watch.
+      if (result) proWatch.check();
+    })()
+      .catch((e: any) => console.warn('[IPC] Natively switch failed:', e?.message ?? e))
+      .finally(() => {
+        packSwitchRun = null;
+        if (packSwitchEnteredAgain) {
+          packSwitchEnteredAgain = false;
+          reconcilePackSwitchNow({ entered: true });
+        }
+      });
+  };
+  // The switch first: its saves and the model change happen before its first
+  // await, so the watch already reads the moved providers and never stands Pro
+  // down just to bring it back.
+  reconcilePackSwitchNow();
+  proWatch.check();
+  checkProNow = () => {
+    // The pack clock bills the time up to this switch by the providers it ran
+    // on, not by the ones just picked (packs/PackMeetingClock.ts countsChanged).
+    try { require('./services/packs/packClockWiring').getPackMeetingClock().countsChanged(); } catch { /* no clock: nothing to bill */ }
+    reconcilePackSwitchNow();
+    proWatch.check();
+  };
+  {
+    proWatchTimer && clearInterval(proWatchTimer);
+    proWatchTimer = setInterval(() => { reconcilePackSwitchNow(); proWatch.check(); }, PRO_WATCH_EVERY_MS);
+    if (typeof (proWatchTimer as any).unref === 'function') (proWatchTimer as any).unref();
+  }
+  try {
+    const { startLicenceRecheck } = require('./services/licenceRecheck') as typeof import('./services/licenceRecheck');
+    licenceRecheck?.stop();
+    licenceRecheck = startLicenceRecheck({
+      run: async () => {
+        await runLicenceRecheck();
+        // A trial that still looks live: ask the server too (it may have ended
+        // it, or the computer's clock may be wound back).
+        try {
+          const { CredentialsManager } = require('./services/CredentialsManager');
+          if (CredentialsManager.getInstance().getTrialToken() && !trialTimeIsUp()) await pollTrialStatus();
+        } catch { /* the trial clock still applies */ }
+        proWatch.check();
+        if (standDownIfNoPro('licence check')) {
+          BrowserWindow.getAllWindows().forEach((win) => {
+            if (!win.isDestroyed()) win.webContents.send('license-status-changed', { isPremium: false });
+          });
+        }
+      },
+      setTimer: (fn, ms) => {
+        const t = setTimeout(fn, ms);
+        // A pending check must never hold the app open on quit.
+        if (typeof (t as any).unref === 'function') (t as any).unref();
+        return t;
+      },
+      clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+      // Wake from sleep comes through main.ts's one powerMonitor 'resume'
+      // listener (triggerLicenceRecheck below), not a second subscription.
+      log: console,
+    });
+  } catch (e: any) {
+    console.warn('[IPC] licence re-check schedule unavailable:', e?.message || e);
+  }
+  // The overlay's "mode is off" banner was closed or acted on (proStandDownNotice.ts).
+  safeHandle('pro:stand-down-notice-seen', async () => {
+    forgetProStandDown();
+    return { success: true };
   });
   safeHandle('license:deactivate', async () => {
     try {
@@ -1168,8 +1953,10 @@ export function initializeIpcHandlers(appState: AppState): void {
       } catch (e) {
         /* ignore */
       }
-      // Notify all windows so the license UI (ProGate, settings) refreshes immediately
-      clearActiveModeOnLicenseLoss();
+      // Notify all windows so the license UI (ProGate, settings) refreshes immediately.
+      // The user removed the licence themselves: no notice about it.
+      clearActiveModeOnLicenseLoss({ notice: false });
+      proWatch.check();
       BrowserWindow.getAllWindows().forEach((win) => {
         if (!win.isDestroyed())
           win.webContents.send('license-status-changed', { isPremium: false });
@@ -1222,6 +2009,23 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('get-stt-language', async () => {
     const { CredentialsManager } = require('./services/CredentialsManager');
     return CredentialsManager.getInstance().getSttLanguage();
+  });
+
+  // The user's dictionary (Settings > Audio): names and words the transcript
+  // should spell right. See audio/userDictionary.ts and audio/sttContextTerms.ts.
+  safeHandle('user-dictionary-get', async () => {
+    const { getUserDictionary } = require('./audio/userDictionary');
+    return getUserDictionary();
+  });
+
+  safeHandle('user-dictionary-set', async (_, terms: unknown) => {
+    const { setUserDictionary } = require('./audio/userDictionary');
+    const { setSttDictionaryTerms } = require('./audio/sttContextTerms');
+    const saved = setUserDictionary(terms);
+    if (!saved) return { success: false, error: 'settings_store_degraded' };
+    // The next connect (or reconnect) of every provider reads the new list.
+    setSttDictionaryTerms(saved);
+    return { success: true, terms: saved };
   });
 
   safeHandle('get-ai-response-language', async () => {
@@ -1425,6 +2229,10 @@ export function initializeIpcHandlers(appState: AppState): void {
       (pillWin && !pillWin.isDestroyed() && pillWin.webContents.id === event.sender.id) ||
       (toggleWin && !toggleWin.isDestroyed() && toggleWin.webContents.id === event.sender.id);
     if (!fromAux || !action?.type) return;
+    if (action.type === 'end-meeting' && guideStopLockedMs() > 0) {
+      console.log('[Guide] Stop from the pill held: the first meeting is still in its 30 s');
+      return;
+    }
     await routeOverlayUiAction(action, {
       endMeeting: () => appState.endMeeting(),
       forwardToOverlay: (a) => helper.forwardOverlayUiAction(a),
@@ -1472,25 +2280,35 @@ export function initializeIpcHandlers(appState: AppState): void {
   // transparent-window re-raster. See NativelyInterface.startTransition.
 
   safeHandle('set-window-mode', async (event, mode: 'launcher' | 'overlay', inactive?: boolean) => {
+    // Mid-meeting, 'overlay' is the launcher's "Meeting ongoing": back to the
+    // meeting's surface, the notepad for a notepad meeting (main.resumeMeetingSurface).
+    if (mode === 'overlay' && appState.getIsMeetingActive()) {
+      appState.resumeMeetingSurface(inactive);
+      return { success: true };
+    }
     appState.getWindowHelper().setWindowMode(mode, inactive);
     return { success: true };
   });
 
   safeHandle('delete-screenshot', async (event, filePath: string) => {
-    // Guard: only allow deletion of files within the app's own userData directory
-    const userDataDir = app.getPath('userData');
-    const resolved = path.resolve(filePath);
-    if (!resolved.startsWith(userDataDir + path.sep)) {
-      console.warn('[IPC] delete-screenshot: path outside userData rejected:', filePath);
+    // Guard: only a file directly inside the screenshot folders may be deleted
+    // (audit 2026-12-02: the old userData-prefix test let the renderer delete
+    // the database, credentials or settings; on Windows it was also
+    // case-sensitive). ScreenshotHelper.deleteScreenshot checks the same rule.
+    if (!isDeletableScreenshotPath(filePath, appState.getScreenshotDirectories(), process.platform)) {
+      console.warn('[IPC] delete-screenshot: not a screenshot path, rejected');
       return { success: false, error: 'Path not allowed' };
     }
-    return appState.deleteScreenshot(resolved);
+    return appState.deleteScreenshot(path.resolve(filePath));
   });
 
   safeHandle('take-screenshot', async () => {
     try {
       const screenshotPath = await appState.takeScreenshot();
       const preview = await appState.getImagePreview(screenshotPath);
+      // Make the upload JPEG now, while the user types, not when they send.
+      prewarmPreparedJpeg(screenshotPath);
+      guideScreenshotTaken();
       return { path: screenshotPath, preview };
     } catch (error) {
       // console.error("Error taking screenshot:", error)
@@ -1498,10 +2316,37 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // Issue #351: paste a clipboard image into the overlay attachment tray.
+  // Prefer this over renderer clipboardData — Windows stealth typing never
+  // focuses the overlay document, so paste must go through main.
+  safeHandle('attach-clipboard-image', async () => {
+    try {
+      return await appState.attachClipboardImage();
+    } catch (error) {
+      console.warn('[IPC] attach-clipboard-image failed:', error);
+      return { empty: true, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  // Issue #351: drag-drop a local image file onto the overlay.
+  safeHandle('attach-local-image', async (_event, filePath: unknown) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { success: false, error: 'invalid_path' };
+    }
+    try {
+      return await appState.attachLocalImageFile(filePath);
+    } catch (error) {
+      console.warn('[IPC] attach-local-image failed:', error);
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
   safeHandle('take-selective-screenshot', async () => {
     try {
       const screenshotPath = await appState.takeSelectiveScreenshot();
       const preview = await appState.getImagePreview(screenshotPath);
+      prewarmPreparedJpeg(screenshotPath);
+      guideScreenshotTaken();
       return { path: screenshotPath, preview };
     } catch (error) {
       // EC-04 fix: cast unknown error to Error before accessing .message
@@ -1540,10 +2385,14 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('toggle-window', async () => {
-    appState.toggleMainWindow();
+    appState.toggleMainWindow(true);
   });
 
   safeHandle('show-window', async (event, inactive?: boolean) => {
+    // A notepad meeting keeps the overlay hidden against its own renderer's
+    // show requests (WindowHelper.isOverlayHeldHidden).
+    const wh = appState.getWindowHelper();
+    if (wh.isOverlayHeldHidden() && wh.getOverlayWindow()?.webContents.id === event.sender.id) return;
     // Default show main window (Launcher usually)
     appState.showMainWindow(inactive);
   });
@@ -1781,6 +2630,12 @@ export function initializeIpcHandlers(appState: AppState): void {
       // an error + commit. Assigned to the real trace right after planAnswer; until
       // then it's the shared zero-cost NO-OP, so this is free when the flag is off.
       let iTrace = beginTrace('');
+      // Per-question latency trace (MEASURE_LATENCY=true prints a stage
+      // breakdown). Started on entry (2026-11-06) and shared by both paths:
+      // it used to start only on the legacy path, past the V3 branch, so a
+      // V3-answered question — every typed question — reported no latency at all.
+      const chatTrace = new PiLatencyTrace({ source: 'manual' });
+      chatTrace.mark('question_submitted', { hasImages: Boolean(imagePaths?.length) });
       const { ForegroundGate } = require('./services/ForegroundGate') as typeof import('./services/ForegroundGate');
       try {
         const llmHelper = appState.processingHelper.getLLMHelper();
@@ -1802,6 +2657,10 @@ export function initializeIpcHandlers(appState: AppState): void {
         }
         myController = new AbortController();
         _chatStreamsBySender.set(senderId, { streamId: myStreamId, controller: myController });
+        // This question's id, before anything else of its stream (2026-11-06):
+        // the overlay drops every desktop chat event until it arrives, as all of
+        // them belong to older questions (isStaleDesktopChatEvent).
+        try { event.sender.send('gemini-stream-started', { streamId: myStreamId }); } catch { /* sender gone */ }
         // The overlay cancels its own stream on session-reset, and modes:set-active
         // aborts every sender's, but the launcher's chat (GlobalChat /
         // MeetingChat fallback) is not cancelled at meeting stop. Its answer is
@@ -1842,6 +2701,9 @@ export function initializeIpcHandlers(appState: AppState): void {
         // bare user query, then inject the skill's instructions into context
         // right before streamChat so the model follows them for this turn only.
         let skillPromptBlock = '';
+        // The skill typed as /name this turn, so a "Use in every answer" copy of
+        // the same skill is not added a second time.
+        let activatedSkillId: string | null = null;
         const skillPrefixMatch = typeof message === 'string'
           ? message.match(/^[/$]([A-Za-z0-9_-]+)\s*(.*)$/s)
           : null;
@@ -1870,6 +2732,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                 return null;  // sibling error paths return null; handler is typed `| null`
               }
               skillPromptBlock = SkillsManager.getInstance().buildPromptBlock(skill);
+              activatedSkillId = skill.id;
               const strippedQuery = skillPrefixMatch[2].trim();
               // Parsed here, APPLIED later (see the deferred assignment at the
               // original site). Mutating `message` now would change what every
@@ -1896,6 +2759,17 @@ export function initializeIpcHandlers(appState: AppState): void {
             return null;  // sibling error paths return null; handler is typed `| null`
           }
         }
+
+        // Web search for typed chat (services/webSearch/chatWebSearch.ts). It
+        // starts here and is awaited where each path assembles its prompt, so
+        // it runs alongside evidence retrieval. Never for the Answer button
+        // (a spoken question) or a skill turn.
+        const webSearchBlockPromise = startChatWebSearch(message, {
+          typed: !options?.liveQuestion && options?.surface !== 'live',
+          skill: Boolean(skillPromptBlock),
+          meetingActive: appState.getIsMeetingActive(),
+          callerScoped: options?.skipSystemPrompt === true && Boolean(context),
+        }, () => require('./services/resolveCompanySearchProvider').resolveCompanySearchProvider());
 
         // ── CONTEXT INTELLIGENCE V3 — wired manual-chat surface ──────────────
         //
@@ -1951,6 +2825,13 @@ export function initializeIpcHandlers(appState: AppState): void {
             try {
               PhoneMirrorService.getInstance().publishUserMessage(String(myStreamId), String(message || ''), { awaitingAnswer: true });
             } catch { /* mirror only */ }
+            // The Answer button's follow-ups come here too (issue #552), and the
+            // mic has already stored what was said. Checked now, as the legacy
+            // record site does, so the two-minute window starts from the ask.
+            try {
+              questionOnRecordAsSpeech = options?.liveQuestion === true
+                && spokenLineAlreadyInTranscript(appState.getIntelligenceManager()?.getCurrentMeetingTranscript(SPOKEN_DEDUPE_TAIL_LINES), message, Date.now());
+            } catch { /* not on record: stored as typed below */ }
             const { buildV3Prompt } = require('./context-intelligence/orchestration/engine-bridge');
             const { resolveModePolicy, isModeId, resolveModeIdOrWarn } = require('./context-intelligence/policies/mode-policy-registry');
             const { ModesManager } = require('./services/ModesManager');
@@ -2045,6 +2926,8 @@ export function initializeIpcHandlers(appState: AppState): void {
               userId: V3_USER_ID,
               sessionId: v3ConversationKey,
               tokenBudget: policy.contextBudget.evidenceTokens,
+              recaps: appState.getIntelligenceManager?.()?.getMeetingRecaps?.() ?? [],
+              notBeforeMs: appState.getIntelligenceManager?.()?.getAssistantViewStartedAt?.() ?? 0,
             });
 
             // Profile Intelligence hydration (2026-07-31 source-routing fix).
@@ -2058,7 +2941,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             let v3ProfilePort: unknown = null;
             let v3ProfileCounts = { profileResume: 0, profileJd: 0, profileFact: 0 };
             let v3ProfileResolved: Array<{ role: string; id: string }> = [];
-            let v3ProfileWhole: { tokens: number; docs: number } | null = null;
+            let v3ProfileWhole: { tokens: number; docs: number; answersTokens?: number; resumeOnly?: boolean } | null = null;
             try {
               if (policy.profileSources?.length) {
                 const { collectV3ProfileSources } = require('./services/knowledge/v3ProfileSources');
@@ -2110,6 +2993,13 @@ export function initializeIpcHandlers(appState: AppState): void {
             // it was before this block existed (bytes only), because the port is
             // simply omitted. It must never fail a live answer.
             let v3ScreenDescription = '';
+            // The text came from the description cache, which only a dedicated
+            // transcription fills: the record needs no second read.
+            let v3ScreenIsTranscription = false;
+            // The screen port's text when the describe call was skipped. Kept
+            // apart from v3ScreenDescription, which is what the conversation
+            // record stores and what decides the post-answer transcription.
+            let v3ScreenEvidence = '';
             if (imagePaths?.length) {
               try {
                 const screenStore = require('./services/screen/ScreenshotDescriptionStore') as
@@ -2136,6 +3026,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                     try { return appState.processingHelper.getLLMHelper().selectionStaysOnDevice() === true; } catch { return false; }
                   })();
                   v3ScreenDescription = hasOnDeviceScreenText(cachedDescription) && !turnOnDevice ? '' : cachedDescription;
+                  v3ScreenIsTranscription = Boolean(v3ScreenDescription);
                 }
                 const {
                   getScreenUnderstandingService,
@@ -2145,7 +3036,22 @@ export function initializeIpcHandlers(appState: AppState): void {
                 const credentials = CredentialsManager.getInstance();
                 const providerScopes = settings.get('providerDataScopes') || {};
                 const localVisionAvailable = credentials.anyLocalVisionProviderConfigured?.() ?? false;
-                const sur = v3ScreenDescription ? null : await getScreenUnderstandingService().understand({
+                // No describe call in front of the answer when the answer reads
+                // the image itself (screenPrepass.ts): it cost 3.5–6 s per turn.
+                // The record for later turns is still written after the answer
+                // (transcribeScreenForMemory below, since this is not a cache hit).
+                const { answerReadsScreenshotItself, SCREEN_IN_ATTACHED_IMAGE } =
+                  require('./services/screen/screenPrepass') as typeof import('./services/screen/screenPrepass');
+                const v3SkipPrepass = !v3ScreenDescription && answerReadsScreenshotItself({
+                  mode: settings.getScreenUnderstandingMode(),
+                  allowScreenshots: providerScopes.screenshots !== false,
+                  visionAvailable: credentials.anyVisionProviderConfigured?.() ?? true,
+                });
+                if (v3SkipPrepass) {
+                  v3ScreenEvidence = SCREEN_IN_ATTACHED_IMAGE;
+                  console.log('[V3] screen pre-pass skipped: the answer reads the screenshot itself', { images: imagePaths.length });
+                }
+                const sur = v3ScreenDescription || v3SkipPrepass ? null : await getScreenUnderstandingService().understand({
                   modeId: modeId,
                   transcript: v3Question,
                   userAction: 'manual_use_screen',
@@ -2184,10 +3090,10 @@ export function initializeIpcHandlers(appState: AppState): void {
                   screenErr?.message ?? screenErr);
               }
             }
-            const v3ScreenPort = v3ScreenDescription
+            const v3ScreenPort = (v3ScreenDescription || v3ScreenEvidence)
               ? require('./context-intelligence/retrieval/screen-retrieval-port')
                   .createScreenRetrievalPort({
-                    description: v3ScreenDescription,
+                    description: v3ScreenDescription || v3ScreenEvidence,
                     userId: V3_USER_ID,
                     // The SAME key the request scope carries below (2026-09-11).
                     // This was String(senderId) while the request scope moved to
@@ -2219,12 +3125,17 @@ export function initializeIpcHandlers(appState: AppState): void {
             // persona (the contract) and the composer (the note + the design on
             // the table), so the two cannot disagree. Same planner call the
             // coding verdict below uses.
+            // The planner's verdict for this typed turn, computed ONCE (it used
+            // to run five times inside this one call, from five copies that
+            // could drift). null when it threw; each reader keeps its fallback.
+            const v3Plan = (() => { try { return planAnswer({ question: v3Question, source: 'manual_input', speakerPerspective: 'user', activeMode: modeInfo ?? undefined }); } catch { return null; } })();
             const manualDiagramTurn: DiagramTurn | null = (() => {
               try {
+                if (!v3Plan) return null;
                 const im = appState.getIntelligenceManager?.();
                 const turn = resolveDiagramTurn({
                   question: v3Question,
-                  answerType: planAnswer({ question: v3Question, source: 'manual_input', speakerPerspective: 'user', activeMode: modeInfo ?? undefined }).answerType,
+                  answerType: v3Plan.answerType,
                   activeDesign: im?.getActiveDesign?.() ?? null,
                   pinnedModeId: modeInfo?.id ?? undefined,
                   hasVisualContext: (imagePaths?.length ?? 0) > 0,
@@ -2237,6 +3148,14 @@ export function initializeIpcHandlers(appState: AppState): void {
             })();
 
             const composed = await buildV3Prompt({
+              // What the user told the app about themselves: About you (Cue
+              // Cards, Pro), the facts in the mode's Real-time prompt, and
+              // "Use in every answer" skills (a typed /name skill rides below).
+              ...(require('./services/answerPersonalContext') as typeof import('./services/answerPersonalContext')).personalContextForAnswers({
+                answerType: v3Plan?.answerType,
+                modeId: modeInfo?.id ?? null,
+                explicitSkillId: activatedSkillId,
+              }),
               surface: 'manual-chat',
               readingSurface: answerSurface === 'chat',
               diagramTurn: v3DiagramTurn(manualDiagramTurn),
@@ -2286,16 +3205,7 @@ export function initializeIpcHandlers(appState: AppState): void {
               // 06d88fba, left open here. planAnswer is pure and the real plan
               // is not built until much later in this handler, so this computes
               // the verdict directly from the message + active mode.
-              codingTask: (() => {
-                try {
-                  return isCodingAnswerType(planAnswer({
-                    question: v3Question,
-                    source: 'manual_input',
-                    speakerPerspective: 'user',
-                    activeMode: modeInfo ?? undefined,
-                  }).answerType);
-                } catch { return undefined; } // fall back to the bridge's own check
-              })(),
+              codingTask: v3Plan ? isCodingAnswerType(v3Plan.answerType) : undefined, // undefined: the bridge's own check
               // The mode's Real-time prompt, on V3's own channel (2026-09-20).
               // This call passed NO instruction channel at all: typed chat
               // relied on LLMHelper's mode-injection block, which is skipped
@@ -2305,8 +3215,8 @@ export function initializeIpcHandlers(appState: AppState): void {
               // of the system prompt (§19.2).
               realtimeInstruction: (() => {
                 try {
-                  const _plan = planAnswer({ question: v3Question, source: 'manual_input', speakerPerspective: 'user', activeMode: modeInfo ?? undefined });
-                  return ModesManager.getInstance().getActiveModePinnedInstructions?.(_plan.answerType, modeInfo?.id ?? undefined) || undefined;
+                  if (!v3Plan) return undefined;
+                  return ModesManager.getInstance().getActiveModePinnedInstructions?.(v3Plan.answerType, modeInfo?.id ?? undefined) || undefined;
                 } catch { return undefined; }
               })(),
               // The app's spoken-length default, on the LIVE surface only
@@ -2318,7 +3228,7 @@ export function initializeIpcHandlers(appState: AppState): void {
               defaultLengthDirective: answerSurface === 'live' ? (() => {
                 try {
                   const { renderLengthDirectiveForPlan } = require('./llm/AnswerPlanner') as typeof import('./llm/AnswerPlanner');
-                  return renderLengthDirectiveForPlan(planAnswer({ question: v3Question, source: 'manual_input', speakerPerspective: 'user', activeMode: modeInfo ?? undefined })) || undefined;
+                  return v3Plan ? renderLengthDirectiveForPlan(v3Plan, { pinnedModeId: modeInfo?.id ?? null }) || undefined : undefined;
                 } catch { return undefined; }
               })() : undefined,
               modeTemplateType: rawMode,
@@ -2448,7 +3358,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                     // boundary skips non-coding screenshots.
                     if (!resolved.codingTask
                         && (imagePaths?.length ?? 0) > 0
-                        && (!v3Question.trim() || require('./llm/codingPromptSignals').isDeicticAsk(v3Question))) {
+                        && require('./llm/codingPromptSignals').isImageCodingAsk(v3Question)) {
                       // The screenshot grounds the problem; the words decide
                       // the shape ("explain this" is not "solve this").
                       return require('./llm/codingPromptSignals').screenPromotedCodingSignals(v3Question) as import('./llm/codingPromptSignals').CodingPromptSignals;
@@ -2520,8 +3430,10 @@ export function initializeIpcHandlers(appState: AppState): void {
             // A persona-less V3 system (v2 kill-switch) has no diagram contract;
             // a v2 persona already carries exactly one, and the helper never
             // adds a second.
+            const v3WebSearchBlock = await webSearchBlockPromise;
             const v3SystemPrompt = withDiagramContract(
-              skillPromptBlock ? `${composed.system}\n\n## ACTIVE SKILL\n${skillPromptBlock}` : composed.system,
+              (skillPromptBlock ? `${composed.system}\n\n## ACTIVE SKILL\n${skillPromptBlock}` : composed.system)
+                + (v3WebSearchBlock ? `\n\n${v3WebSearchBlock}` : ''),
               manualDiagramTurn,
               { tier: llmHelper?.getPromptTier?.() === 'tiny' ? 'local' : 'cloud', surface: answerSurface },
             );
@@ -2576,6 +3488,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             const emitV3Visible = (visible: string) => {
               if (!visible) return;
               finalText += visible;
+              chatTrace.markFirstUseful({ path: 'v3' });
               event.sender.send('gemini-stream-token', visible, { streamId: myStreamId });
               // Streamed to the phone as it is written, like the legacy path.
               try { PhoneMirrorService.getInstance().publishToken(String(myStreamId), visible); } catch { /* mirror only */ }
@@ -2703,6 +3616,8 @@ export function initializeIpcHandlers(appState: AppState): void {
               incomplete: v3Truncated,
               incompleteReason: v3Truncated ? v3Stream.outcome.reason : undefined,
             });
+            chatTrace.mark('response_completed', { path: 'v3', chars: finalText.length, incomplete: v3Truncated });
+            chatTrace.finish({ chars: finalText.length, path: 'v3' });
             // The phone watched it stream: end it as the overlay does (a cut-off
             // answer keeps its words and says it stopped).
             try {
@@ -2753,18 +3668,58 @@ export function initializeIpcHandlers(appState: AppState): void {
               if (!v3Truncated) {
                 try {
                   const {
-                    recordAnswerSummary,
+                    recordAnswerSummary, finishedTurnKey,
                   } = require('./context-intelligence/question/conversation-state-store');
                   // Third argument is what makes a screenshot survive its own
                   // turn: the description enters the conversation ring, so a
                   // later "what was in that screenshot?" has something to read.
                   // The key MUST match the one the scope above was built with,
                   // or this writes a ring nothing ever reads.
-                  recordAnswerSummary(
-                    v3ConversationSessionId(appState, senderId),
+                  // The key the turn STARTED under: a meeting starting while it
+                  // streamed must not move it to another ring, and a meeting
+                  // that ENDED took its ring with it, so the turn is not kept.
+                  const ringKey = v3ConversationKey;
+                  const ringOpen = finishedTurnKey(ringKey, v3ConversationSessionId(appState, senderId)) !== null;
+                  const { SCREEN_BEING_READ, SCREEN_NOT_TRANSCRIBED } = require('./services/screen/screenDescription') as
+                    typeof import('./services/screen/screenDescription');
+                  // A screenshot whose first reading came back empty was still
+                  // SHARED: recorded with no marker, a failed transcription below
+                  // left later turns told no screenshot was ever sent.
+                  const screenPlaceholder = v3ScreenDescription || (imagePaths?.length ? SCREEN_BEING_READ : undefined);
+                  const turn = ringOpen ? recordAnswerSummary(
+                    ringKey,
                     finalText,
-                    v3ScreenDescription || undefined,
-                  );
+                    screenPlaceholder,
+                    // THIS turn's question, captured when it started. Read from
+                    // the state at write time instead, a hotkey or Auto Answer
+                    // turn that advanced the same meeting ring while this one
+                    // streamed filed this answer, and its screenshot, under the
+                    // other turn's question.
+                    v3Question.trim() || undefined,
+                    { screenSource: (require('./context-intelligence/question/conversation-state') as
+                      typeof import('./context-intelligence/question/conversation-state')).screenSourceKey({ imagePaths }) },
+                  ) : null;
+                  // The screen text above is the ANSWERING pre-pass's paraphrase
+                  // ("your build failed due to disk quota"), with the error code
+                  // and ticket id a follow-up asks for already gone. Replaced by
+                  // a dedicated transcription, as What-to-answer does, after the
+                  // answer and off its path.
+                  if (turn && imagePaths?.length && !v3ScreenIsTranscription) {
+                    const { transcribeScreenForMemory } = require('./services/screen/screenTranscription') as
+                      typeof import('./services/screen/screenTranscription');
+                    const { attachScreenToAnsweredTurn } = require('./context-intelligence/question/conversation-state-store') as
+                      typeof import('./context-intelligence/question/conversation-state-store');
+                    // A turn that skipped the describe call before its answer
+                    // gets that call AFTER it, if the transcription fails.
+                    void transcribeScreenForMemory(imagePaths, v3Question.trim() || undefined,
+                      v3ScreenEvidence ? { backupDescribe: 'manual_use_screen' } : {})
+                      .catch((): string => '')
+                      .then((screenText) => {
+                        if (screenText) attachScreenToAnsweredTurn(ringKey, finalText, screenText, { turn, placeholder: screenPlaceholder });
+                        else if (screenPlaceholder === SCREEN_BEING_READ) attachScreenToAnsweredTurn(ringKey, finalText, SCREEN_NOT_TRANSCRIBED, { turn, placeholder: screenPlaceholder });
+                      })
+                      .catch(() => { /* the pre-pass text stays */ });
+                  }
                 } catch { /* continuity only */ }
                 try {
                   // The user/answer PAIR is the antecedent unit for follow-up
@@ -2782,8 +3737,10 @@ export function initializeIpcHandlers(appState: AppState): void {
               } // end answer-side sinks
               try {
                 const im = appState.getIntelligenceManager();
-                im?.addTranscript?.({ text: String(message || ''), speaker: 'user', timestamp: Date.now(), final: true, origin: 'manual_chat' }, true);
-                if (!v3Truncated) im?.addAssistantMessage?.(finalText, undefined, 'manual_chat');
+                if (!questionOnRecordAsSpeech) {
+                  im?.addTranscript?.({ text: String(message || ''), speaker: 'user', timestamp: Date.now(), final: true, origin: 'manual_chat' }, true);
+                }
+                if (!v3Truncated) im?.addAssistantMessage?.(finalText, forThisTurn(undefined), 'manual_chat');
                 // Usage too: ai_interactions ("usage" in Meeting Notes) is
                 // populated solely from SessionTracker's usage log at
                 // saveMeeting time. Every legacy exit logs it; without this,
@@ -2822,6 +3779,13 @@ export function initializeIpcHandlers(appState: AppState): void {
             }
           }
         } catch (v3Err: any) {
+          // Replaced by a newer question (2026-11-06): main aborted this stream
+          // for it, and some providers throw on the abort. Not a V3 defect, and
+          // nobody is waiting for this answer: no legacy run, no fallback count.
+          if (_chatStreamsBySender.get(senderId)?.streamId !== myStreamId) {
+            console.log('[ContextIntelligenceV3] manual-chat stream replaced by a newer question; not falling back', { streamId: myStreamId });
+            return null;
+          }
           // A defect in the new path must not take the surface down: fall through
           // to legacy rather than failing the answer — but the reversion is
           // COUNTED and logged, because a silent fallback reverts five source-
@@ -2851,14 +3815,27 @@ export function initializeIpcHandlers(appState: AppState): void {
         try {
           if (!_convoCleanupRegistered.has(senderId)) {
             _convoCleanupRegistered.add(senderId);
+            // The window's OWN out-of-meeting ring, decided now. MUST be the key
+            // the writers use outside a meeting: this was String(senderId)
+            // while writes moved to v3ConversationSessionId, which left "clear"
+            // deleting an empty bucket and the real ring alive behind it.
+            //
+            // And never the meeting's ring. The key was worked out when the
+            // window was DESTROYED, which mid-meeting is `m:<meeting>`: closing
+            // or reloading the launcher wiped the history the overlay's typed
+            // chat and hotkeys were using, every screenshot included, while the
+            // window's own ring was left behind. The meeting's ring is the
+            // engine's to clear, when the meeting ends.
+            let ownRingKey: string | null = null;
+            try {
+              ownRingKey = (require('./context-intelligence/question/conversation-state-store') as
+                typeof import('./context-intelligence/question/conversation-state-store'))
+                .outOfMeetingConversationKey({ id: senderId, isOverlay: isOverlaySender(appState, senderId) });
+            } catch { /* noop */ }
             event.sender?.once?.('destroyed', () => {
               _convoCleanupRegistered.delete(senderId);
               try { _manualConversationMemory.clearSession(String(senderId)); } catch { /* noop */ }
-              // MUST be the same key the writers use. This was String(senderId)
-              // while writes moved to v3ConversationSessionId, which would have
-              // left "clear" deleting an empty bucket and the real ring — the
-              // user's screenshots included — alive behind it.
-              try { require('./context-intelligence/question/conversation-state-store').clearConversationState(v3ConversationSessionId(appState, senderId)); } catch { /* noop */ }
+              try { if (ownRingKey) require('./context-intelligence/question/conversation-state-store').clearConversationState(ownRingKey); } catch { /* noop */ }
             });
           }
         } catch { /* noop */ }
@@ -2891,7 +3868,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             // Same rule as the main record site below: a spoken question the
             // mic already stored is not stored again as typed chat.
             questionOnRecordAsSpeech = options?.liveQuestion === true
-              && spokenLineAlreadyInTranscript(intelligenceManager.getCurrentMeetingTranscript(), message, Date.now());
+              && spokenLineAlreadyInTranscript(intelligenceManager.getCurrentMeetingTranscript(SPOKEN_DEDUPE_TAIL_LINES), message, Date.now());
             if (!questionOnRecordAsSpeech) {
               intelligenceManager.addTranscript(
                 { text: message, speaker: 'user', timestamp: Date.now(), final: true, origin: 'manual_chat' },
@@ -2975,7 +3952,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         // duplicate. Checked against the transcript rather than assumed from
         // the flag, so a question whose STT final never landed is still kept.
         questionOnRecordAsSpeech = options?.liveQuestion === true
-          && spokenLineAlreadyInTranscript(intelligenceManager.getCurrentMeetingTranscript(), message, Date.now());
+          && spokenLineAlreadyInTranscript(intelligenceManager.getCurrentMeetingTranscript(SPOKEN_DEDUPE_TAIL_LINES), message, Date.now());
         if (!questionOnRecordAsSpeech) {
           intelligenceManager.addTranscript(
             {
@@ -2999,11 +3976,8 @@ export function initializeIpcHandlers(appState: AppState): void {
 
         let fullResponse = '';
 
-        // Per-request latency trace (MEASURE_LATENCY=true prints a stage
-        // breakdown to the console so we can see exactly where the wall time
-        // goes: pre-work in streamChat → provider first token → stream).
-        const chatTrace = new PiLatencyTrace({ source: 'manual' });
-        chatTrace.mark('question_submitted');
+        // The latency trace (chatTrace) started when this question arrived, at
+        // the top of the handler, so it counts the V3 routing before this point.
 
         // Intelligence OS — observe-only per-answer trace (Phase 1 wiring). Returns a
         // zero-cost NO-OP when intelligence_trace_enabled is off (default), so this
@@ -3541,13 +4515,11 @@ export function initializeIpcHandlers(appState: AppState): void {
         // profile (release 2026-06-07c). A provided `context` string counts as prior
         // context, so a follow-up with pasted context still flows normally.
         //
-        // SAFETY ORDERING (code-review 2026-06-07c): this runs BEFORE the stealth/
-        // safety route, which is sound because `isBareFollowUp` only matches
-        // content-free single fragments ("why", "and", "continue", "explain") — a
-        // stealth/evasion ask is necessarily multi-word ("how do I stay undetected"),
-        // so it can never be classified bare and short-circuited here. The emitted
+        // ORDERING NOTE: this runs early because `isBareFollowUp` only matches
+        // content-free single fragments ("why", "and", "continue", "explain") —
+        // any multi-word question passes through to normal routing. The emitted
         // clarification is a fixed safe string. If `isBareFollowUp` is ever broadened,
-        // re-verify it cannot swallow a stealth ask.
+        // re-verify it cannot swallow a multi-word ask.
         // Manual regression 2026-06-12: the gate previously checked only the
         // explicit `context` param — the rolling transcript snapshot captured
         // above was IGNORED, so "why?" / "explain" mid-lecture emitted a generic
@@ -3642,7 +4614,6 @@ export function initializeIpcHandlers(appState: AppState): void {
         // source-aware evidence, but it must NOT write the final user-visible answer.
         // Selected evidence is packed into a compact prompt block and the provider
         // writes the final answer below through the normal streamChat path.
-        const isStealthChat = isStealthEvasionQuestion(message);
 
         // ── CONTEXT OS CLARIFICATION SHORT-CIRCUIT (Phase 4, invariant 14) ──
         // When the kernel resolves sourceOwner='clarify' (a general/ambiguous
@@ -3665,7 +4636,6 @@ export function initializeIpcHandlers(appState: AppState): void {
             && require('./intelligence/context-os').clarificationShortCircuitEnabled()
             && !isCodingChat
             && !imagePaths?.length
-            && !isStealthChat
             // A clarify born of a reference-bound mode with ZERO files is not
             // actionable — nothing to disambiguate into (2026-08-11). Same
             // predicate as the WTA twin; see refusalPolicy.ts.
@@ -3914,8 +4884,6 @@ export function initializeIpcHandlers(appState: AppState): void {
           && isIntelligenceFlagEnabled('contextOsMultiFamilyEvidenceEnabled');
         const profileEvidenceEligible = !imagePaths?.length && !isCodingChat
           && !isAssistantIdentityQuestion(message)
-          && !isStealthChat
-          && answerPlan.answerType !== 'ethical_usage_answer'
           && answerPlan.answerType !== 'project_link_answer'
           && answerPlan.answerType !== 'source_code_evidence_answer'
           && answerPlan.answerType !== 'project_about_answer'
@@ -3936,7 +4904,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         // it must not contain profile facts and is not authoritative memory.
         if (manualOwnership?.shouldClarifyInsteadOfProfile && !_ownerEnforcementOff
             && require('./intelligence/context-os').clarificationShortCircuitEnabled()
-            && !isCodingChat && !imagePaths?.length && !isStealthChat) {
+            && !isCodingChat && !imagePaths?.length) {
           try {
             const { buildSourceSwitchClarification } = require('./llm/sourceOwnership');
             const clarify = buildSourceSwitchClarification(
@@ -4007,7 +4975,17 @@ export function initializeIpcHandlers(appState: AppState): void {
                 contract: manualSourceContract,
                 evidence: evidenceRoute,
                 styleInstructions: formatAnswerPlanForPrompt(answerPlan, false),
-                maxAnswerWords: answerPlan.answerStyle === 'detailed' ? 180 : 90,
+                // The Answer length setting moves this on the live surface only,
+                // like the per-turn LENGTH line; the launcher keeps 90. A length
+                // in the mode's Real-time prompt wins on both: no target stated.
+                maxAnswerWords: (() => {
+                  try {
+                    const { registeredInstructionsSetLength } = require('./llm/userInstructionContract') as typeof import('./llm/userInstructionContract');
+                    if (registeredInstructionsSetLength(manualActiveMode?.id ?? null)) return null;
+                    const { profileAnswerWordCap, getRegisteredAnswerLength } = require('./llm/answerLength') as typeof import('./llm/answerLength');
+                    return profileAnswerWordCap(answerPlan.answerStyle, answerSurface === 'live' ? getRegisteredAnswerLength() : 'smart');
+                  } catch { return answerPlan.answerStyle === 'detailed' ? 180 : 90; }
+                })(),
               });
               const profileJitBlock = `${profileJitPrompt.systemPrompt}\n\n${profileJitPrompt.userPrompt}`;
               context = context ? `${profileJitBlock}\n\n${context}` : profileJitBlock;
@@ -4093,13 +5071,13 @@ export function initializeIpcHandlers(appState: AppState): void {
         }
 
         // Answer types whose deterministic TEMPLATE carries non-negotiable
-        // behavior the model MUST follow — the safety decline (stealth/evasion),
-        // the no-invented-link rule, the no-hallucinated-source-code rule, and the
-        // grounded product-about rule. For these we inject the answer contract into
-        // the prompt (like coding) so the template reaches the model, and we drop
-        // the rolling 100s context (it would dilute the contract). Release 2026-06-06b.
+        // behavior the model MUST follow — the no-invented-link rule, the
+        // no-hallucinated-source-code rule, and the grounded product-about rule.
+        // For these we inject the answer contract into the prompt (like coding)
+        // so the template reaches the model, and we drop the rolling 100s context
+        // (it would dilute the contract). Release 2026-06-06b.
         const CONTRACT_ENFORCED_TYPES = new Set([
-          'ethical_usage_answer', 'project_link_answer',
+          'project_link_answer',
           'source_code_evidence_answer', 'project_about_answer',
         ]);
         const isContractEnforced = CONTRACT_ENFORCED_TYPES.has(answerPlan.answerType);
@@ -4470,8 +5448,6 @@ export function initializeIpcHandlers(appState: AppState): void {
         let coordinatorGovernedProfileEvidence = false;
         if (!isCodingChat
             && !selectedProfileEvidence
-            && !isStealthChat
-            && answerPlan.answerType !== 'ethical_usage_answer'
             && turnContract
             && manualTurnSourceDecision
             && coordinatorInScopeKinds
@@ -4666,6 +5642,29 @@ export function initializeIpcHandlers(appState: AppState): void {
         if (skillPromptBlock) {
           context = context ? `${skillPromptBlock}\n\n${context}` : skillPromptBlock;
         }
+        // What the user told the app about themselves, on the legacy transport
+        // too (2026-11-09): About you, the mode's Real-time prompt facts, and
+        // "Use in every answer" skills. A V3 turn whose provider fails falls
+        // back HERE, and live the skill then vanished (a "write in Spanish"
+        // skill on, a typed question came back in English). Same scoping as the
+        // V3 call: this turn's answer type and mode; the typed /name skill is
+        // excluded so it is not carried twice.
+        {
+          const personalBlock = (require('./services/answerPersonalContext') as typeof import('./services/answerPersonalContext')).personalContextBlockForAnswers({
+            answerType: answerPlan.answerType,
+            modeId: manualActiveMode?.id ?? null,
+            explicitSkillId: activatedSkillId,
+          });
+          // AFTER the rest: an over-budget context is trimmed from its head.
+          if (personalBlock) context = context ? `${context}\n\n${personalBlock}` : personalBlock;
+          // The user's repositories (#781), which the V3 composer carries as code_repos.
+          const codeReposBlock = await (require('./services/answerPersonalContext') as typeof import('./services/answerPersonalContext')).codeReposBlockForAnswers(message);
+          if (codeReposBlock) context = context ? `${context}\n\n${codeReposBlock}` : codeReposBlock;
+        }
+        const legacyWebSearchBlock = await webSearchBlockPromise;
+        if (legacyWebSearchBlock) {
+          context = context ? `${context}\n\n${legacyWebSearchBlock}` : legacyWebSearchBlock;
+        }
 
         // Use CHAT_MODE_PROMPT for general chat — bypasses the interview-copilot
         // framing in HARD_SYSTEM_PROMPT/ASSIST_MODE_PROMPT that was causing coding
@@ -4760,14 +5759,10 @@ export function initializeIpcHandlers(appState: AppState): void {
           // processQuestion, cache create, provider connect) lazily on the first
           // `for await` pull — so the gap between this mark and first_useful_token
           // below is exactly the pre-work + provider TTFT we're hunting.
-          // A pure SAFETY answer (stealth/evasion decline) must not run the
-          // knowledge intercept at all — no profile, no intro, no candidate
-          // grounding belongs in a policy redirect (release 2026-06-06b).
-          const isSafetyAnswer = answerPlan.answerType === 'ethical_usage_answer';
-          // A mode without Profile Intelligence never runs the knowledge
-          // intercept either (LLMHelper re-checks the same rule; this keeps the
-          // decision visible in the trace line below).
-          const ignoreKnowledge = isCodingChat || isSafetyAnswer || !manualProfileIntelligenceAllowed ? true : options?.ignoreKnowledgeMode;
+          // A coding answer must not run the knowledge intercept at all — no
+          // profile, no intro, no candidate grounding belongs in a policy redirect
+          // (release 2026-06-06b).
+          const ignoreKnowledge = isCodingChat || !manualProfileIntelligenceAllowed ? true : options?.ignoreKnowledgeMode;
           iTrace.lifecycle('evidence_selected', {
             selectedEvidenceCount: selectedProfileEvidence?.items.length ?? 0,
             renderedEvidenceCount: selectedProfileEvidence?.items.length ?? 0,
@@ -4792,7 +5787,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             context,
             systemPromptOverride,
             ignoreKnowledge,
-            isCodingChat || isSafetyAnswer, // skipModeInjection; safety/coding must not pull active-mode resume/JD/reference context
+            isCodingChat, // skipModeInjection; coding must not pull active-mode resume/JD/reference context
             [],    // extraDataScopes
             myController.signal,
             // Coding gets a small reasoning budget (correctness); everything else
@@ -4877,7 +5872,13 @@ export function initializeIpcHandlers(appState: AppState): void {
             },
           ];
           llmHelper.rememberAnswerCall?.(myController.signal, _manualAnswerArgs);
-          const stream = llmHelper.streamChat(..._manualAnswerArgs);
+          // WithOutcome, as the V3 path: a provider that breaks off after its
+          // first words ends the stream quietly, and only the outcome says so.
+          const { stream, outcome: manualStreamOutcome } = llmHelper.streamChatWithOutcome(..._manualAnswerArgs);
+          // Set where a regeneration or a fixed line REPLACES the streamed
+          // answer: that one was not cut off. Rewrites of the same text
+          // (sanitise, humanise, opener strip) leave it false.
+          let manualAnswerReplaced = false;
 
           // Coding chat STREAMS LIVE through a gate that holds tokens only until
           // the first "## " heading is confirmed (never code-first), then passes
@@ -5029,7 +6030,10 @@ export function initializeIpcHandlers(appState: AppState): void {
             inputTokens: _estimatePerfTokens(`${message ?? ''}${context ?? ''}`),
             isUserCancelled: () => manualSuperseded || myController?.signal.aborted === true,
             onDiagnostics: (record) => {
-              if (record.terminationReason === 'done') return;
+              if (record.terminationReason === 'done') {
+                if (record.heldPastStallMs > 0) console.log('[Perf] manual chat answer held past the stall budget', record);
+                return;
+              }
               console.log('[Perf] manual chat turn ended early', record);
             },
           });
@@ -5131,6 +6135,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             finalGenerationMode = 'provider_error_no_answer';
             sessionWriteDecision = decideSessionWritePolicy({ finalGenerationMode, validationOk: false, criticalViolations: ['provider_timeout_no_answer'] });
             fullResponse = fb;
+            manualAnswerReplaced = true; // a different answer now, not the cut one
             sendChunk(fb);
             chatTrace.mark('fallback_answer_used' as any, { answerType: answerPlan.answerType, finalGenerationMode });
           }
@@ -5251,6 +6256,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                 const regenHasClosedFence = /```[a-zA-Z0-9_+\-]*\n[\s\S]*?```/.test(regenTrim);
                 if (regenTrim.length >= 20 && regenHasClosedFence && checkCodeCompleteness(regenTrim).ok) {
                   fullResponse = regenTrim;
+                  manualAnswerReplaced = true; // a different answer now, not the cut one
                   finalText = regenTrim;
                   // Re-strip <verification_spec>: the regen prompt includes the
                   // contract which teaches the model to emit a hidden spec block. The
@@ -5338,6 +6344,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                 // answer with another truncated one).
                 if (regenTrim.length >= 20 && checkCodeCompleteness(regenTrim).ok) {
                   fullResponse = regenTrim;
+                  manualAnswerReplaced = true; // a different answer now, not the cut one
                   finalText = regenTrim;
                   piTelemetry.emit('pi_context_policy_applied', { answerType: answerPlan.answerType, via: 'code_regenerated_complete' });
                 }
@@ -5693,6 +6700,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                 piTelemetry.emit('pi_assistant_voice_misfire_repaired', { answerType: answerPlan.answerType, reason: misfire.reason, regenerated: Boolean(regenerated) });
                 console.warn('[ProfileIntelligence] assistant-voice identity/refusal misfire', { answerType: answerPlan.answerType, reason: misfire.reason, regenerated: Boolean(regenerated) });
                 fullResponse = regenerated ?? honest;
+                manualAnswerReplaced = true; // a different answer now, not the cut one
                 finalText = regenerated ?? honest;
               }
             } catch (avErr: any) {
@@ -5773,8 +6781,16 @@ export function initializeIpcHandlers(appState: AppState): void {
               // deterministic trimmer was REMOVED because it cropped the conclusion off long
               // answers — so we NEVER trim here, we only measure the answer for telemetry (the
               // coarse length class + word count). The answer text is left exactly as produced.
-              const budget = applySpeakabilityBudget(fullResponse, answerPlan.answerType, answerPlan.answerStyle as any, message, isCodingChat);
-              piTelemetry.emit('pi_context_policy_applied', { answerType: answerPlan.answerType, via: 'speakability_measured', speakabilityClass: budget.speakability_class, markerCount: budget.spoken_word_count });
+              // Measured against the Answer length setting, the target this path's
+              // <answer_contract> stated (formatAnswerPlanForPrompt reads the same setting).
+              const measuredLength = (() => {
+                try {
+                  const { getRegisteredAnswerLength } = require('./llm/answerLength') as typeof import('./llm/answerLength');
+                  return getRegisteredAnswerLength();
+                } catch { return 'smart' as const; }
+              })();
+              const budget = applySpeakabilityBudget(fullResponse, answerPlan.answerType, answerPlan.answerStyle as any, message, isCodingChat, measuredLength, { documentOpenQuestion: answerPlan.documentOpenQuestion });
+              piTelemetry.emit('pi_context_policy_applied', { answerType: answerPlan.answerType, via: 'speakability_measured', speakabilityClass: budget.speakability_class, markerCount: budget.spoken_word_count, answerLength: measuredLength });
               // Visible scaffold in a DEFAULT-style answer (user didn't ask for
               // structure): compress to the speakable form. detectAnswerStyle
               // already ran inside planAnswer (answerStyle on the plan).
@@ -6362,6 +7378,7 @@ export function initializeIpcHandlers(appState: AppState): void {
               } catch { propertyUnsupported = false; }
               if (propertyUnsupported && propertyRefusalLine) {
                 fullResponse = propertyRefusalLine;
+                manualAnswerReplaced = true; // a different answer now, not the cut one
                 finalText = propertyRefusalLine;
                 // An evidence-refusal is honest but not authoritative memory.
                 blockedFromSessionTracker = true;
@@ -6653,6 +7670,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                   && regenContractHonored;
                 if (regenValid) {
                   fullResponse = regenTrim;
+                  manualAnswerReplaced = true; // a different answer now, not the cut one
                   finalText = regenTrim;
                   _attr.assistant_voice_guard_triggered = true;
                   piTelemetry.emit('pi_doc_grounded_regenerated', { reason });
@@ -6707,6 +7725,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             if (_isNoActionOut(rawResponseForVerify) || _isNoActionOut(fullResponse)) {
               const fb = "I don't have enough context from the conversation to answer that yet.";
               fullResponse = fb;
+              manualAnswerReplaced = true; // a different answer now, not the cut one
               finalText = fb;
               finalGenerationMode = 'provider_error_no_answer';
               sessionWriteDecision = decideSessionWritePolicy({
@@ -6771,7 +7790,21 @@ export function initializeIpcHandlers(appState: AppState): void {
             // the streamed answer was already valid, finalText is undefined and the
             // already-streamed tokens stand. streamId (audit finding #3) lets the
             // renderer ignore a stale done from a superseded stream.
-            event.sender.send('gemini-stream-done', { ...(finalText ? { finalText } : {}), streamId: myStreamId });
+            // Cut short (2026-11-29): say so under the answer, as the V3 path
+            // does, unless a regeneration or fixed line replaced it.
+            const manualIncomplete = manualStreamOutcome.truncated === true && !manualAnswerReplaced;
+            if (manualIncomplete) {
+              console.warn('[IPC] manual chat answer (legacy path) is INCOMPLETE — not storing it as conversation history', {
+                streamId: myStreamId,
+                reason: manualStreamOutcome.reason,
+                chars: fullResponse.length,
+              });
+            }
+            event.sender.send('gemini-stream-done', {
+              ...(finalText ? { finalText } : {}),
+              streamId: myStreamId,
+              ...(manualIncomplete ? { incomplete: true, incompleteReason: manualStreamOutcome.reason } : {}),
+            });
             // Compile-only syntax check of fenced JavaScript (observe-only).
             try { require('./llm/codeVerification/syntaxCheckReport').observeAnswerJsSyntax(finalText ?? fullResponse, 'manual_chat_legacy'); } catch { /* observe only */ }
             chatTrace.mark('response_completed', { chars: fullResponse.length, repaired: Boolean(finalText) });
@@ -6784,7 +7817,9 @@ export function initializeIpcHandlers(appState: AppState): void {
               });
             commitTrace(iTrace);
             try {
-              PhoneMirrorService.getInstance().publishDone(String(myStreamId), fullResponse);
+              // Cut off: the phone ends it as the overlay does, as on V3.
+              if (manualIncomplete) PhoneMirrorService.getInstance().publishError(String(myStreamId), 'it was cut off');
+              else PhoneMirrorService.getInstance().publishDone(String(myStreamId), fullResponse);
             } catch (_) {
               /* noop */
             }
@@ -6799,7 +7834,23 @@ export function initializeIpcHandlers(appState: AppState): void {
             // do_not_store decision. It must NOT become authoritative
             // conversational memory or be logged as a real turn. blockedFromSessionTracker
             // (the doc-grounded validator gate) is kept as a separate guard.
-            if (fullResponse.trim().length > 0
+            // A cut-off answer never becomes history (2026-11-29, as V3): it
+            // would be replayed as a complete answer to the next follow-up. The
+            // call still counts as usage, marked synthetic so
+            // getRecentManualTurn does not feed it back into the next prompt.
+            if (manualIncomplete && fullResponse.trim().length > 0 && !contextChangedSinceAsk()) {
+              try {
+                intelligenceManager.pushUsage?.({
+                  type: 'chat',
+                  timestamp: Date.now(),
+                  question: String(message || ''),
+                  answer: fullResponse,
+                  source: 'manual_chat',
+                  synthetic: true,
+                  imagePaths,
+                });
+              } catch { /* usage only */ }
+            } else if (fullResponse.trim().length > 0
                 && !blockedFromSessionTracker
                 && !sessionWriteDecision.blockedFromSessionTracker
                 && !contextChangedSinceAsk()) {
@@ -7159,6 +8210,9 @@ export function initializeIpcHandlers(appState: AppState): void {
   // already-running process until the app is relaunched.
   safeHandle('restart-app', () => {
     console.log('[IPC] restart-app requested');
+    // app.exit skips before-quit: say it was a restart, or the next launch
+    // reads this run as one that vanished (app_run_ended).
+    try { require('./utils/lifecycleTracker').LifecycleTracker.getInstance().markRestart('restart-app'); } catch { /* best-effort */ }
     app.relaunch();
     app.exit(0);
   });
@@ -7175,6 +8229,8 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('delete-meeting', async (_, id: string) => {
+    // A shared meeting's link goes off with it: DatabaseManager.deleteMeeting
+    // tells meetingDeleteObservers, which share links observe (outputsIpc).
     return DatabaseManager.getInstance().deleteMeeting(id);
   });
 
@@ -7245,6 +8301,14 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('window-close', async () => {
     appState.getWindowHelper().closeWindow();
   });
+
+  safeHandle('get-quit-when-closing-without-tray', () =>
+    SettingsManager.getInstance().get('quitWhenClosingWithoutTray') !== false
+  );
+
+  safeHandle('set-quit-when-closing-without-tray', (_, enabled: unknown) =>
+    typeof enabled === 'boolean' && SettingsManager.getInstance().set('quitWhenClosingWithoutTray', enabled)
+  );
 
   safeHandle('window-is-maximized', async () => {
     return appState.getWindowHelper().isMainWindowMaximized();
@@ -7323,6 +8387,14 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('set-open-at-login', async (_, openAtLogin: boolean) => {
     // Explicitly point to executable for production reliability
     setOpenAtLogin(app, process.platform, openAtLogin, app.getPath('exe'));
+    // The user chose: a pending fresh-install default (e.g. a DMG launch on
+    // macOS) must not override it later. See utils/openAtLoginDefault.ts.
+    // If that marker cannot be saved, say so: the default could otherwise turn
+    // the login item back on at a later launch, against the choice just made.
+    if (SettingsManager.getInstance().get('openAtLoginDefault') !== 'done'
+      && !SettingsManager.getInstance().set('openAtLoginDefault', 'done')) {
+      return { success: false, error: 'settings_store_degraded' };
+    }
     return { success: true };
   });
 
@@ -7461,11 +8533,87 @@ export function initializeIpcHandlers(appState: AppState): void {
     return { success: true };
   });
 
+  // Whether the running meeting captures no audio (it started with Ambient AI
+  // Chat on and nothing has started a capture since). Changes are pushed as
+  // 'meeting-audio-capture'.
+  safeHandle('meeting:get-audio-capture', async () => {
+    return { withoutAudio: appState.isMeetingWithoutAudio() };
+  });
+
   safeHandle('get-auto-answer-enabled', async () => {
     return appState.getAutoAnswerEnabled();
   });
 
+  // Who may run Auto Answer, and whether this user's meetings are shared
+  // (autoAnswerAccess.ts). basis 'pro' | 'sharing' | 'none'.
+  safeHandle('auto-answer:get-access', async () => {
+    const SettingsManager = require('./services/SettingsManager').SettingsManager;
+    const consent = SettingsManager.getInstance().get('autoAnswerTrainingConsent') ?? null;
+    const access = appState.getAutoAnswerAccess();
+    return { available: appState.isAutoAnswerAvailable(), allowed: access.allowed, basis: access.basis, uploads: access.uploads, consent, enabled: appState.getAutoAnswerEnabled() };
+  });
+
+  // Agree to share (free users: unlocks Auto Answer; Pro: the opt-in), or withdraw.
+  // Withdrawing for a free user leaves the toggle as it is but Auto Answer stops
+  // (isAutoAnswerActive), and nothing more is uploaded.
+  safeHandle('auto-answer:set-training-consent', async (_, granted: boolean) => {
+    const ok = appState.setAutoAnswerTrainingConsent(Boolean(granted));
+    return ok ? { success: true } : { success: false, error: 'Settings store is unavailable; the change was not saved.' };
+  });
+
+  // The Auto Answer model: a paid, private download for API keys and Pro
+  // (premium/electron/autoAnswer/decider/deciderModelInstaller.ts), and its
+  // before/after judge-call card (deciderSavings.ts, numbers only).
+  // judgeViaNatively: Natively API is the selected AI (or the judge's only
+  // route), so the card's estimate says "Natively API" instead of a model
+  // name (Evin 2026-11-14), even when another key would judge first.
+  const autoAnswerModelState = () => {
+    const llm = appState.processingHelper?.getLLMHelper?.();
+    return {
+      install: appState.deciderInstaller().status(),
+      savings: appState.deciderSavings().summary(),
+      judgeViaNatively: llm?.getCurrentModelId?.() === 'natively' || llm?.judgeRunsOnNatively?.() === true,
+    };
+  };
+  safeHandle('auto-answer-model:get-status', async () => autoAnswerModelState());
+  safeHandle('auto-answer-model:install', async () => {
+    const send = (install: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('auto-answer-model:progress', install);
+      }
+    };
+    const result = await appState.deciderInstaller().install(send);
+    if (result.state === 'installed') {
+      appState.deciderSavings().markInstalled();
+      appState.resetAutoAnswerDecider();
+    }
+    return autoAnswerModelState();
+  });
+  safeHandle('auto-answer-model:remove', async () => {
+    // Stop the worker first: Windows will not delete a graph a process still has open.
+    appState.resetAutoAnswerDecider();
+    const installer = appState.deciderInstaller();
+    installer.remove();
+    if (installer.installedDir()) {
+      await new Promise((r) => setTimeout(r, 3500)); // the utility process's stop grace (deciderUtilityHost.ts)
+      installer.remove();
+    }
+    if (!installer.installedDir()) appState.deciderSavings().markRemoved();
+    return autoAnswerModelState();
+  });
+
   safeHandle('set-auto-answer-enabled', async (_, enabled: boolean) => {
+    // Auto Answer is Pro or trial, or free with training-data sharing
+    // (premium/electron/autoAnswer/autoAnswerAccess.ts). Switching off is always free.
+    if (enabled) {
+      const access = appState.getAutoAnswerAccess();
+      if (!access.allowed && access.error === 'auto_answer_unavailable') {
+        return { success: false, error: access.error, message: 'Auto Answer is not part of this build.' };
+      }
+      if (!access.allowed) {
+        return { success: false, error: access.error, message: 'Auto Answer is part of Natively Pro. You can also use it for free by sharing the transcripts of meetings where it runs.' };
+      }
+    }
     const persisted = appState.setAutoAnswerEnabled(Boolean(enabled));
     return persisted
       ? { success: true }
@@ -7773,10 +8921,16 @@ export function initializeIpcHandlers(appState: AppState): void {
       })();
       const screenStorePre = require('./services/screen/ScreenshotDescriptionStore') as
         typeof import('./services/screen/ScreenshotDescriptionStore');
+      const { getTranscriptionByNames } = require('./services/screen/screenTranscription') as
+        typeof import('./services/screen/screenTranscription');
       for (let i = rawTurns.length - 1; i >= 0; i -= 1) {
         if (!rawTurns[i].imagePaths.length) continue;
         try {
-          const described = screenStorePre.getDescriptionForImageSet(rawTurns[i].imagePaths);
+          // By the files' bytes; once the queue has deleted them, by their
+          // names (2026-11-06), or the screen of an older turn was lost.
+          const described = screenStorePre.getDescriptionForImageSet(rawTurns[i].imagePaths)
+            || getTranscriptionByNames(rawTurns[i].imagePaths)
+            || null;
           // A description made while that screenshot was being kept on this
           // device goes only to a provider on this device; anyone else gets a
           // note that a screenshot was there (never a silent gap). The note
@@ -7818,10 +8972,20 @@ export function initializeIpcHandlers(appState: AppState): void {
       // shared transcription cache the main live path populates: a screenshot it
       // has already transcribed reaches a Direct follow-up as text, cheaper than
       // the bytes and outliving them.
+      const { getBackupScreenRead } = require('./services/screen/screenTranscription') as
+        typeof import('./services/screen/screenTranscription');
       history = rawTurns.map((turn, index) => {
         const canonicalPaths = turn.imagePaths
           .map((rendererPath) => validated.get(rendererPath) ?? null)
           .filter((canonicalPath): canonicalPath is string => Boolean(canonicalPath));
+        // A screen that was never transcribed (the read failed) and whose bytes
+        // are not carried (deleted, or past the payload's slots) is described by
+        // its backup read, when one was kept (2026-11-06). Only then: a turn
+        // with a description is sent as text, and its bytes say more than a
+        // short read does.
+        const backupRead = !describedByTurn.has(index) && turn.imagePaths.length && !canonicalPaths.length
+          ? getBackupScreenRead(turn.imagePaths)
+          : '';
         return Object.freeze({
           role: turn.role,
           content: turn.content,
@@ -7830,7 +8994,8 @@ export function initializeIpcHandlers(appState: AppState): void {
           // ONE lookup per turn, keyed on the turn's whole attachment set —
           // which is what a description actually describes.
           // Reuses the pre-pass result rather than hashing the same files again.
-          imageDescription: describedByTurn.get(index) ?? '',
+          imageDescription: describedByTurn.get(index)
+            ?? (backupRead && keptOnDeviceText(backupRead) && !directSelectionOnDevice ? ON_DEVICE_SCREEN_WITHHELD : backupRead),
         });
       });
       Object.freeze(history);
@@ -7968,8 +9133,23 @@ export function initializeIpcHandlers(appState: AppState): void {
     return { success: true };
   });
 
+  // A ⌘/Ctrl+Y capture's screenshot for formulas its page text could not
+  // carry, when it was still being taken as this request started (#645). Added
+  // before validation, which checks it like any other attachment.
+  const withPageFormulaScreenshot = async (raw: unknown): Promise<unknown> => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    const r = raw as Record<string, unknown>;
+    const page = r.pageContext;
+    const dom = page && typeof page === 'object' ? (page as Record<string, unknown>).dom : undefined;
+    if (typeof dom !== 'string' || (r.imagePaths !== undefined && !Array.isArray(r.imagePaths))) return raw;
+    const merged = await appState.withFormulaScreenshot(dom, r.imagePaths as string[] | undefined);
+    const text = appState.formulaTextFor(dom, merged);
+    if (merged === r.imagePaths && text === dom) return raw;
+    return { ...r, imagePaths: merged, pageContext: { ...(page as Record<string, unknown>), dom: text } };
+  };
+
   safeHandle('direct-assist-stream', async (event, rawRequest: unknown) => {
-    const normalized = normalizeDirectAssistRequest(rawRequest);
+    const normalized = normalizeDirectAssistRequest(await withPageFormulaScreenshot(rawRequest));
     if (normalized.error || !normalized.request) {
       return rejectDirectAssist(
         event.sender,
@@ -8020,6 +9200,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
     let service: DirectAssistService;
     let selection: DirectAssistRequestInput['selection'];
+    let contextWindowTokens: number | undefined;
     try {
       const llmHelper = appState.processingHelper.getLLMHelper();
       const selected = llmHelper.getDirectAssistSelection();
@@ -8027,6 +9208,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         throw new Error('selection_unavailable');
       }
       selection = Object.freeze({ provider: selected.provider, model: selected.model });
+      contextWindowTokens = llmHelper.getDirectAssistContextWindowTokens(selection);
       service = new DirectAssistService(llmHelper);
     } catch {
       return rejectDirectAssist(
@@ -8056,8 +9238,8 @@ export function initializeIpcHandlers(appState: AppState): void {
     // referenceFiles and meetingTranscript are always server-computed, not
     // taken from the renderer (which never sends either): raw, unchunked,
     // unranked — every attached reference file's full text, and the live
-    // session's last 180s of transcript (the same window the legacy live
-    // auto-answer path already reads via getFormattedContext). Direct Assist
+    // session's recent speech (the durable SPEECH_WINDOW_SECONDS window the
+    // other answer surfaces read). Direct Assist
     // has no retrieval step of its own; this is the entire "evidence", left
     // for the model to read itself. Sizing happens once, downstream, against
     // the real prompt budget.
@@ -8103,9 +9285,39 @@ export function initializeIpcHandlers(appState: AppState): void {
 
     let meetingTranscript = '';
     try {
-      meetingTranscript = appState.getIntelligenceManager()?.getFormattedContext?.(180) ?? '';
+      // The durable speech, as the other answer surfaces read it: the rolling
+      // context is evicted 180 s back, so a question set up earlier arrived
+      // without its setup (PR #793). Unbounded here: the request builder
+      // tails it to the prompt budget (tailTranscriptToFit).
+      meetingTranscript = appState.getIntelligenceManager()?.getFormattedSpeech?.(SPEECH_WINDOW_SECONDS) ?? '';
     } catch (error) {
       console.warn('[direct-assist] live session transcript unavailable, proceeding without it:', (error as Error)?.message);
+    }
+
+    // What the user told the app about themselves (2026-11-09), which every
+    // other answer surface carries: "Use in every answer" skills ride Direct
+    // Assist's own skill slot (merged after a /name skill, never duplicating
+    // it), and About you + the mode's Real-time prompt facts ride its
+    // user-context block. No answer type: Direct Assist never consults the
+    // answer planner (DirectAssistIpcBridge pins that), so the mode's notes come
+    // without their per-type gate — the sensitive ones (pricing floors, salary)
+    // stay out, as for any turn without a type.
+    let directSkill: DirectAssistRequestInput['skill'] = resolvedSkill.skill ?? null;
+    let directManualContext = request.manualContext;
+    try {
+      const personal = require('./services/answerPersonalContext') as typeof import('./services/answerPersonalContext');
+      const ctx = personal.personalContextForAnswers({ explicitSkillId: directSkill?.id ?? null });
+      if (ctx.standingSkills) {
+        directSkill = Object.freeze({
+          id: directSkill?.id ?? 'always-on',
+          name: directSkill?.name ?? 'Use in every answer',
+          instructions: directSkill ? `${directSkill.instructions}\n\n${ctx.standingSkills}` : ctx.standingSkills,
+        });
+      }
+      const facts = personal.renderPersonalContextBlock(ctx, { includeSkills: false });
+      if (facts) directManualContext = directManualContext ? `${directManualContext}\n\n${facts}` : facts;
+    } catch (error) {
+      console.warn('[direct-assist] personal context unavailable, proceeding without it:', (error as Error)?.message);
     }
 
     const directRequest: DirectAssistRequestInput = Object.freeze({
@@ -8113,8 +9325,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       source: request.source,
       selection,
       currentRequest: resolvedSkill.currentRequest,
-      skill: resolvedSkill.skill ?? null,
-      manualContext: request.manualContext,
+      skill: directSkill,
+      manualContext: directManualContext,
       referenceFiles,
       pageContext: request.pageContext,
       history: request.history,
@@ -8124,7 +9336,24 @@ export function initializeIpcHandlers(appState: AppState): void {
       requestedLanguage: request.requestedLanguage,
       requestedFormat: request.requestedFormat,
       maxContextChars: request.maxContextChars,
+      contextWindowTokens,
     });
+
+    // The paired phone gets this answer too, as it streams (before, Direct
+    // Assist never reached it). The overlay retires the legacy answers still
+    // in flight when a Direct request starts; the phone drops them as well.
+    const { mirrorDirectAssistToPhone, supersedeLegacyPhoneAnswers } =
+      require('./services/phoneMirrorLiveAnswers') as typeof import('./services/phoneMirrorLiveAnswers');
+    supersedeLegacyPhoneAnswers();
+    const mirrorToPhone = mirrorDirectAssistToPhone(() => PhoneMirrorService.getInstance(), {
+      requestId: request.requestId,
+      source: request.source,
+      currentRequest: resolvedSkill.currentRequest,
+    });
+    const sendDirectAssistEventAndMirror = (sender: any, payload: any): void => {
+      sendDirectAssistEvent(sender, payload);
+      mirrorToPhone(payload);
+    };
 
     void (async () => {
       let terminalSent = false;
@@ -8142,7 +9371,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       ): void => {
         if (terminalSent) return;
         terminalSent = true;
-        sendDirectAssistEvent(event.sender, payload);
+        sendDirectAssistEventAndMirror(event.sender, payload);
       };
 
       try {
@@ -8154,7 +9383,7 @@ export function initializeIpcHandlers(appState: AppState): void {
           if (streamEvent.type === 'start') {
             if (startSent) throw new Error('duplicate_start');
             startSent = true;
-            sendDirectAssistEvent(event.sender, streamEvent);
+            sendDirectAssistEventAndMirror(event.sender, streamEvent);
             continue;
           }
           if (streamEvent.type === 'delta') {
@@ -8163,7 +9392,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             }
             lastSequence = streamEvent.sequence;
             fullText += streamEvent.text;
-            sendDirectAssistEvent(event.sender, streamEvent);
+            sendDirectAssistEventAndMirror(event.sender, streamEvent);
             continue;
           }
           if (streamEvent.type === 'provider_switch') {
@@ -8174,7 +9403,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             // sequence accounting below: doing so would let this event fall
             // through to the terminal branch and kill the stream the moment
             // a fallback fired.
-            sendDirectAssistEvent(event.sender, streamEvent);
+            sendDirectAssistEventAndMirror(event.sender, streamEvent);
             continue;
           }
           // LATENT TRAP: everything past this line treats an unrecognized
@@ -8202,9 +9431,11 @@ export function initializeIpcHandlers(appState: AppState): void {
             //
             // Fire-and-forget and fully guarded: nothing below may affect the
             // answer that has already been delivered.
+            // If the transcription fails, a short read is kept instead
+            // (2026-11-06); the history below reads it (getBackupScreenRead).
             if (request.imagePaths?.length) {
               void require('./services/screen/screenTranscription')
-                .transcribeScreenForMemory(request.imagePaths, request.currentRequest);
+                .transcribeScreenForMemory(request.imagePaths, request.currentRequest, { backupDescribe: 'manual_use_screen' });
             }
           } else {
             sendTerminal(streamEvent);
@@ -8366,6 +9597,53 @@ export function initializeIpcHandlers(appState: AppState): void {
         win.webContents.send('provider-data-scopes-changed', merged);
       }
     });
+    return { success: true };
+  });
+
+  // Settings › Overlay › Answer length (llm/answerLength.ts). get answers with
+  // what answers use now: Smart without Pro, whatever is stored. Shorter and
+  // Longer are Pro; going back to Smart is turning it off, which stays free.
+  // `setByRealtimePrompt`: the active mode's Real-time prompt sets the length,
+  // so the setting stands down (registeredInstructionsSetLength) and the row
+  // says so instead of a length answers will not use (#794).
+  safeHandle('answer-length:get', async () => {
+    const { effectiveAnswerLength } = require('./llm/answerLength') as typeof import('./llm/answerLength');
+    let setByRealtimePrompt = false;
+    try {
+      const { registeredInstructionsSetLength } = require('./llm/userInstructionContract') as typeof import('./llm/userInstructionContract');
+      setByRealtimePrompt = registeredInstructionsSetLength(null);
+    } catch { /* reads as not set: the row shows the setting's own line */ }
+    return { value: effectiveAnswerLength(SettingsManager.getInstance().get('answerLength'), isProOrTrialActive()), setByRealtimePrompt };
+  });
+
+  safeHandle('answer-length:set', async (_, value: unknown) => {
+    const { isAnswerLength } = require('./llm/answerLength') as typeof import('./llm/answerLength');
+    if (!isAnswerLength(value)) return { success: false, error: 'invalid_value' };
+    if (value !== 'smart' && !isProOrTrialActive()) return proRefusal();
+    if (!SettingsManager.getInstance().set('answerLength', value)) {
+      return { success: false, error: 'settings_store_degraded' };
+    }
+    return { success: true };
+  });
+
+  // Settings › Overlay › Screenshot screen (electron/screenshotDisplay.ts).
+  safeHandle('get-screenshot-display', async () => {
+    const { listScreenshotDisplays, parseScreenshotDisplayPreference } = require('./screenshotDisplay');
+    let primaryId: number | null = null;
+    try { primaryId = screen.getPrimaryDisplay().id; } catch { /* no display yet */ }
+    return {
+      preference: parseScreenshotDisplayPreference(SettingsManager.getInstance().get('screenshotDisplay')),
+      displays: listScreenshotDisplays(screen.getAllDisplays(), primaryId),
+    };
+  });
+
+  safeHandle('set-screenshot-display', async (_, value: unknown) => {
+    const { parseScreenshotDisplayPreference } = require('./screenshotDisplay');
+    const preference = parseScreenshotDisplayPreference(value);
+    if (preference !== value) return { success: false, error: 'invalid_value' };
+    if (!SettingsManager.getInstance().set('screenshotDisplay', preference)) {
+      return { success: false, error: 'settings_store_degraded' };
+    }
     return { success: true };
   });
 
@@ -8576,11 +9854,13 @@ export function initializeIpcHandlers(appState: AppState): void {
       // banner can render Cloud-key-specific copy (different from the generic "Can't connect").
       // isAuthFailed() reads the cached lastAuthFailedAt timestamp.
       if (hm.isAuthFailed?.()) {
+        const status = { state: 'auth-failed', reason: 'Cloud key rejected (401/403) — check your Hindsight Cloud account key', at: Date.now() };
+        hm.noteStatus(status);
         try {
           const { BrowserWindow } = require('electron') as typeof import('electron');
           BrowserWindow.getAllWindows().forEach((win) => {
             if (!win.isDestroyed()) {
-              win.webContents.send('hindsight-status', { state: 'auth-failed', reason: 'Cloud key rejected (401/403) — check your Hindsight Cloud account key', at: Date.now() });
+              win.webContents.send('hindsight-status', status);
             }
           });
         } catch { /* headless */ }
@@ -8589,6 +9869,18 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { healthy };
     } catch (e: any) {
       return { healthy: false, error: e?.message };
+    }
+  });
+
+  // The last Hindsight lifecycle status, for a window that subscribes after it
+  // was broadcast (the launcher's notice mounts seconds after boot, after a
+  // spawn failure at startup). null before the first.
+  safeHandle('hindsight:get-status', async () => {
+    try {
+      const { HindsightManager } = require('./services/HindsightManager') as typeof import('./services/HindsightManager');
+      return HindsightManager.getInstance().getLastStatus();
+    } catch {
+      return null;
     }
   });
 
@@ -8641,11 +9933,13 @@ export function initializeIpcHandlers(appState: AppState): void {
       // If we spawned an app-managed server, kill it. Cloud / user-managed servers stay up.
       try { HindsightManager.getInstance().stopSync(); } catch { /* nothing to stop */ }
       // Broadcast so any open banner clears with the "you're in control" state.
+      const status = { state: 'ready', reason: 'disabled by user', at: Date.now() };
+      try { HindsightManager.getInstance().noteStatus(status); } catch { /* not loaded */ }
       try {
         const { BrowserWindow } = require('electron') as typeof import('electron');
         BrowserWindow.getAllWindows().forEach((win) => {
           if (!win.isDestroyed()) {
-            win.webContents.send('hindsight-status', { state: 'ready', reason: 'disabled by user', at: Date.now() });
+            win.webContents.send('hindsight-status', status);
           }
         });
       } catch { /* headless */ }
@@ -8707,6 +10001,78 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
     return { success: false, error: 'invalid_key' };
   });
+
+  // The permissions card's closes while a permission is still missing
+  // (src/lib/permissionsCardPolicy.mjs). Main-process owned, like permsShown:
+  // it must survive restarts and updates, whatever origin the renderer has.
+  safeHandle('permissions-card:get', async () => {
+    return normalizePermissionsCardRecord(SettingsManager.getInstance().get('permissionsCard'));
+  });
+
+  safeHandle('permissions-card:record', async (_, event: unknown) => {
+    if (event !== 'dismissed' && event !== 'granted') return { success: false, error: 'invalid_event' };
+    const sm = SettingsManager.getInstance();
+    const record = applyPermissionsCardEvent(sm.get('permissionsCard'), event, Date.now());
+    if (!sm.set('permissionsCard', record)) return { success: false, error: 'settings_store_degraded' };
+    return { success: true, record };
+  });
+
+  // First-run guide (docs/superpowers/specs/2026-11-10-first-run-guide-design.md).
+  // Main owns the state so the launcher, overlay, notes window and Settings stay
+  // on one step; each window reports what it saw and the reducer decides. An
+  // event that changes nothing (two windows seeing the same meeting stop) is
+  // neither saved nor broadcast. Main supplies what a window cannot know
+  // (services/firstRunGuideStore.ts): a running trial's placeholder Natively
+  // key is not a purchase, and whether and where a meeting runs comes from AppState.
+  configureGuideStore({
+    meetingActive: () => appState.getIsMeetingActive(),
+    factsProvider: () => {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const cm = CredentialsManager.getInstance();
+      return guideFactsFromSources({
+        nativelyKey: cm.getNativelyApiKey(),
+        trialSentinel: TRIAL_SENTINEL_KEY,
+        licensed: isLicensed(),
+        hasOwnAiKey: hasOwnAiKey(cm.getAllCredentials(), { codexReady: codexRouteReady() }),
+        // First users only: someone with a meeting of their own is not one.
+        hasMeetings: DatabaseManager.getInstance().hasOwnMeeting(),
+      });
+    },
+    meetingSurface: () => appState.getMeetingSurface(),
+    // Two meetings (Evin, 2026-11-15): the first is the overlay's, the second
+    // the notepad's, picked by the user in Settings › Overlay at step 7. The
+    // guide sets the overlay as it starts and, when it ends, puts back what
+    // the user had before ("Put the overlay back": the overlay, for a new user).
+    onGuideStart: () => {
+      const sm = SettingsManager.getInstance();
+      if (sm.get('guideSurfaceBefore') == null) sm.set('guideSurfaceBefore', normalizeMeetingSurface(sm.get('meetingSurface')));
+      sm.set('meetingSurface', 'overlay');
+    },
+    onGuideEnd: () => {
+      const sm = SettingsManager.getInstance();
+      sm.set('meetingSurface', normalizeMeetingSurface(sm.get('guideSurfaceBefore') ?? 'overlay'));
+      sm.set('guideSurfaceBefore', null);
+    },
+    // Step 7 with the notepad already chosen: nothing to switch, go on.
+    onEnterStep: (step) => {
+      if (step === 'surface' && normalizeMeetingSurface(SettingsManager.getInstance().get('meetingSurface')) === 'notepad') guideSurfaceSet('notepad');
+    },
+    // Step 2: the demo film plays in the user's browser (Evin, 2026-11-15), so
+    // there is a voice asking questions for the meeting to hear and answer. The
+    // browser, not the app: the app's own sound is left out of system-audio
+    // capture on macOS (sck.rs excludes the current process), and a visible,
+    // user-watched view is the only kind YouTube counts. shell.openExternal is
+    // the same on macOS and Windows; on macOS the browser stays behind
+    // (demoFilmOpenOptions). A browser that blocks autoplay: the overlay asks
+    // the user to press play (OverlayGuide, DEMO_FILM_QUIET_MS).
+    onFirstMeetingStarted: () => {
+      shell.openExternal(DEMO_VIDEO_URL, demoFilmOpenOptions(process.platform)).catch((e) => console.warn('[Guide] demo film did not open:', e?.message));
+    },
+  });
+  safeHandle('guide:get', async () => getGuideState());
+  // Validated against GUIDE_EVENT_TYPES; then reduced, saved and broadcast
+  // ('guide:changed') to every window.
+  safeHandle('guide:dispatch', async (_, event: unknown) => dispatchGuideFromWindow(event));
 
   // First-launch shortcut tour: route the shortcuts it teaches to the calling
   // renderer as practice presses (AppState.setShortcutTour). Bound to the
@@ -8883,7 +10249,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // mismatch (overlay falls back to default), at worst an attribute-injection
   // vector if any consumer ever switched from `setAttribute` to template
   // literals. Hardening the trust boundary at the broadcast point is cheap.
-  const VALID_INTERFACE_THEMES = new Set(['default', 'liquid-glass', 'modern']);
+  const VALID_INTERFACE_THEMES = new Set(['default', 'liquid-glass', 'modern', 'lavender']);
   /**
    * The launcher's boot reveal has fully landed — restore background throttling.
    *
@@ -8957,6 +10323,81 @@ export function initializeIpcHandlers(appState: AppState): void {
       if (win.isDestroyed()) return;
       try {
         win.webContents.send('genie-animation:changed', enabled);
+      } catch {
+        // Renderer may be tearing down between isDestroyed() and send.
+      }
+    });
+  });
+
+  // Settings → Advanced → "Keep overlay size" (overlaySizeSetting.ts): set in
+  // the launcher, read by the overlay. Same hop; only a boolean is passed on.
+  safeOn('keep-overlay-size:set', (_event, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') return;
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send('keep-overlay-size:changed', enabled);
+      } catch {
+        // Renderer may be tearing down between isDestroyed() and send.
+      }
+    });
+  });
+
+  // Settings › Overlay: which buttons the meeting overlay shows and in what
+  // order (every button once; the first five are the row), passed on the same
+  // way. Only the known ids, each once, are passed on; the renderer
+  // re-normalises whatever arrives (src/lib/overlayButtonOrder.ts). The
+  // user's own buttons (2026-10-30) are in the list by `custom:` ids, at most
+  // OVERLAY_CUSTOM_MAX of them.
+  const OVERLAY_BUTTON_IDS = new Set([
+    'what_to_answer', 'clarify', 'recap', 'follow_up', 'answer',
+    'brainstorm', 'catch_me_up', 'define', 'sound_smart',
+  ]);
+  const OVERLAY_CUSTOM_ID = /^custom:[a-z0-9-]{1,40}$/;
+  const OVERLAY_CUSTOM_MAX = 4;
+  safeOn('overlay-buttons:set', (_event, order: unknown) => {
+    if (
+      !Array.isArray(order) ||
+      order.length < OVERLAY_BUTTON_IDS.size ||
+      order.length > OVERLAY_BUTTON_IDS.size + OVERLAY_CUSTOM_MAX ||
+      new Set(order).size !== order.length ||
+      !order.every((id) => typeof id === 'string' && (OVERLAY_BUTTON_IDS.has(id) || OVERLAY_CUSTOM_ID.test(id))) ||
+      order.filter((id) => OVERLAY_BUTTON_IDS.has(id)).length !== OVERLAY_BUTTON_IDS.size
+    ) return;
+    const copy = [...order] as string[];
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send('overlay-buttons:changed', copy);
+      } catch {
+        // Renderer may be tearing down between isDestroyed() and send.
+      }
+    });
+  });
+
+  // Settings › Overlay › Your buttons: the user's own buttons (name, the
+  // user's description, the contract written from it, screenshot switch), passed on to every window the same way. Only a plain
+  // copy of well-formed entries goes on; the renderer re-normalises it
+  // (src/lib/overlayCustomButtons.ts).
+  safeOn('overlay-custom-buttons:set', (_event, buttons: unknown) => {
+    if (!Array.isArray(buttons) || buttons.length > OVERLAY_CUSTOM_MAX) return;
+    const copy: { id: string; name: string; prompt: string; instruction: string; screenshot: boolean }[] = [];
+    for (const raw of buttons) {
+      if (!raw || typeof raw !== 'object') return;
+      const { id, name, prompt, instruction, screenshot } = raw as Record<string, unknown>;
+      if (
+        typeof id !== 'string' || !OVERLAY_CUSTOM_ID.test(id) ||
+        typeof name !== 'string' || Array.from(name).length > 10 ||
+        typeof prompt !== 'string' || prompt.length > 2000 ||
+        (instruction !== undefined && (typeof instruction !== 'string' || instruction.length > 1200)) ||
+        typeof screenshot !== 'boolean'
+      ) return;
+      copy.push({ id, name, prompt, instruction: typeof instruction === 'string' ? instruction : '', screenshot });
+    }
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send('overlay-custom-buttons:changed', copy);
       } catch {
         // Renderer may be tearing down between isDestroyed() and send.
       }
@@ -11063,6 +12504,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         broadcastCredentialsChanged();
       }
 
+      triggerLiveCatalogRefresh('gemini', apiKey);
+
       return { success: true };
     } catch (error: any) {
       console.error('Error saving Gemini API key:', error);
@@ -11092,6 +12535,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+
+      triggerLiveCatalogRefresh('groq', apiKey);
 
       return { success: true };
     } catch (error: any) {
@@ -11138,6 +12583,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         broadcastCredentialsChanged();
       }
 
+      triggerLiveCatalogRefresh('openai', apiKey);
+
       return { success: true };
     } catch (error: any) {
       console.error('Error saving OpenAI API key:', error);
@@ -11168,6 +12615,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         broadcastCredentialsChanged();
       }
 
+      triggerLiveCatalogRefresh('claude', apiKey);
+
       return { success: true };
     } catch (error: any) {
       console.error('Error saving Claude API key:', error);
@@ -11197,6 +12646,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+
+      triggerLiveCatalogRefresh('deepseek', apiKey);
 
       return { success: true };
     } catch (error: any) {
@@ -11238,6 +12689,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+      triggerLiveCatalogRefresh('nvidia_nim', normalizedKey);
       // Reported back so Settings can say WHY speech switched off, rather than
       // the user discovering it later in a meeting.
       return { success: true, sttProviderCleared: sttWasNvidia };
@@ -11305,6 +12757,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+      triggerLiveCatalogRefresh('openrouter', normalizedKey);
       // Reported so Settings can say WHY retrieval changed, instead of the user
       // discovering a degraded corpus later.
       return { success: true, retrievalDeactivated };
@@ -11397,6 +12850,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+      triggerLiveCatalogRefresh('fluxion', normalizedKey);
       if (detecting) {
         // Deliberately not awaited. Errors are swallowed: a failed probe leaves
         // the stored value alone, which is the universal protocol.
@@ -11452,6 +12906,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         await refreshRuntimeDefaultIfUnavailable();
         broadcastCredentialsChanged();
       }
+      triggerLiveCatalogRefresh('agentrouter', normalizedKey);
       return { success: true };
     } catch (error: any) { return { success: false, error: error.message }; }
   });
@@ -11723,6 +13178,148 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // ── OpenCode ────────────────────────────────────────────────────────────
+  //
+  // The catalogue is richer than a list of ids: each entry names the wire
+  // protocol that serves it, its base URL (pay-as-you-go or Go) and whether it
+  // reads images. applyOpencodeCatalogue() is the ONE writer of that metadata:
+  // to credentials, so the next launch routes correctly, AND to the live
+  // helper, so the next turn does. Every path that reads the catalogue ends
+  // here — key save, the card's Refresh, the cold-start fetch and the
+  // background refresh. `modelFetcher` stays free of Electron.
+  // Every list the fetcher returns (including the background live-catalogue
+  // refresh) hides Go-only models once the saved key is known to lack Go.
+  try {
+    const { setOpencodeGoAccessReader } = require('./utils/modelFetcher') as typeof import('./utils/modelFetcher');
+    setOpencodeGoAccessReader(() => {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      return CredentialsManager.getInstance().getOpencodeGoAccess();
+    });
+  } catch (e: any) {
+    console.warn('[IPC] Could not install the OpenCode Go access reader:', e?.message);
+  }
+
+  const applyOpencodeCatalogue = (catalogue: import('./utils/modelFetcher').OpencodeCatalogueResult, key: string): void => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const { carryForwardGoRoutes } = require('./llm/opencode/catalog') as typeof import('./llm/opencode/catalog');
+    const cm = CredentialsManager.getInstance();
+    // A fetch that could not read the Go list must not erase the Go routes a
+    // Go subscriber with no credit depends on: keep the last known ones.
+    const meta = catalogue.goListRead ? catalogue.meta : carryForwardGoRoutes(catalogue.meta, cm.getOpencodeModelMeta());
+    cm.setOpencodeModelMeta(meta);
+    cm.setOpencodeVisionModels(catalogue.vision);
+    const llmHelper = appState.processingHelper.getLLMHelper();
+    llmHelper.setOpencodeModelMeta(meta);
+    // The usage endpoint's answer for THIS key (never another's: both writes
+    // check the key). This is also what un-sticks a stored answer after the
+    // user subscribes to Go or lets it lapse.
+    if (catalogue.goAccess !== 'unknown') {
+      cm.setOpencodeGoAccess(catalogue.goAccess, key);
+      llmHelper.setOpencodeGoAccess(catalogue.goAccess, key);
+    }
+  };
+
+  const discoverOpencodeModels = async () => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const cm = CredentialsManager.getInstance();
+    const key = (cm.getOpencodeApiKey() || '').trim();
+    if (!key) return null;
+    const { fetchOpencodeCatalogue } = require('./utils/modelFetcher') as typeof import('./utils/modelFetcher');
+    const catalogue = await fetchOpencodeCatalogue(key);
+    // The key can change while the fetch is in flight. A catalogue read with
+    // the OLD key names another workspace's models and bases: drop it.
+    if ((cm.getOpencodeApiKey() || '').trim() !== key) return null;
+    applyOpencodeCatalogue(catalogue, key);
+    return catalogue;
+  };
+
+  /** Prefixed ids from the stored metadata, plus the promoted default. */
+  const storedOpencodeModelIds = (): string[] => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const cm = CredentialsManager.getInstance();
+    const { opencodeOfferedIds } = require('./llm/opencode/catalog') as typeof import('./llm/opencode/catalog');
+    const ids = opencodeOfferedIds(cm.getOpencodeModelMeta() || {}, cm.getOpencodeGoAccess());
+    const preferred = cm.getPreferredModel?.('opencode');
+    if (preferred?.startsWith('opencode/')) {
+      const bare = preferred.slice('opencode/'.length);
+      if (bare && !ids.includes(bare)) ids.push(bare);
+    }
+    return ids.map((id) => `opencode/${id}`);
+  };
+
+  safeHandle('set-opencode-api-key', async (_, apiKey: string) => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const cm = CredentialsManager.getInstance();
+      const normalizedKey = (apiKey || '').trim();
+      const keyChanged = (cm.getOpencodeApiKey() || '') !== normalizedKey;
+
+      // Same degraded-store rule as the OpenRouter handler: stop BEFORE the
+      // live clients are touched, or chat works this session against a key that
+      // is gone after the next restart while the card reads "Saved".
+      const saved = cm.setOpencodeApiKey(normalizedKey);
+      if (saved === false) {
+        return {
+          success: false,
+          error: 'credential_store_degraded',
+          message: 'Could not save the key. Your credential store is unavailable this session.',
+        };
+      }
+
+      let models: string[] = [];
+      let freeSkipped = 0;
+      let catalogueError: string | undefined;
+      if (normalizedKey) {
+        try {
+          const catalogue = await discoverOpencodeModels();
+          if (catalogue) {
+            models = catalogue.models.map((m) => m.id);
+            freeSkipped = catalogue.freeSkipped;
+          }
+        } catch (e: any) {
+          // The key is saved either way. A failed catalogue fetch is reported
+          // so the card can offer Refresh rather than silently showing presets.
+          // Redacted: an upstream message can quote the bearer token back.
+          const { redactOpencodeSecrets } = require('./llm/opencode/errors') as typeof import('./llm/opencode/errors');
+          catalogueError = redactOpencodeSecrets(e?.response?.data?.error?.message || e?.message || 'Model list unavailable');
+          console.warn('[IPC] OpenCode catalogue fetch failed:', catalogueError);
+        }
+      }
+
+      const llmHelper = appState.processingHelper.getLLMHelper();
+      llmHelper.setOpencodeConfig(normalizedKey, cm.getOpencodeModelMeta(), cm.getOpencodeGoAccess());
+      appState.getIntelligenceManager().resetEngine();
+      appState.getIntelligenceManager().initializeLLMs();
+      if (keyChanged) {
+        await refreshRuntimeDefaultIfUnavailable();
+        broadcastCredentialsChanged();
+      }
+      triggerLiveCatalogRefresh('opencode', normalizedKey);
+      return { success: true, models, freeSkipped, catalogueError };
+    } catch (error: any) {
+      console.error('Error saving OpenCode API key:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
+  safeHandle('get-available-opencode-models', async () => {
+    try {
+      const stored = storedOpencodeModelIds();
+      if (stored.length > 0) return stored;
+      // Cold start: one fetch rather than an empty list until the user finds
+      // Refresh. A failure degrades to the renderer's presets.
+      const catalogue = await discoverOpencodeModels();
+      return catalogue ? catalogue.models.map((m) => m.id) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Refresh and Test Connection have no OpenCode-only channel on purpose: the
+  // card is the generic ProviderCard, so they arrive through
+  // 'fetch-provider-models' and 'test-llm-connection', which both have an
+  // OpenCode branch — the same shape as AgentRouter and Fluxion.
+
   safeHandle('get-disabled-providers', async () => {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
@@ -11777,12 +13374,64 @@ export function initializeIpcHandlers(appState: AppState): void {
   // of the app that could not be pointed at a local server. That is exactly the
   // surface where "does the UI show what the server enforces?" needs answering
   // before a release, not after.
-  const NATIVELY_API_BASE = (process.env.NATIVELY_API_URL || 'https://api.natively.software').replace(/\/+$/, '');
+  const NATIVELY_API_BASE = nativelyApiBase();
   // The plan catalog. Unauthenticated and identical for every user, so it is
   // cached per PROCESS rather than per key, and for far longer than usage —
   // allowances change on a deploy, not on a request.
   const _plansCache = new Map<string, { data: any; ts: number }>();
   const PLANS_CACHE_TTL_MS = 15 * 60_000;
+
+  /**
+   * One app, two Natively keys (2026-11-17). A pack key pasted while a live
+   * monthly/yearly key is saved is HELD beside it, not saved over it; a
+   * monthly/yearly key pasted over a live pack saves normally and holds the
+   * pack. The held key takes over when the plan is used up
+   * (services/packs/nativelyPackFallback.ts). Removing the saved key while a
+   * pack is held saves the pack key in its place.
+   *
+   * Answers `done` when the save is finished here (the key was held), else the
+   * key the normal save below should store.
+   */
+  const routePastedNativelyKey = async (cm: any, apiKey: string): Promise<{ done?: { success: boolean; error?: string; storedAs?: 'pack' }; apiKey: string }> => {
+    const pastedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (pastedKey) {
+      const slot = await packFallback.slotForSave(pastedKey);
+      if (slot === 'same') return { done: { success: true, storedAs: 'pack' }, apiKey };
+      if (slot === 'pack_taken') {
+        // One pack key per customer: every pack lands on it (Evin, 2026-11-17).
+        console.log('[IPC] set-natively-api-key: refused a second pack key while a live one is here');
+        const { PACK_TAKEN_MESSAGE } = require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback');
+        return { done: { success: false, error: PACK_TAKEN_MESSAGE }, apiKey };
+      }
+      if (slot === 'pack') {
+        const wasInUse = cm.isNativelyPackInUse();
+        if (!cm.setNativelyPackApiKey(pastedKey)) return { done: { success: false, error: 'credentials_unavailable' }, apiKey };
+        if (wasInUse) await resyncNativelyKeyInUse('held pack key replaced');
+        _usageCache.clear();
+        broadcastCredentialsChanged();
+        // The pack is used first: it goes in use now.
+        void packFallback.check('pack key held');
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.webContents.send('natively-pack-fallback-changed', packFallback.state());
+        });
+        funnelTelemetry.keyEntered('api_key', 'ok');
+        console.log('[IPC] set-natively-api-key: pack key held beside the saved plan key');
+        return { done: { success: true, storedAs: 'pack' }, apiKey };
+      }
+      if (slot === 'swap') {
+        cm.setNativelyPackApiKey(cm.getMainNativelyApiKey() ?? null);
+        console.log('[IPC] set-natively-api-key: plan key saved; the live pack key it replaces is held beside it');
+      }
+      return { apiKey };
+    }
+    const held: string | undefined = cm.getNativelyPackApiKey();
+    if (held) {
+      cm.setNativelyPackApiKey(null);
+      console.log('[IPC] set-natively-api-key: saved key removed — the held pack key becomes the saved key');
+      return { apiKey: held };
+    }
+    return { apiKey };
+  };
 
   safeHandle('set-natively-api-key', async (_, apiKey: string) => {
     // Set when the server REFUSES the key, so the handler can report the real
@@ -11796,6 +13445,16 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const cm = CredentialsManager.getInstance();
+
+      // A key pasted with a quote, a "> " or a zero-width character in front of
+      // it is stored as the key itself, not as that text.
+      if (typeof apiKey === 'string' && /natively_sk_/i.test(apiKey)) {
+        const { normalizePastedKey } = require('../premium/electron/services/licenseVerifyPolicy') as LicenseVerifyPolicyModule;
+        apiKey = normalizePastedKey(apiKey);
+      }
+      const routed = await routePastedNativelyKey(cm, apiKey); // a pack key may be held
+      if (routed.done) return routed.done;
+      apiKey = routed.apiKey;
       const prevSttProvider = cm.getSttProvider();
       // Captured BEFORE the write, because the write overwrites the trial
       // sentinel. A live trial running underneath this save is a state both
@@ -11806,12 +13465,14 @@ export function initializeIpcHandlers(appState: AppState): void {
         cm.getNativelyApiKey() === TRIAL_SENTINEL_KEY &&
         !!cm.getTrialToken() &&
         !!trialExpiresAt &&
-        new Date(trialExpiresAt).getTime() > Date.now();
+        !trialTimeIsUp();
       cm.setNativelyApiKey(apiKey);
 
-      // Update LLMHelper immediately (same pattern as other provider keys)
+      // Update LLMHelper immediately (same pattern as other provider keys).
+      // The key IN USE, not the one just saved: a held pack in use stays in use
+      // when a plan key is saved beside it (services/packs/nativelyPackFallback.ts).
       const llmHelper = appState.processingHelper.getLLMHelper();
-      llmHelper.setNativelyKey(apiKey || null);
+      llmHelper.setNativelyKey(cm.getNativelyApiKey() || null);
 
       // Sync the model into LLMHelper and notify the UI whenever the effective default changed
       const defaultModel = cm.getDefaultModel();
@@ -11861,11 +13522,14 @@ export function initializeIpcHandlers(appState: AppState): void {
           const result = await LicenseManager.getInstance().activateWithApiKey(apiKey);
           if (result.success) {
             console.log('[IPC] set-natively-api-key: Pro auto-activated via API plan.');
-            // Notify all windows so the license UI refreshes immediately
+            // Notify all windows so the license UI refreshes immediately. A Pro
+            // pack whose AI or speech-to-text is off Natively API shows no Pro.
+            const isPremium = licencePremiumForWindows();
             BrowserWindow.getAllWindows().forEach((win) => {
               if (!win.isDestroyed())
-                win.webContents.send('license-status-changed', { isPremium: true });
+                win.webContents.send('license-status-changed', { isPremium });
             });
+            checkProNow();
           } else if (result.skipped && !result.error) {
             // Benign skip: the stored perpetual license is verified and already
             // granting Pro, so there is nothing to tell the user.
@@ -12010,9 +13674,23 @@ export function initializeIpcHandlers(appState: AppState): void {
         });
       }
 
+      // Last, once the stored key (and trial token) are final for this save:
+      // a refused key may have restored the trial above, a purchase cleared it.
+      refreshNativelyEmbeddings('Natively key saved');
+
       // A cleared key is not a key entered; the trial sentinel never comes
       // through this handler (trial:start writes it directly).
       if (apiKey) funnelTelemetry.keyEntered('api_key', keyRejection ? 'invalid' : 'ok');
+
+      // A plan key saved beside a held pack (the swap, or a new plan key): the
+      // pack is used first, so it goes (back) in use. Last, so the Pro set-up
+      // above for the plan's key is already done.
+      if (apiKey && !keyRejection && cm.getNativelyPackApiKey()) void packFallback.check('plan key saved beside a pack');
+
+      // A key entered and accepted: the AI, speech-to-text, the reranker and
+      // embeddings move to Natively API now, even for a key switched before
+      // (services/packs/packNativelySwitch.ts).
+      if (apiKey && !keyRejection) reconcilePackSwitchNow({ entered: true });
 
       return keyRejection
         ? { success: false, error: keyRejection.error }
@@ -12040,6 +13718,21 @@ export function initializeIpcHandlers(appState: AppState): void {
   //
   // NO KEY REQUIRED, deliberately: a visitor deciding which plan to buy has no
   // key yet, and that is exactly who the table is for.
+  // The opt-in diagnostic report (2026-11-18, #759). Both run only when the
+  // person asks: the preview shows exactly what the send would carry.
+  safeHandle('diagnostic-report:preview', async () => {
+    const { previewCurrentDiagnosticReport } = require('./services/diagnosticReportWiring') as typeof import('./services/diagnosticReportWiring');
+    return previewCurrentDiagnosticReport();
+  });
+  safeHandle('connect-diagnosis:last', async () => {
+    const { lastConnectionNotice } = require('./services/diagnosticReportWiring') as typeof import('./services/diagnosticReportWiring');
+    return lastConnectionNotice();
+  });
+  safeHandle('diagnostic-report:send', async () => {
+    const { sendCurrentDiagnosticReport } = require('./services/diagnosticReportWiring') as typeof import('./services/diagnosticReportWiring');
+    return sendCurrentDiagnosticReport();
+  });
+
   safeHandle('get-natively-plans', async () => {
     try {
       const cached = _plansCache.get('plans');
@@ -12067,12 +13760,41 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
-  safeHandle('get-natively-usage', async (_event, opts?: { force?: boolean }) => {
+  // "Didn't get your key? Email it again" (Plans & Billing). The server sends
+  // the key to the address on file and never returns it, answering the same
+  // whether or not a key exists; it allows 5 tries per network per hour. No key
+  // required: the person asking is exactly the one who has no key yet.
+  safeHandle('resend-natively-key', async (_event, email: unknown) => {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (!address || address.length > 254 || !address.includes('@')) return { ok: false, error: 'invalid_email' };
+    try {
+      const res = await fetch(`${NATIVELY_API_BASE}/keys/resend`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: address }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const body = (await res.json().catch(() => ({}))) as any;
+      if (res.status === 429) return { ok: false, error: 'rate_limited' };
+      if (!res.ok) return { ok: false, error: body?.error || 'request_failed' };
+      return { ok: true, message: typeof body?.message === 'string' ? body.message : undefined };
+    } catch (error: any) {
+      return { ok: false, error: 'network_error' };
+    }
+  });
+
+  safeHandle('get-natively-usage', async (_event, opts?: { force?: boolean; which?: 'active' | 'main' | 'pack' }) => {
     // Hoisted out of try so the catch block's stale-cache lookup can reach it.
     let key: string | undefined;
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
-      key = CredentialsManager.getInstance().getNativelyApiKey();
+      const cmUsage = CredentialsManager.getInstance();
+      // 'active' (default): the key in use, which is what the quota banners
+      // describe. Plans & Billing asks for the saved key ('main') and for the
+      // pack key held beside it ('pack') separately.
+      key = opts?.which === 'main' ? cmUsage.getMainNativelyApiKey()
+        : opts?.which === 'pack' ? cmUsage.getNativelyPackApiKey()
+        : cmUsage.getNativelyApiKey();
       if (!key) return { ok: false, error: 'no_key' };
 
       // Return cached value if it's still fresh — skipped when the caller
@@ -12088,12 +13810,49 @@ export function initializeIpcHandlers(appState: AppState): void {
         headers: { 'x-natively-key': key },
         signal: AbortSignal.timeout(8000),
       });
+      // The plan read says this key's Pro is gone (cancelled, refunded, dropped
+      // to Standard): ask the licence server now rather than at the next 6-hour
+      // check. A reason to ask only; the licence check decides.
+      const askLicenceIf = (answer: { ok: boolean; plan?: unknown; error?: unknown }) => {
+        // The held pack key's own numbers say nothing about the key in use.
+        if (opts?.which === 'pack') return;
+        try {
+          const { usageSuggestsProLost } = require('./services/licenceRecheck') as typeof import('./services/licenceRecheck');
+          if (usageSuggestsProLost(answer)) triggerLicenceRecheck('usage');
+        } catch { /* schedule unavailable in this build */ }
+      };
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as any;
-        return { ok: false, error: body.error || 'request_failed', status: res.status };
+        askLicenceIf({ ok: false, error: body?.error });
+        // The key is refused: the last good answer no longer describes it. Left
+        // cached, the catch below would serve it on the next network error and
+        // put back an ended pack's "4 h 57 min left".
+        if (res.status === 401 || res.status === 403) _usageCache.delete(key);
+        // A finished pack is refused like any switched-off key, and the server
+        // says which (reason 'pack_ended', its pack block, why it ended) so the
+        // Plans card can show "Hours used up" instead of its last numbers.
+        return {
+          ok: false,
+          error: body.error || 'request_failed',
+          status: res.status,
+          ...(typeof body?.reason === 'string' ? { reason: body.reason } : {}),
+          ...(body?.pack_ended_reason !== undefined ? { pack_ended_reason: body.pack_ended_reason } : {}),
+          ...(body?.pack && typeof body.pack === 'object' ? { pack: body.pack } : {}),
+        };
       }
       const data = (await res.json()) as any;
+      askLicenceIf({ ok: true, plan: data?.plan });
       const result = { ok: true, ...data };
+      // A held pack that was over is live again: a new pack landed on its key.
+      // It is used first, so look now rather than at the slow watch.
+      if (opts?.which === 'pack' && data?.pack && !data.pack.ended) {
+        try {
+          const { currentNativelyPackFallback } = require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback');
+          const fb = currentNativelyPackFallback();
+          const st = fb?.state();
+          if (fb && st?.held && !st.inUse && !st.stoppedEarly) void fb.check('held pack live again');
+        } catch { /* not wired */ }
+      }
 
       // Cache the successful response
       _usageCache.set(key, { data: result, ts: Date.now() });
@@ -12101,7 +13860,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       // The plan is now known. If it includes Pro and Pro is off on this device,
       // fix that here — this is the moment the user is looking at "Ultra" with no
       // Pro features. Fire-and-forget; passes the plan so no second request is made.
-      if (typeof data?.plan === 'string') {
+      if (typeof data?.plan === 'string' && opts?.which !== 'pack') {
         try {
           const { getProEntitlementReconciler } = require('./services/proEntitlementWiring');
           void getProEntitlementReconciler().run('usage-ok', { plan: data.plan });
@@ -12118,19 +13877,248 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // The signed upgrade token for the saved key (natively-api /v1/upgrade-link,
+  // 2026-11-17). The Plans tab adds it to a checkout link so the purchase lands
+  // on THIS key even when the customer pays with another email. Any failure
+  // answers ok:false and the link opens untouched (the server then matches by
+  // email). The key itself never leaves the main process.
+  safeHandle('get-natively-upgrade-link', async (_event, family?: unknown) => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const cm = CredentialsManager.getInstance();
+      // A plan purchase carries the plan's (saved) key; a pack purchase carries
+      // the held pack key, so the new pack stacks on the customer's ONE pack key
+      // even when they pay with another email.
+      const key: string | undefined = (family === 'pack' ? cm.getNativelyPackApiKey() : undefined) ?? cm.getMainNativelyApiKey();
+      if (!key) return { ok: false, error: 'no_key' };
+      const res = await fetch(`${NATIVELY_API_BASE}/v1/upgrade-link`, {
+        headers: { 'x-natively-key': key },
+        signal: AbortSignal.timeout(2500),
+      });
+      const body = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok || body?.ok !== true) return { ok: false, error: body?.error || `http_${res.status}` };
+      return {
+        ok: true,
+        token: typeof body.token === 'string' ? body.token : null,
+        email: typeof body.email === 'string' ? body.email : null,
+      };
+    } catch (error: any) {
+      return { ok: false, error: error?.message || 'network_error' };
+    }
+  });
+
+  // A live yearly plan moving up a yearly tier on its own Dodo subscription
+  // (natively-api POST /v1/yearly-upgrade, 2026-11-17). Without expectedAmount it
+  // only asks what would be charged; with it, Dodo charges that amount (the
+  // server refuses if the amount moved). The saved plan key, never a held pack.
+  safeHandle('natively-yearly-upgrade', async (_e, plan: unknown, expectedAmount?: unknown) => {
+    try {
+      if (typeof plan !== 'string' || !/^(standard|pro|max|ultra)$/.test(plan)) return { ok: false, error: 'bad_plan' };
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const key: string | undefined = CredentialsManager.getInstance().getMainNativelyApiKey();
+      if (!key) return { ok: false, error: 'no_key' };
+      const body: Record<string, unknown> = { plan };
+      if (typeof expectedAmount === 'number' && Number.isFinite(expectedAmount)) body.expected_amount = expectedAmount;
+      const res = await fetch(`${NATIVELY_API_BASE}/v1/yearly-upgrade`, {
+        method: 'POST',
+        headers: { 'x-natively-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const out = (await res.json().catch(() => ({}))) as any;
+      const preview = out?.preview && Number.isFinite(out.preview.amount) && typeof out.preview.currency === 'string'
+        ? { plan: String(out.preview.plan), amount: Number(out.preview.amount), currency: out.preview.currency }
+        : null;
+      if (!res.ok || out?.ok !== true) return { ok: false, error: out?.error || `http_${res.status}`, preview };
+      if (out.changed) _usageCache.clear();
+      return { ok: true, changed: out.changed === true, preview };
+    } catch (error: any) {
+      return { ok: false, error: error?.message || 'network_error' };
+    }
+  });
+
   // Allow other handlers to force-invalidate the usage cache (e.g. after key change)
   safeHandle('invalidate-natively-usage-cache', () => {
     _usageCache.clear();
     return { ok: true };
   });
 
+  // ── One app, two Natively keys (2026-11-17) ──────────────────────────────────
+  // A pack key held beside a monthly/yearly key takes over while the plan's
+  // allowance is used up (services/packs/nativelyPackFallback.ts).
+  const fetchKeyUsage = async (key: string): Promise<import('./services/packs/nativelyPackFallback').KeyUsage> => {
+    try {
+      const res = await fetch(`${NATIVELY_API_BASE}/v1/usage`, {
+        headers: { 'x-natively-key': key },
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok) return { ok: false, error: body?.error || 'request_failed', status: res.status, ...(body?.pack ? { pack: body.pack } : {}) };
+      return { ok: true, ...body };
+    } catch (e: any) {
+      return { ok: false, error: 'network_error' };
+    }
+  };
+
+  /** Re-point everything that holds a Natively key at the key in use now. */
+  const resyncNativelyKeyInUse = async (reason: string): Promise<void> => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const cm = CredentialsManager.getInstance();
+    const active: string | undefined = cm.getNativelyApiKey();
+    _usageCache.clear();
+    try { appState.processingHelper?.getLLMHelper?.()?.setNativelyKey(active || null); } catch (e: any) {
+      console.warn('[PackFallback] LLM key update failed:', e?.message);
+    }
+    syncNativelyModelRuntime(); // retrieval, the model chip, the settings panels
+    // The voice pipeline holds its key: rebuild it (mid-meeting too) on the key in use.
+    if (cm.getSttProvider() === 'natively') {
+      try { await appState.reconfigureSttProvider(); } catch (e: any) { console.warn('[PackFallback] voice rebuild failed:', e?.message); }
+    }
+    try {
+      const { packMeetingClockIfStarted } = require('./services/packs/packClockWiring');
+      packMeetingClockIfStarted()?.keyChanged();
+    } catch { /* clock not running */ }
+    // Pro follows the key in use, and moves only when it has to (review
+    // 2026-11-17). A pack includes Natively Pro on Natively API.
+    //   - Pack in use: Pro is activated with the pack key only when Pro is not
+    //     on already (a Standard plan) or the plan itself has ended. A Pro, Max
+    //     or Ultra plan's licence stays on the plan's key, so the pack ending
+    //     never touches it.
+    //   - Plan key back: Pro is activated with it. A definite "no" (the plan has
+    //     no Pro, or its key is refused) re-checks the stored licence, which
+    //     removes a pack's Pro once the pack is over. No answer (offline, 5xx)
+    //     changes nothing: the licence re-check schedule settles it later. A
+    //     lifetime or Dodo licence is never touched (skipped).
+    try {
+      const { LicenseManager } = require('../premium/electron/services/LicenseManager');
+      const lm = LicenseManager.getInstance();
+      const onPack = !!active && active === cm.getNativelyPackApiKey();
+      let changed = false;
+      if (onPack) {
+        if (!licencePremiumForWindows() || reason.startsWith('plan ended')) {
+          changed = !!(await lm.activateWithApiKey(active))?.success;
+        }
+      } else {
+        const result = active && active !== TRIAL_SENTINEL_KEY ? await lm.activateWithApiKey(active) : null;
+        changed = !!result?.success;
+        const definiteNo = !result
+          || (!result.success && !result.skipped && (result.keyRejected || /does not include Natively Pro/i.test(result.error || '')));
+        if (definiteNo) {
+          const { recheckProNow } = require('./services/packs/packClockWiring') as typeof import('./services/packs/packClockWiring');
+          await recheckProNow();
+          // The pack clock's teardown is main.ts's, registered at the first
+          // meeting: stand the Pro-only features down here as well, so a pack
+          // that ends before any meeting leaves nothing switched on.
+          standDownIfNoPro('pack over, plan key back');
+          changed = true;
+        }
+      }
+      if (changed) {
+        const isPremium = licencePremiumForWindows();
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.webContents.send('license-status-changed', { isPremium });
+        });
+      }
+    } catch { /* open-source build: no Pro */ }
+    console.log(`[PackFallback] key in use re-synced (${reason})`);
+  };
+
+  const { createNativelyPackFallback, setNativelyPackFallback } =
+    require('./services/packs/nativelyPackFallback') as typeof import('./services/packs/nativelyPackFallback');
+  const packFallback = createNativelyPackFallback({
+    getMainKey: () => require('./services/CredentialsManager').CredentialsManager.getInstance().getMainNativelyApiKey(),
+    getPackKey: () => require('./services/CredentialsManager').CredentialsManager.getInstance().getNativelyPackApiKey(),
+    getInUseUntil: () => require('./services/CredentialsManager').CredentialsManager.getInstance().getNativelyPackInUseUntil(),
+    setInUseUntil: (iso) => { require('./services/CredentialsManager').CredentialsManager.getInstance().setNativelyPackInUseUntil(iso); },
+    fetchUsage: fetchKeyUsage,
+    resync: resyncNativelyKeyInUse,
+    notify: (state) => {
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('natively-pack-fallback-changed', state);
+      });
+    },
+    isPlaceholderKey: (key) => key === TRIAL_SENTINEL_KEY,
+  });
+  setNativelyPackFallback(packFallback);
+  onNativelyPlanLimit((limit) => { void packFallback.onPlanLimit(limit); });
+  void packFallback.start().catch((e: any) => console.warn('[PackFallback] start failed:', e?.message));
+
+  /** The pack key held beside the saved key, for the Plans & Billing row. Never the key itself. */
+  safeHandle('get-natively-pack-key', () => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const cm = CredentialsManager.getInstance();
+    const pack: string | undefined = cm.getNativelyPackApiKey();
+    const state = packFallback.state();
+    return {
+      ok: true,
+      held: !!pack,
+      last4: pack ? pack.slice(-4) : null,
+      inUse: state.inUse,
+      until: state.until,
+      stoppedEarly: state.stoppedEarly,
+    };
+  });
+
+  /**
+   * The pack key was removed while Pro came from a pack (2026-11-18): that Pro
+   * is not this app's any more. Its key is gone, so meetings no longer count
+   * its hours, and it would have lasted until the pack's last day. Pro moves to
+   * the key that is left when that key includes it (a plan with Pro, or itself
+   * a pack); otherwise the pack's licence goes and the Pro features stand down.
+   * A plan, lifetime or Dodo licence is never touched (licenceIsPack). Never throws.
+   */
+  const dropRemovedPackPro = async (cm: any): Promise<void> => {
+    try {
+      const { licenceIsPack } = require('./services/proAccess') as typeof import('./services/proAccess');
+      if (!licenceIsPack()) return;
+      const { LicenseManager } = require('../premium/electron/services/LicenseManager');
+      const lm = LicenseManager.getInstance();
+      const left: string | undefined = cm.getNativelyApiKey();
+      const moved = left && left !== TRIAL_SENTINEL_KEY
+        ? !!(await lm.activateWithApiKey(left).catch(() => null))?.success
+        : false;
+      if (!moved && licenceIsPack()) {
+        await lm.deactivate();
+        console.log('[IPC] pack key removed: the pack\'s Pro removed with it');
+        standDownIfNoPro('pack key removed');
+      }
+      proWatch.check();
+      const isPremium = licencePremiumForWindows();
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('license-status-changed', { isPremium });
+      });
+    } catch (e: any) {
+      console.warn('[IPC] pack key removed: Pro check failed:', e?.message ?? e);
+    }
+  };
+
+  safeHandle('remove-natively-pack-key', async () => {
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    const cm = CredentialsManager.getInstance();
+    const wasInUse = cm.isNativelyPackInUse();
+    if (!cm.setNativelyPackApiKey(null)) return { ok: false, error: 'credentials_unavailable' };
+    if (wasInUse) await resyncNativelyKeyInUse('pack key removed');
+    await dropRemovedPackPro(cm);
+    _usageCache.clear();
+    broadcastCredentialsChanged();
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) win.webContents.send('natively-pack-fallback-changed', packFallback.state());
+    });
+    return { ok: true };
+  });
+
   // ── Free Trial IPC ───────────────────────────────────────────────────────────
 
   // Start or resume a free trial. Fetches HWID, calls server, persists token locally.
-  safeHandle('trial:start', async (_event, surface?: unknown) => {
+  safeHandle('trial:start', async (_event, surface?: unknown) => startTrialFlow(surface));
+  // One body for both ways a trial starts: asked for (Settings, the overlay's
+  // fallback button) and by itself with a meeting (the hook further down).
+  async function startTrialFlow(surface?: unknown) {
     const startSurface = funnelSurface(surface);
+    // Set when the hardware id did not come from LicenseManager's native module.
+    let hwidFrom: TrialHwidFrom | undefined;
     const reportStart = (r: Parameters<typeof mapTrialStartResult>[0]) =>
-      funnelTelemetry.track('trial_start_result', { surface: startSurface, result: mapTrialStartResult(r) });
+      funnelTelemetry.track('trial_start_result', { surface: startSurface, result: mapTrialStartResult(r), ...(hwidFrom ? { hwid_from: hwidFrom } : {}) });
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const cm = CredentialsManager.getInstance();
@@ -12155,8 +14143,28 @@ export function initializeIpcHandlers(appState: AppState): void {
       } catch {
         /* LicenseManager not available — handled by the guard below */
       }
+      // The native module did not load for LicenseManager (2026-11-19: 23
+      // installs in 10 days never got a trial, while the rest of the app worked
+      // for them). Every esbuild bundle has its own loader, so this bundle's may
+      // still load it; failing that, the same id read without it
+      // (services/machineIdFallback.ts). Where it came from is reported, so the
+      // funnel shows how often each path is needed.
       if (!hwid || hwid === 'unavailable') {
-        console.error('[Trial] Refusing to start a trial without a real hardware id (native module unavailable).');
+        hwid = '';
+        try {
+          const own = loadNativeModule()?.getHardwareId?.();
+          if (typeof own === 'string' && own && own !== 'unavailable') { hwid = own; hwidFrom = 'native_reload'; }
+        } catch { /* the id read without the module, below */ }
+        if (!hwid) {
+          const { machineHardwareIdFallback, liveMachineIdDeps } = require('./services/machineIdFallback') as typeof import('./services/machineIdFallback');
+          const fb = await machineHardwareIdFallback(liveMachineIdDeps());
+          if (fb) { hwid = fb.hwid; hwidFrom = fb.source; }
+        }
+        if (hwid) console.warn(`[Trial] native hardware id unavailable to LicenseManager; using the same id read via ${hwidFrom}`);
+      }
+      if (!hwid) {
+        console.error('[Trial] Refusing to start a trial without a real hardware id (native module and machine id both unavailable).');
+        hwidFrom = 'none';
         reportStart({ hwidUnavailable: true });
         return { ok: false, error: 'hardware_id_unavailable' };
       }
@@ -12200,6 +14208,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
         // Auto-configure natively as the model + STT provider during trial
         const prevSttProvider = cm.getSttProvider();
+        let sttProviderChanged = false;
         // Defence in depth: the sentinel must never clobber a real key. The UI
         // does not offer a trial to someone who already has one stored, but the
         // write is unconditional and the cost of being wrong is a paid key
@@ -12213,10 +14222,9 @@ export function initializeIpcHandlers(appState: AppState): void {
           console.warn('[IPC] trial:start: a real Natively key is stored — leaving it in place, not promoting the trial sentinel');
         } else {
           cm.setNativelyApiKey(TRIAL_SENTINEL_KEY); // sentinel — activates natively model routing
-          const newSttProvider = cm.getSttProvider();
-          if (newSttProvider !== prevSttProvider) {
-            await appState.reconfigureSttProvider();
-          }
+          // Transcription is rebuilt LAST, below: that waits for the meeting's
+          // audio start-up, and the model route and the announcement must not.
+          sttProviderChanged = cm.getSttProvider() !== prevSttProvider;
           const llmHelper = appState.processingHelper?.getLLMHelper?.();
           if (llmHelper) llmHelper.setNativelyKey(TRIAL_SENTINEL_KEY);
 
@@ -12242,7 +14250,18 @@ export function initializeIpcHandlers(appState: AppState): void {
             });
           }
         });
+
+        // Now transcription. The trial already answers and every window knows;
+        // this is still awaited so that a caller who waits for the start (the
+        // automatic one, before it tells the overlay it has settled) gets
+        // working transcription with it.
+        if (sttProviderChanged) await appState.reconfigureSttProvider();
       }
+
+      // The server says this device's trial has already run out. Remember it:
+      // the Home card used to record that answer, and with the card gone this
+      // flag is what lets the Natively API card take the trial's place.
+      if (data.ok && data.expired && cm.markTrialClaimed().changed) broadcastCredentialsChanged();
 
       // Reported here, after the token is stored, so the event carries the
       // entitlement the start produced rather than the one it began with.
@@ -12259,10 +14278,13 @@ export function initializeIpcHandlers(appState: AppState): void {
       reportStart({ threw: true });
       return { ok: false, error: error.message || 'network_error' };
     }
-  });
+  }
 
   // Poll the server for live trial status (remaining time + usage counters).
-  safeHandle('trial:status', async () => {
+  // Also run by the licence re-check (launch, wake, every 6 hours) while a trial
+  // still looks live, so the server's verdict lands without a window polling.
+  // A declaration so that schedule, set up earlier, can call it.
+  async function pollTrialStatus(): Promise<any> {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const cm = CredentialsManager.getInstance();
@@ -12273,12 +14295,16 @@ export function initializeIpcHandlers(appState: AppState): void {
       // runtime down once the local clock has passed the expiry. Both branches
       // below return early, and the trial is just as over either way.
       const localExpiry = cm.getTrialExpiresAt();
-      if (localExpiry && new Date(localExpiry).getTime() <= Date.now()) {
+      if (localExpiry && trialTimeIsUp()) {
         await endExpiredTrialRuntime('Trial expired (local clock)');
-        settleExpiredTrial('status poll (local clock)');
+        const settled = settleExpiredTrial('status poll (local clock)');
         // A licence or key superseded it and the token is gone: answer now,
         // without asking the server about a token that no longer exists.
         if (!cm.getTrialToken()) return { ok: true, expired: true, showEndedCard: false };
+        // Over here is over: the runtime has already stood down. The server's
+        // clock says "not yet" for a trial whose AI allowance ended it early
+        // (endTrialForUsedAllowance), and its answer would bring the countdown back.
+        return { ok: true, expired: true, showEndedCard: settled.showEndedCard };
       }
 
       const res = await fetch(`${NATIVELY_API_BASE}/v1/trial/status`, {
@@ -12292,20 +14318,41 @@ export function initializeIpcHandlers(appState: AppState): void {
       }
 
       const data = (await res.json()) as any;
+      // The server's time moves the trial clock forward, so a computer clock
+      // wound back cannot stretch the rest of the trial either.
+      try {
+        const { serverNowFromStatus } = require('./services/trialClock') as typeof import('./services/trialClock');
+        const serverNow = serverNowFromStatus(data);
+        if (serverNow !== undefined) require('./services/proAccess').getTrialClock().observe(serverNow);
+      } catch { /* the computer's clock still applies */ }
       // The server's verdict wins: it can end a trial before this machine's
       // clock says so, and /v1/trial/status answers 200 with `expired: true`
       // rather than a 4xx, so this is the one reliable signal.
       if (data?.expired) {
+        // Over by the server's word: stays over even if this computer's clock
+        // is wound back below the expiry (services/trialClock.ts).
+        try { cm.markTrialEnded?.(); } catch { /* the local clock check still applies */ }
         await endExpiredTrialRuntime('Trial expired (server)');
         const settled = settleExpiredTrial('status poll (server)', { serverExpired: true });
         // A superseded token is gone by now; the renderer then drops the card.
         return { ...data, showEndedCard: settled.showEndedCard };
       }
+      // The AI allowance is in its last quarter (about two answers): every
+      // window hears it on each poll while it stays so, the overlay included,
+      // which says "Free trial is almost over" before the answers stop. Sent
+      // again each poll so an overlay opened since still hears it.
+      if (cm.getNativelyApiKey() === TRIAL_SENTINEL_KEY
+        && isTrialAllowanceLow({ used: data?.usage?.ai_tokens, limit: data?.limits?.ai_tokens })) {
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.webContents.send('trial-allowance-low', { expiresAt: cm.getTrialExpiresAt() ?? null });
+        });
+      }
       return data;
     } catch (error: any) {
       return { ok: false, error: error.message || 'network_error' };
     }
-  });
+  }
+  safeHandle('trial:status', async () => pollTrialStatus());
 
   // The one-time "everyone may try again" reset (src/lib/trialCampaign.mjs). The
   // server archived every device's trial row; this forgets the local record of it
@@ -12385,9 +14432,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       const cm = CredentialsManager.getInstance();
       const token = cm.getTrialToken();
       if (!token) return { hasToken: false, trialClaimed: cm.getTrialClaimed() };
-      const expired = cm.getTrialExpiresAt()
-        ? new Date(cm.getTrialExpiresAt()!).getTime() < Date.now()
-        : false;
+      const expired = cm.getTrialExpiresAt() ? trialTimeIsUp() : false;
       // Launching after the trial lapsed reaches here and nothing else — the
       // poll never starts, because the renderer returns early on an expired
       // token. NOT awaited: this handler is documented as the no-network startup
@@ -12416,6 +14461,76 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // ── The trial starts by itself with a meeting ──────────────────────────────
+  // A meeting that starts with no AI to answer it starts the free trial
+  // (src/lib/trial/autoTrial.mjs has the rule and why). AppState calls this
+  // from startMeetingTransition, the one place every meeting start goes
+  // through. It returns at once: a meeting never waits on the network.
+  let autoTrialInFlight = false;
+  // After a refusal that is not about this device (autoTrialFollowUp), the hook
+  // does not ask again for a while. In memory only: a new launch may ask.
+  let autoTrialQuietUntil = 0;
+  const autoStartTrialForMeeting = async (): Promise<void> => {
+    if (autoTrialInFlight) return;
+    autoTrialInFlight = true;
+    const tell = (data: { state: 'pending' | 'settled' } | { state: 'failed'; reason: 'unreachable' | 'rate_limited' }) => {
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('trial-auto-start', data);
+      });
+    };
+    let told = false;
+    try {
+      // The one-time "everyone may try again" reset decides `trialClaimed`.
+      await applyTrialCampaignReset();
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const cm = CredentialsManager.getInstance();
+      const snap = funnelSnapshot();
+      // The overlay's model picker is for the session only and is never
+      // stored, so the snapshot's stored default can say "nothing" for someone
+      // working on a local model right now. That is their own AI.
+      const sessionLocalModel = !!appState.processingHelper?.getLLMHelper?.()?.isUsingOllama?.();
+      const eligible = shouldAutoStartTrial({
+        meetingAi: sessionLocalModel ? 'own' : snap.meetingAi,
+        hasRealNativelyKey: snap.hasApiKey,
+        licensed: snap.hasPro,
+        trialClaimed: cm.getTrialClaimed(),
+        hasTrialToken: !!cm.getTrialToken(),
+        // An unread keychain looks like "nothing set up, never had a trial".
+        credentialsReadable: !cm.isCredentialStoreDegraded(),
+      });
+      if (!eligible) return;
+      if (Date.now() < autoTrialQuietUntil) return;
+
+      // 'pending' lets the overlay hold back "Transcription Not Configured",
+      // which is true for the second it takes the trial to arrive.
+      tell({ state: 'pending' });
+      told = true;
+      // A meeting that has already ended must not spend the device's one trial.
+      const meetingLive = () => appState.getIsMeetingActive?.() !== false;
+      let meetingEnded = false;
+      const outcome = await runAutoTrial(async () => {
+        if (!meetingLive()) { meetingEnded = true; return { ok: false, error: 'meeting_ended' }; }
+        return startTrialFlow('meeting_start');
+      });
+      const next = autoTrialFollowUp(outcome);
+      if (next.markClaimed && cm.markTrialClaimed().changed) broadcastCredentialsChanged();
+      if (next.quietMs > 0) autoTrialQuietUntil = Date.now() + next.quietMs;
+      if (next.notify && !meetingEnded && meetingLive()) {
+        tell({ state: 'failed', reason: next.notify });
+        told = false;
+      }
+    } catch (e: any) {
+      console.warn('[IPC] automatic trial start failed:', e?.message);
+    } finally {
+      // Every 'pending' is closed, whatever happened, so the overlay never
+      // waits on a start that is no longer running.
+      if (told) tell({ state: 'settled' });
+      autoTrialInFlight = false;
+    }
+  };
+  appState.autoStartTrialForMeeting = () => { void autoStartTrialForMeeting(); };
+  appState.autoTrialSettled = () => !autoTrialInFlight;
+
   // Record the user's post-trial choice in analytics and clean up local state.
   safeHandle('trial:convert', async (_, choice: string) => {
     try {
@@ -12427,7 +14542,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       const action = trialCardActionForChoice(choice);
       if (action && action !== 'byok') {
         const expiresAt = cm.getTrialExpiresAt();
-        const live = !!token && !!expiresAt && new Date(expiresAt).getTime() > Date.now();
+        const live = !!token && !!expiresAt && !trialTimeIsUp();
         funnelTelemetry.track('trial_card', { mode: live ? 'active' : 'expired', action });
       }
       if (!token) return { ok: true }; // no token to report
@@ -12489,9 +14604,14 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('review:mark-shown', async () => {
     try {
-      const { ReviewService } = require('./services/ReviewService');
+      const { ReviewService, getReviewApiKey, getReviewHardwareId } = require('./services/ReviewService');
       const svc = ReviewService.getInstance();
       svc.markShown();
+      // The server stamps last_prompted_at, so prompt views can be counted
+      // against reviews and dismissals.
+      const apiKey = getReviewApiKey();
+      const hwid = await getReviewHardwareId();
+      svc.reportEvent(apiKey, hwid, { type: 'shown' }).catch(() => {});
       return { ok: true };
     } catch (error: any) {
       return { ok: false, error: error?.message || 'unknown' };
@@ -12511,6 +14631,23 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { ok: false, error: error?.message || 'unknown' };
     }
   });
+
+  // The review ledger says the user reviewed (or said never): retire the review
+  // card in the card ledger at once and tell every window, so a card scheduled
+  // later this session does not ask again (mainLegacy.ts settleReviewCard).
+  const settleReviewCardNow = (state: unknown): void => {
+    try {
+      const { settleReviewCard } = require('./services/cards/mainLegacy');
+      const ledger = settleReviewCard(CardLedger.getInstance(), state as { has_reviewed?: boolean; dont_show_again?: boolean });
+      if (ledger) {
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.webContents.send('cards:changed', ledger);
+        });
+      }
+    } catch (e: any) {
+      console.warn('[IPC] review card not retired in the card ledger:', e?.message);
+    }
+  };
 
   safeHandle('review:dismiss-forever', async () => {
     try {
@@ -12546,6 +14683,12 @@ export function initializeIpcHandlers(appState: AppState): void {
         reviewText = reviewText.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').replace(/[<>]/g, '').trim().slice(0, 300)
         if (reviewText.length === 0) reviewText = null
       }
+      // Below five stars the card requires a note (ReviewModal's
+      // reviewNoteRequired). Hold the same line here so a renderer bug can't
+      // send a one-to-four-star rating with no reason.
+      if (payload.rating < 5 && !reviewText) {
+        return { ok: false, error: 'review_text_required_below_5' };
+      }
       const result = await svc.submitReview(apiKey, hwid, {
         rating: payload.rating,
         review_text: reviewText,
@@ -12558,6 +14701,9 @@ export function initializeIpcHandlers(appState: AppState): void {
         svc.markReviewed(result.id);
         // Backend already records this server-side; the local call is redundant
         // but keeps the file in sync if the network blip happens after submit.
+        // A review left from About retires the review card now, not at the next
+        // launch's backend sync (which never comes offline).
+        settleReviewCardNow(svc.getLocalState());
       }
       return result;
     } catch (error: any) {
@@ -12613,7 +14759,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       // "End trial anyway" (force): the trial ends and the card says honestly
       // that some data was left behind, so nobody is walled in for good.
       const byokExpiresAt = cm.getTrialExpiresAt();
-      const byokMode = !!cm.getTrialToken() && !!byokExpiresAt && new Date(byokExpiresAt).getTime() > Date.now() ? 'active' : 'expired';
+      const byokMode = !!cm.getTrialToken() && !!byokExpiresAt && !trialTimeIsUp() ? 'active' : 'expired';
       const wiped = wipeTrialProfileData();
       if (!wiped.success) {
         console.warn('[IPC] trial:end-byok: wipe incomplete:', wiped.failed.join(', '), opts?.force ? '(ending anyway)' : '');
@@ -12678,7 +14824,12 @@ export function initializeIpcHandlers(appState: AppState): void {
   // Events only the renderer can see: a card on screen, a locked feature opened.
   // The event name is checked against this list and its properties against the
   // catalogue, so the renderer cannot send anything the catalogue does not hold.
-  const RENDERER_FUNNEL_EVENTS = new Set(['trial_card', 'upgrade_prompt', 'paywall_hit', 'onboarding_stage', 'feature_used', 'answer_failed']);
+  const RENDERER_FUNNEL_EVENTS = new Set(['trial_card', 'trial_notice', 'upgrade_prompt', 'paywall_hit', 'plans_viewed', 'plans_visit', 'onboarding_stage', 'feature_used', 'answer_failed', 'notepad_used', 'purchase_reason', 'found_us']);
+  // The last checkout link this install opened, for the purchase survey card.
+  safeHandle('funnel:last-checkout', async () => funnelTelemetry.lastCheckout());
+  // Whether a funnel event would be sent now (Usage statistics on, a packaged
+  // build): the "where did you find us?" card asks only then.
+  safeHandle('funnel:enabled', async () => funnelTelemetry.isEnabled());
   safeHandle('funnel:track', async (_, eventType: unknown, props: unknown) => {
     if (typeof eventType !== 'string' || !RENDERER_FUNNEL_EVENTS.has(eventType)) return { ok: false, error: 'unknown_event' };
     const checked = checkFunnelProps(eventType, props);
@@ -12687,6 +14838,11 @@ export function initializeIpcHandlers(appState: AppState): void {
     // carry them out; the renderer may only say the card appeared or was closed.
     if (eventType === 'trial_card' && checked.props.action !== 'shown' && checked.props.action !== 'dismissed') {
       return { ok: false, error: 'bad_prop:action' };
+    }
+    // The notepad: counted into the running meeting, reported once per action a day.
+    if (eventType === 'notepad_used') {
+      const { action, recipe, phase } = checked.props as { action: string; recipe?: string; phase?: 'idle' | 'live' | 'ended' };
+      return { ok: true, result: funnelTelemetry.notepadUsed(action, { recipe, phase }) };
     }
     // Once per feature per day, however often the renderer says it.
     if (eventType === 'feature_used') return { ok: true, result: funnelTelemetry.featureUsed(String(checked.props.feature)) };
@@ -12987,6 +15143,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         hasLitellmBaseURL: hasKey(creds.litellmBaseURL),
         hasNinerouterBaseURL: hasKey(creds.ninerouterBaseURL),
         hasNinerouterKey: hasKey(creds.ninerouterApiKey),
+        hasOpencodeKey: hasKey(creds.opencodeApiKey),
         // The base URL is config, not a secret — returned in full so Settings can
         // prefill it (unlike API keys, which are only reported as booleans).
         litellmBaseURL: creds.litellmBaseURL || null,
@@ -13019,6 +15176,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         hasIbmWatsonKey: hasKey(creds.ibmWatsonApiKey),
         ibmWatsonRegion: creds.ibmWatsonRegion || 'us-south',
         hasSonioxKey: hasKey(creds.sonioxApiKey),
+        hasQwenAsrKey: hasKey(creds.qwenAsrApiKey),
         // STT key values — returned so the settings UI can pre-populate input fields.
         // SECURITY FIX (P0): Return masked keys only, never raw API keys.
         // The hasSttGroqKey boolean tells UI if key exists — no raw key needed.
@@ -13029,6 +15187,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         sttAzureKey: creds.azureApiKey ? `sk-...${creds.azureApiKey.slice(-4)}` : '',
         sttIbmKey: creds.ibmWatsonApiKey ? `sk-...${creds.ibmWatsonApiKey.slice(-4)}` : '',
         sttSonioxKey: creds.sonioxApiKey ? `sk-...${creds.sonioxApiKey.slice(-4)}` : '',
+        sttQwenAsrKey: creds.qwenAsrApiKey ? `...${creds.qwenAsrApiKey.slice(-4)}` : '',
         openAiSttBaseUrl: creds.openAiSttBaseUrl || '',
         hasTavilyKey: hasKey(creds.tavilyApiKey),
         // Dynamic Model Discovery - preferred models
@@ -13056,6 +15215,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         // Stored prefixed (`litellm/<model>`) — see StoredCredentials.litellmPreferredModel.
         litellmPreferredModel: creds.litellmPreferredModel || undefined,
         ninerouterPreferredModel: creds.ninerouterPreferredModel || undefined,
+        opencodePreferredModel: creds.opencodePreferredModel || undefined,
         disabledProviders: creds.disabledProviders || [],
         cloudEnabledModels: creds.cloudEnabledModels || {},
       };
@@ -13077,6 +15237,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         litellmMaxTokens: null,
         hasNinerouterBaseURL: false,
         hasNinerouterKey: false,
+        hasOpencodeKey: false,
         ninerouterBaseURL: null,
         ninerouterMaxTokens: null,
         ninerouterThinking: null,
@@ -13096,6 +15257,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         hasIbmWatsonKey: false,
         ibmWatsonRegion: 'us-south',
         hasSonioxKey: false,
+        hasQwenAsrKey: false,
         hasTavilyKey: false,
         sttGroqKey: '',
         sttOpenaiKey: '',
@@ -13104,6 +15266,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         sttAzureKey: '',
         sttIbmKey: '',
         sttSonioxKey: '',
+        sttQwenAsrKey: '',
       };
     }
   });
@@ -13114,7 +15277,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle(
     'fetch-provider-models',
-    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter', apiKey: string) => {
+    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode', apiKey: string) => {
       try {
         // Fall back to stored key if no key was explicitly provided
         let key = apiKey?.trim();
@@ -13130,10 +15293,31 @@ export function initializeIpcHandlers(appState: AppState): void {
           else if (provider === 'openrouter') key = cm.getOpenrouterApiKey();
           else if (provider === 'fluxion') key = cm.getFluxionApiKey();
           else if (provider === 'agentrouter') key = cm.getAgentRouterApiKey();
+          else if (provider === 'opencode') key = cm.getOpencodeApiKey();
         }
 
         if (!key) {
           return { success: false, error: 'No API key available. Please save a key first.' };
+        }
+
+        // OpenCode replies with routing metadata beside each id, so it takes
+        // the richer fetch and persists what the adapters dispatch on.
+        if (provider === 'opencode') {
+          const { CredentialsManager } = require('./services/CredentialsManager');
+          const { fetchOpencodeCatalogue } = require('./utils/modelFetcher') as typeof import('./utils/modelFetcher');
+          const catalogue = await fetchOpencodeCatalogue(key);
+          const cm = CredentialsManager.getInstance();
+          // Routing metadata only for the SAVED key: the card can fetch with a
+          // typed-but-unsaved key, and that workspace's bases must not become
+          // the routing map for the key the app actually sends.
+          if (key.trim() === (cm.getOpencodeApiKey() || '').trim()) applyOpencodeCatalogue(catalogue, key.trim());
+          cm.setCloudFetchedModels(
+            provider,
+            catalogue.models.map((m) => ({ id: m.id, label: m.label || m.id })),
+            Date.now(),
+          );
+          broadcastLiveCatalogUpdated(provider, catalogue.models);
+          return { success: true, models: catalogue.models, freeSkipped: catalogue.freeSkipped };
         }
 
         const { fetchProviderModels } = require('./utils/modelFetcher');
@@ -13150,7 +15334,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                     models.map((m: any) => ({ id: m.id, label: m.label || m.id })),
                     Date.now(),
                 );
-                broadcastCredentialsChanged();
+                broadcastLiveCatalogUpdated(provider, models);
             } catch (e) {
                 console.warn('[IPC] could not cache fetched models:', e);
             }
@@ -13187,7 +15371,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle(
     'set-provider-preferred-model',
-    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter', modelId: string) => {
+    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter' | 'opencode', modelId: string) => {
       try {
         const { CredentialsManager } = require('./services/CredentialsManager');
         CredentialsManager.getInstance().setPreferredModel(provider, modelId);
@@ -13215,6 +15399,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         | 'azure'
         | 'ibmwatson'
         | 'soniox'
+        | 'qwen'
         | 'nvidia_nim'
         | 'natively'
         | 'local-whisper'
@@ -13232,6 +15417,11 @@ export function initializeIpcHandlers(appState: AppState): void {
           CredentialsManager.getInstance().emitStorageStatusDiagnostic('stt_save_failed');
           return { success: false, error: sttPersistError };
         }
+
+        // A Pro pack's Pro follows the AI and speech-to-text (packs/packProRule.ts).
+        // Before the rebuild: the provider is saved, so Pro follows it even if
+        // the rebuild below throws.
+        checkProNow();
 
         // Reconfigure the audio pipeline to use the new STT provider
         await appState.reconfigureSttProvider();
@@ -13535,6 +15725,21 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  safeHandle('set-qwen-asr-api-key', async (_, apiKey: string) => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const persisted = CredentialsManager.getInstance().setQwenAsrApiKey(apiKey);
+      await appState.reconfigureSttProvider();
+      BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send('credentials-changed');
+      });
+      return sttKeyPersistenceWarning(apiKey, persisted) ?? { success: true };
+    } catch (error: any) {
+      console.error('Error saving Qwen ASR API key:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
   safeHandle('set-ibmwatson-region', async (_, region: string) => {
     try {
       // SSRF guard: region is interpolated into the IBM Watson STT hostname
@@ -13574,7 +15779,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     'test-stt-connection',
     async (
       _,
-      provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim',
+      provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim',
       apiKey: string,
       region?: string,
     ) => {
@@ -13657,6 +15862,46 @@ export function initializeIpcHandlers(appState: AppState): void {
           });
         }
 
+        if (provider === 'qwen') {
+          const WebSocket = require('ws');
+          return await new Promise<{ success: boolean; error?: string }>((resolve) => {
+            let settled = false;
+            const ws = new WebSocket(
+              'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime',
+              { headers: { Authorization: `Bearer ${apiKey}` }, handshakeTimeout: 10000 },
+            );
+            const timeout = setTimeout(() => done({ success: false, error: 'Qwen ASR connection timed out' }), 12000);
+            const done = (result: { success: boolean; error?: string }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              ws.terminate();
+              resolve(result);
+            };
+            ws.on('message', (data: Buffer) => {
+              try {
+                const event = JSON.parse(data.toString());
+                if (event.type === 'session.created') {
+                  ws.send(JSON.stringify({ event_id: `natively_qwen_test_${Date.now()}`, type: 'session.finish' }));
+                } else if (event.type === 'session.finished') {
+                  done({ success: true });
+                } else if (event.type === 'error') {
+                  done({ success: false, error: event.error?.message || 'Qwen ASR rejected the connection' });
+                }
+              } catch {
+                done({ success: false, error: 'Invalid Qwen ASR response' });
+              }
+            });
+            ws.on('unexpected-response', (_request: unknown, response: { statusCode?: number }) => {
+              done({ success: false, error: `Qwen ASR returned HTTP ${response.statusCode ?? 'error'}` });
+            });
+            ws.on('error', (error: Error) => done({ success: false, error: error.message }));
+            ws.on('close', () => {
+              if (!settled) done({ success: false, error: 'Qwen ASR closed the connection' });
+            });
+          });
+        }
+
         if (provider === 'soniox') {
           // Test Soniox via WebSocket connection.
           // With a valid key, Soniox accepts the config and then silently waits for audio —
@@ -13677,7 +15922,10 @@ export function initializeIpcHandlers(appState: AppState): void {
               resolve(result);
             };
 
-            const ws = new WebSocket('wss://stt-rt.soniox.com/transcribe-websocket');
+            // Key in the upgrade header, not the config frame (refused there from 2027-01-15).
+            const ws = new WebSocket('wss://stt-rt.soniox.com/transcribe-websocket', {
+              headers: { Authorization: `Bearer ${apiKey}` },
+            });
 
             // Hard connect timeout — server unreachable
             const connectTimeout = setTimeout(() => {
@@ -13688,8 +15936,7 @@ export function initializeIpcHandlers(appState: AppState): void {
               clearTimeout(connectTimeout);
               ws.send(
                 JSON.stringify({
-                  api_key: apiKey,
-                  model: 'stt-rt-v5',
+                  model: require('./audio/sttModelCatalog').SONIOX_RT_MODEL,
                   audio_format: 'pcm_s16le',
                   sample_rate: 16000,
                   num_channels: 1,
@@ -13911,18 +16158,41 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // The models the two local STT channels load, as createSTTProvider picks them.
+  const effectiveLocalSttModels = (): string => {
+    const sm = SettingsManager.getInstance();
+    const global = sm.get('localWhisperModel') ?? 'Xenova/whisper-tiny.en';
+    const perChannel = !!sm.get('localWhisperPerChannelEnabled');
+    return `${(perChannel && sm.get('localWhisperModelSystem')) || global}|${(perChannel && sm.get('localWhisperModelMic')) || global}`;
+  };
+  // The STT instances are built once (pre-warmed at launch) and kept across
+  // meetings, so a saved model change alone never reached them: the old model
+  // ran until the app restarted (live-reproduced on Windows 2026-11-05 —
+  // Settings said Tiny English, every later meeting loaded Moonshine Tiny).
+  // Rebuilt the way a provider change is; only when a channel's model actually
+  // changed, so the panel filling in its defaults on open restarts nothing.
+  const applyLocalSttModelChange = async (before: string): Promise<void> => {
+    if (effectiveLocalSttModels() === before) return;
+    const { CredentialsManager } = require('./services/CredentialsManager');
+    if (CredentialsManager.getInstance().getSttProvider() !== 'local-whisper') return;
+    try { await appState.reconfigureSttProvider(); }
+    catch (e: any) { console.warn('[IPC] Local STT rebuild after a model change failed:', e?.message); }
+  };
+
   safeHandle('local-whisper-set-model', async (_, modelId: string) => {
     try {
       const { MODEL_CATALOG_IDS } = require('./audio/whisper/modelManager');
       if (!MODEL_CATALOG_IDS.has(modelId)) {
         return { success: false, error: `Unknown local Whisper model: ${modelId}` };
       }
+      const before = effectiveLocalSttModels();
       if (!SettingsManager.getInstance().set('localWhisperModel', modelId)) {
         // R-24: the write was refused (degraded settings store). Returning
         // success — and broadcasting below — put every window on a value disk
         // never received, which silently reverted on the next launch.
         return { success: false, error: 'settings_store_degraded' };
       }
+      await applyLocalSttModelChange(before);
       return { success: true };
     } catch (e: any) {
       return { success: false, error: e.message };
@@ -13943,6 +16213,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       const badGlobal = sm.get('localWhisperModel');
       const badMic = sm.get('localWhisperModelMic');
       const badSystem = sm.get('localWhisperModelSystem');
+      const before = effectiveLocalSttModels();
       if (!sm.set('localWhisperModel', DEFAULT_MODEL)) {
         // R-24: the write was refused (degraded settings store). Returning
         // success — and broadcasting below — put every window on a value disk
@@ -13962,10 +16233,95 @@ export function initializeIpcHandlers(appState: AppState): void {
           }
         }
       } catch { /* advisory */ }
+      await applyLocalSttModelChange(before);
       return { success: true, modelId: DEFAULT_MODEL };
     } catch (e: any) {
       return { success: false, error: e.message };
     }
+  });
+
+  // People sharing the microphone (Settings, Audio): diarize the mic channel and
+  // split its voices at save (services/meeting/roomSpeakers.ts). Takes effect
+  // from the next meeting; the STT instance is built when a meeting starts.
+  // "About you" (Profile Intelligence › Cue Cards, Pro): a few lines the meeting
+  // notes prompt reads as the user's own bio. Get stays open so a lapsed user
+  // still sees their text (read-only) under the upgrade gate.
+  safeHandle('user-bio-get', async () => ({ bio: String(SettingsManager.getInstance().get('userBio') ?? '') }));
+  safeHandle('user-bio-set', async (_, bio: unknown) => {
+    if (typeof bio !== 'string') return { success: false, error: 'invalid' };
+    const clean = bio.replace(/\r\n?/g, '\n').trim().slice(0, 600);
+    // Pro (Profile Intelligence › Cue Cards), like the Cue Card answers beside it.
+    // Clearing is always allowed: a lapsed user can still delete their own text.
+    if (clean && !isProOrTrialActive()) return proRefusal();
+    return SettingsManager.getInstance().set('userBio', clean) ? { success: true, bio: clean } : { success: false, error: 'settings_store_degraded' };
+  });
+  // The notes window's "Attach image": a picture kept with the running meeting
+  // and described for the notes (the same describer shared screens use). Only
+  // the description reaches the notes prompt; the file stays on this machine.
+  safeHandle('live-notes:attach-image', async () => {
+    const { dialog: dlg, app: electronApp } = require('electron') as typeof import('electron');
+    const fsp = require('fs/promises') as typeof import('fs/promises');
+    const pathMod = require('path') as typeof import('path');
+    const meta = appState.getIntelligenceManager().liveMeetingMetadata?.() as { attachedImages?: Array<{ path: string; name?: string; description: string; at: number }> } | null;
+    if (!meta) return { count: 0, message: 'Start a meeting first; attached images go into its notes.' };
+    const picked = await dlg.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic'] }] });
+    const src = picked.canceled ? null : picked.filePaths[0];
+    if (!src) return { count: meta.attachedImages?.length ?? 0 };
+    const dir = pathMod.join(electronApp.getPath('userData'), 'meeting-attachments');
+    await fsp.mkdir(dir, { recursive: true });
+    const name = pathMod.basename(src).slice(0, 80);
+    const dest = pathMod.join(dir, `${Date.now()}-${name.replace(/[^\w.-]+/g, '_')}`);
+    await fsp.copyFile(src, dest);
+    // The description is waited for only as long as a cloud provider takes
+    // (the 6 s pre-pass budget). A slower reader — a signed-in Codex /
+    // Antigravity model gets 30 s, Ollama 45 s — finishes in the background
+    // and fills the entry in, so the button never hangs on it. The notes
+    // prompt reads the description when the notes are written, not now.
+    // The notes writer waits for a description still pending at Stop
+    // (awaitPendingImageDescriptions), so a late one is not lost.
+    //
+    // A description that never comes leaves "(not described)": the notes just
+    // say an image was attached.
+    const entry = { path: dest, name, description: `Image "${name}" (not described)`, at: Date.now() };
+    try {
+      const { transcribeScreenForMemory, awaitDescriptionWithin, notePendingImageDescription } = require('./services/screen/screenTranscription');
+      const { SCREEN_UNDERSTANDING_TOTAL_BUDGET_MS } = require('./services/screen/ScreenUnderstandingService');
+      const { text, late } = await awaitDescriptionWithin(
+        Promise.resolve().then(() => transcribeScreenForMemory([dest], 'A picture the user attached to their meeting notes: describe what it shows, including any text, in a few sentences.')),
+        SCREEN_UNDERSTANDING_TOTAL_BUDGET_MS,
+      );
+      if (text) entry.description = text;
+      else notePendingImageDescription(entry, late.then((lateText: string) => { if (lateText) entry.description = lateText; return lateText; }));
+    } catch { /* kept without a description */ }
+    const list = Array.isArray(meta.attachedImages) ? meta.attachedImages : [];
+    list.push(entry);
+    meta.attachedImages = list.slice(-12);
+    return { count: meta.attachedImages.length };
+  });
+  // The notes window's "Shorten": one line, tightened by the user's model, kept only when it adds nothing.
+  safeHandle('live-notes:shorten-line', async (_, line: unknown) => {
+    const { shortenInput, acceptShortened, SHORTEN_SYSTEM_PROMPT, SHORTEN_TIMEOUT_MS } = require('./services/meeting/noteLineShortener') as typeof import('./services/meeting/noteLineShortener');
+    const input = shortenInput(line);
+    if (!input) return { text: null };
+    try {
+      const raw = await appState.processingHelper.getLLMHelper().generateMeetingSummary(SHORTEN_SYSTEM_PROMPT, `Line: ${input}\nReply:`, SHORTEN_SYSTEM_PROMPT, { timeoutMs: SHORTEN_TIMEOUT_MS, purpose: 'extraction' } as any);
+      return { text: acceptShortened(typeof raw === 'string' ? raw : (raw as any)?.text ?? (raw as any)?.summary ?? '', input) };
+    } catch {
+      return { text: null };
+    }
+  });
+  // Follow the meeting app's microphone (Settings › Audio). Takes effect at the next meeting.
+  safeHandle('follow-mic-device-get', async () => ({ enabled: SettingsManager.getInstance().get('followMeetingAppMicDevice') === true }));
+  safeHandle('follow-mic-device-set', async (_, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') return { success: false, error: 'invalid' };
+    return SettingsManager.getInstance().set('followMeetingAppMicDevice', enabled) ? { success: true } : { success: false, error: 'settings_store_degraded' };
+  });
+  safeHandle('room-speakers-get', async () => ({ enabled: SettingsManager.getInstance().get('roomSpeakersEnabled') === true }));
+  safeHandle('room-speakers-set', async (_, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') return { success: false, error: 'invalid' };
+    return SettingsManager.getInstance().set('roomSpeakersEnabled', enabled)
+      ? { success: true }
+      : { success: false, error: 'settings_store_degraded' };
   });
 
   // Per-channel model overrides (mic / system audio). When enabled, the two
@@ -13993,6 +16349,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         if (typeof cfg?.systemModelId === 'string' && cfg.systemModelId && !MODEL_CATALOG_IDS.has(cfg.systemModelId)) {
           return { success: false, error: `Unknown local Whisper system model: ${cfg.systemModelId}` };
         }
+        const before = effectiveLocalSttModels();
         if (typeof cfg?.enabled === 'boolean') sm.set('localWhisperPerChannelEnabled', cfg.enabled);
         if (typeof cfg?.micModelId === 'string') sm.set('localWhisperModelMic', cfg.micModelId);
         if (typeof cfg?.systemModelId === 'string')
@@ -14002,6 +16359,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             // never received, which silently reverted on the next launch.
             return { success: false, error: 'settings_store_degraded' };
           }
+        await applyLocalSttModelChange(before);
         return { success: true };
       } catch (e: any) {
         return { success: false, error: e.message };
@@ -14031,7 +16389,9 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('local-whisper-start-download', async (_event, modelId: string) => {
     try {
       const { LocalModelDownloadService, resolveLocalModelProviderName } = require('./services/LocalModelDownloadService');
-      const r = LocalModelDownloadService.getInstance().start(resolveLocalModelProviderName(modelId), modelId);
+      // startWhenReady, not start: it first asks the system which proxy
+      // applies, so the download works on a network that requires one.
+      const r = await LocalModelDownloadService.getInstance().startWhenReady(resolveLocalModelProviderName(modelId), modelId);
       // Preserve the original return shape: the panel treats 'already-downloading'
       // as a non-error success.
       if (r.alreadyDownloading) return { success: false, error: 'already-downloading' };
@@ -14073,12 +16433,9 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('local-whisper-preload', async (_, modelId: string) => {
-    if (process.platform === 'darwin') {
-      const os = require('os') as typeof import('os');
-      const darwinMajor = parseInt(os.release().split('.')[0], 10);
-      if (Number.isNaN(darwinMajor) || darwinMajor < 22) {
-        return { success: false, error: 'Local Whisper models require macOS 13 Ventura or later.' };
-      }
+    {
+      const { onnxRuntimeSupportedOnThisMac, ONNX_MAC_UNSUPPORTED_MESSAGE } = require('./audio/whisper/onnxMacSupport');
+      if (!onnxRuntimeSupportedOnThisMac()) return { success: false, error: ONNX_MAC_UNSUPPORTED_MESSAGE };
     }
     try {
       const { modelPreloader } = require('./audio/whisper/modelPreloader');
@@ -14112,7 +16469,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle(
     'test-llm-connection',
-    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter', apiKey?: string) => {
+    async (_, provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode', apiKey?: string) => {
       console.log(`[IPC] Received test-llm-connection request for provider: ${provider}`);
       try {
         if (!apiKey || !apiKey.trim()) {
@@ -14127,10 +16484,20 @@ export function initializeIpcHandlers(appState: AppState): void {
           else if (provider === 'openrouter') apiKey = creds.getOpenrouterApiKey();
           else if (provider === 'fluxion') apiKey = creds.getFluxionApiKey();
           else if (provider === 'agentrouter') apiKey = creds.getAgentRouterApiKey();
+          else if (provider === 'opencode') apiKey = creds.getOpencodeApiKey();
         }
 
         if (!apiKey || !apiKey.trim()) {
           return { success: false, error: 'No API key provided' };
+        }
+
+        // OpenCode answers `GET /v1/models` without a key, so a GET-only test
+        // would green-light an empty credential. probeOpencode stages a POST
+        // too — see llm/opencode/probe.ts.
+        if (provider === 'opencode') {
+          const { probeOpencode } = require('./llm/opencode/probe') as typeof import('./llm/opencode/probe');
+          const result = await probeOpencode(apiKey, { timeoutMs: 8000 });
+          return { success: result.ok, error: result.ok ? undefined : result.error };
         }
 
         const axios = require('axios');
@@ -14689,6 +17056,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       }
 
       appState.sendModelChanged(modelId);
+      // A Pro pack's Pro follows the AI model (packs/packProRule.ts).
+      checkProNow();
 
       // Close the selector window if open
       appState.modelSelectorWindowHelper.hideWindow();
@@ -14779,6 +17148,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       }
 
       appState.sendModelChanged(modelId);
+      // A Pro pack's Pro follows the AI model (packs/packProRule.ts).
+      checkProNow();
 
       // Close the selector window if open
       appState.modelSelectorWindowHelper.hideWindow();
@@ -14854,6 +17225,18 @@ export function initializeIpcHandlers(appState: AppState): void {
     return { success: true };
   });
 
+  // The notepad's mic picker: the running meeting switches at once (the
+  // renderer saves the choice for the next meeting, as Settings › Audio does).
+  safeHandle('meeting:set-input-device', async (_, deviceId: unknown) => {
+    if (deviceId !== null && typeof deviceId !== 'string') return { success: false };
+    try {
+      return { success: await appState.switchMeetingInputDevice(deviceId as string | null) };
+    } catch (err) {
+      console.warn('[IPC] meeting:set-input-device failed:', err);
+      return { success: false };
+    }
+  });
+
   safeHandle('set-recognition-language', async (_, key: string) => {
     appState.setRecognitionLanguage(key);
     return { success: true };
@@ -14877,6 +17260,12 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('end-meeting', async () => {
+    // The first guide meeting's Stop waits out its 30 s (guideStopLockedMs).
+    const lockedMs = guideStopLockedMs();
+    if (lockedMs > 0) {
+      console.log(`[Guide] Stop held: ${Math.ceil(lockedMs / 1000)} s of the first meeting left`);
+      return { success: false, code: 'guide_stop_locked', lockedMs };
+    }
     try {
       await appState.endMeeting();
       return { success: true };
@@ -14956,8 +17345,16 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('get-meeting-details', async (event, id) => {
-    // Helper to fetch full details
-    return DatabaseManager.getInstance().getMeetingDetails(id);
+    const db = DatabaseManager.getInstance();
+    const details = db.getMeetingDetails(id);
+    // The meeting page polls this and the notepad reads it while notes are
+    // written: notes left "being written" by a pass that is gone are settled
+    // here, or both would wait on them for good (#778).
+    const { isNotesPendingStatus } = require('./services/meeting/meetingResume') as typeof import('./services/meeting/meetingResume');
+    if (details && isNotesPendingStatus(details.summaryStatus) && appState.getIntelligenceManager()?.settleAbandonedNotes(id)) {
+      return db.getMeetingDetails(id);
+    }
+    return details;
   });
 
   // GLOBAL MEETING SEARCH V2 (Phase 9 wiring, behind global_search_v2_enabled).
@@ -14986,12 +17383,14 @@ export function initializeIpcHandlers(appState: AppState): void {
       // openable. The old 50-window existed only because the renderer looked the
       // hit up in its own list.
       const db = DatabaseManager.getInstance();
-      const meetings = db.getRecentMeetings(500);
+      // A folder or tag the user is looking at narrows the search to its meetings.
+      const scopeIds = organiseScopeMeetingIds(filters);
+      const meetings = scopeIds ? db.getRecentMeetings(500).filter((m) => scopeIds.has(m.id)) : db.getRecentMeetings(500);
       // WHAT WAS SAID. Titles and summaries alone never matched the words people
       // actually used, and without a transcript line there was no moment to jump
       // to. Best line per meeting: most distinct terms, then the exact phrase, then
       // the earliest.
-      const bestLine = bestTranscriptLinePerMeeting(terms.length > 0 ? db.searchTranscriptLines(terms) : [], terms, q);
+      const bestLine = bestTranscriptLinePerMeeting(terms.length > 0 ? db.searchTranscriptLines(terms).filter((l) => !scopeIds || scopeIds.has(l.meetingId)) : [], terms, q);
       const candidates: SearchCandidate[] = [];
       for (const m of meetings) {
         const ds: any = m.detailedSummary || {};
@@ -15044,7 +17443,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         const hsCfg = _hm.getHindsightConfig();
         // Short-circuit a known-down server (cached health) so search doesn't pay the 2s
         // recall timeout when Hindsight is unreachable (2026-06-14 fix).
-        if (isIntelligenceFlagEnabled('hindsightMemory') && hsCfg && _hm.isAvailable()) {
+        // Not for a folder search: long-term memories are not tied to a folder.
+        if (!scopeIds && isIntelligenceFlagEnabled('hindsightMemory') && hsCfg && _hm.isAvailable()) {
           const { LongTermMemoryService } = require('./intelligence/memory/LongTermMemoryService') as typeof import('./intelligence/memory/LongTermMemoryService');
           const ltm = LongTermMemoryService.fromFlags({ hindsight: { ...hsCfg, timeoutMs: 2000 } });
           if (ltm.enabled) {
@@ -15121,7 +17521,8 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       if (!isIntelligenceFlagEnabled('inMeetingSearchV2')) return { enabled: false, results: [] };
       if (typeof query !== 'string') return { enabled: true, results: [] };
-      const transcript = appState.getIntelligenceManager().getCurrentMeetingTranscript();
+      // The whole meeting: the transcript the assistant reads is compacted in a long meeting.
+      const transcript = appState.getIntelligenceManager().getCurrentMeetingFullTranscript();
       const chunks = transcript.map((t) => ({ text: t.text, timestampMs: t.timestamp, speaker: t.speaker }));
       const results = new SearchOrchestrator().inMeetingSearch(chunks, query || '');
       return { enabled: true, results };
@@ -15188,16 +17589,25 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle('update-meeting-summary', async (_, { id, updates }: { id: string; updates: any }) => {
-    return DatabaseManager.getInstance().updateMeetingSummary(id, updates);
+    const result = DatabaseManager.getInstance().updateMeetingSummary(id, updates);
+    // Settings › Connectors: webhooks that asked for note.edited hear about it
+    // (debounced per meeting, so typing does not send a request per keystroke).
+    try { if (result && typeof id === 'string') require('./services/outputs/connectorsDeliveryIpc').connectorsDelivery.notesEdited(id); } catch { /* never blocks a save */ }
+    return result;
   });
 
   // Meeting Notes V3 — regenerate the full structured notes for a saved meeting, optionally
   // with a different mode (templateType) and follow-up tone. Runs the map-reduce pipeline on
   // the stored transcript off the UI thread; honors the post_call_summary data scope.
-  safeHandle('regenerate-meeting-summary', async (_, { id, templateType, modeId, tone }: { id: string; templateType?: string; modeId?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) => {
+  safeHandle('regenerate-meeting-summary', async (_, { id, templateType, modeId, noteTemplateId, tone }: { id: string; templateType?: string; modeId?: string; noteTemplateId?: string | null; tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style' }) => {
     if (!id || typeof id !== 'string') return { success: false, error: 'invalid id' };
     if (modeId !== undefined && typeof modeId !== 'string') modeId = undefined;
     if (templateType !== undefined && typeof templateType !== 'string') templateType = undefined;
+    // A note template (noteTemplates.ts): null writes the notes without one.
+    if (noteTemplateId !== undefined && noteTemplateId !== null) {
+      const { noteTemplateById } = require('./services/meeting/noteTemplates') as typeof import('./services/meeting/noteTemplates');
+      if (!noteTemplateById(noteTemplateId)) return { success: false, error: 'unknown_template' };
+    }
     const mgr = appState.getIntelligenceManager();
     if (!mgr) return { success: false, error: 'intelligence manager unavailable' };
     // Regenerating AS a different mode (the "Regenerate notes as Sales" suggestion
@@ -15205,22 +17615,22 @@ export function initializeIpcHandlers(appState: AppState): void {
     // as switching to that mode: modes:set-active refuses a non-general template
     // without Pro or a live trial, and notes must not be a side door to it. A plain
     // regenerate (no override) keeps the meeting's own mode and is never gated.
-    if (modeId || templateType) {
-      let target = templateType;
-      try {
-        if (modeId) {
-          const { ModesManager } = require('./services/ModesManager');
-          target = ModesManager.getInstance().getModes().find((m: { id: string }) => m.id === modeId)?.templateType ?? target;
-        }
-      } catch { /* resolve best-effort; an unknown mode is gated like any non-general one */ }
-      if (target !== 'general' && !isProOrTrialActive()) return { success: false, error: 'pro_required' };
-    }
-    const ok = await mgr.regenerateMeetingSummary(id, { templateType, modeId, tone });
+    // The meeting page's template picker goes through here too (notesTemplateGate.ts).
+    const { regenerateGate } = require('./services/meeting/notesTemplateGate') as typeof import('./services/meeting/notesTemplateGate');
+    const refused = regenerateGate({ modeId, templateType, noteTemplateId }, {
+      templateOfMode: (id) => {
+        const { ModesManager } = require('./services/ModesManager');
+        return ModesManager.getInstance().getModes().find((m: { id: string }) => m.id === id)?.templateType;
+      },
+      isProOrTrialActive,
+    });
+    if (refused) return { success: false, error: refused };
+    const ok = await mgr.regenerateMeetingSummary(id, { templateType, modeId, noteTemplateId, tone });
     return { success: ok };
   });
 
   // Meeting Notes V3 — regenerate ONLY the follow-up draft (cheap; no re-summarize).
-  safeHandle('regenerate-meeting-followup', async (_, { id, tone }: { id: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) => {
+  safeHandle('regenerate-meeting-followup', async (_, { id, tone }: { id: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style' }) => {
     if (!id || typeof id !== 'string') return { success: false, error: 'invalid id' };
     const mgr = appState.getIntelligenceManager();
     if (!mgr) return { success: false, error: 'intelligence manager unavailable' };
@@ -15244,6 +17654,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         sanitized,
         applyToNotes ? (d: any) => svc.applyRenamesToSummary(d, d?.speakerLabels, sanitized) : undefined,
       );
+      // The names are people the user met (People view).
+      if (ok) { try { reindexOrganisePeople(id); } catch { /* re-read later */ } }
       return { success: ok, labels: sanitized, notesUpdated: ok && applyToNotes };
     } catch (e: any) {
       return { success: false, error: e?.message || 'failed' };
@@ -15381,8 +17793,10 @@ export function initializeIpcHandlers(appState: AppState): void {
 
       if (allowedWebUrl || allowedSystemSettingsUrl) {
         // A checkout link leaves with the install id, the surface and the
-        // product on it, so a purchase can be tied back to where it started
-        // (src/lib/funnel/checkoutLinks.mjs). Every other link is untouched.
+        // product on it, so a purchase can be tied back to where it started,
+        // and goes by way of heynatively.com/checkout, which credits the
+        // affiliate who referred this person (src/lib/funnel/checkoutLinks.mjs).
+        // Every other link is untouched.
         const tagged = allowedWebUrl
           ? funnelTelemetry.tagOutgoingUrl(url, funnelSurface(opts?.surface))
           : { url, checkout: false, product: null as string | null, surface: 'other' };
@@ -15488,10 +17902,26 @@ export function initializeIpcHandlers(appState: AppState): void {
       imagePaths?: string[],
       options?: { promptInstruction?: string; domContext?: string; domContextEnvelope?: unknown },
     ) => {
-      return _tracked(async () => {
-      // Auto Answer V3: a manual What-to-Answer (hotkey, button, or an accepted
-      // offer card) commits whatever Auto Answer was offering — retract the card.
-      try { appState.onManualWhatToAnswer?.(); } catch { /* never block the answer */ }
+      // The press, for the answer's latency trace (PiTraceInit.startedAt).
+      const pressedAt = tracerNow();
+      // When the press was made, on the clock the session stamps answers with.
+      // The cropped-screenshot retry below is the same press: the refusal it
+      // retries must not read as "this question was already answered"
+      // (screenPressQuestion.ts).
+      const pressMadeAt = Date.now();
+      // Counted into the running meeting by what it gave (src/lib/funnel/answerPress.mjs):
+      // "no answer and no failure" was the funnel's blind spot.
+      const answersBefore = appState.getIntelligenceManager?.()?.getAnswerCount?.();
+      const pressDone = funnelTelemetry.answerPressStarted();
+      let pressResult: { answer?: unknown; error?: unknown } | undefined;
+      let pressThrew = false;
+      // The press as Auto Answer numbered it: told how it ended, in `finally` below.
+      let autoAnswerPress = 0;
+      try {
+        pressResult = await _tracked(async () => {
+      // The press answers the interviewer speech heard so far: Auto Answer must
+      // not answer it again (it hands it back if the press gives no answer).
+      try { autoAnswerPress = appState.onManualWhatToAnswer?.() ?? 0; } catch { /* never block the answer */ }
       try {
         let screenContext: any;
         let screenContextStatus: 'not_available' | 'available' | 'failed' = 'not_available';
@@ -15499,6 +17929,21 @@ export function initializeIpcHandlers(appState: AppState): void {
         let visionModelUsed: string | undefined;
         let visionAttempts: number | undefined;
         let visionFailureReason: string | undefined;
+        // The describe call was skipped because the answer reads the image (screenPrepass.ts).
+        let screenFromImage = false;
+
+        // What the user attached to this press, before main adds a captured
+        // page's formula screenshot below (screenPressQuestion.ts).
+        const attachedByUser = Array.isArray(imagePaths) && imagePaths.length > 0;
+        // A ⌘/Ctrl+Y capture's screenshot for formulas its page text could not
+        // carry, when it was still being taken as this answer started (#645).
+        if (imagePaths === undefined || Array.isArray(imagePaths)) {
+          imagePaths = await appState.withFormulaScreenshot(options?.domContext, imagePaths);
+          // Formula images that did not fit in this request: its text must not point at them.
+          if (typeof options?.domContext === 'string') {
+            options = { ...options, domContext: appState.formulaTextFor(options.domContext, imagePaths) };
+          }
+        }
 
         const validatedImagePaths: string[] | undefined = imagePaths?.length ? [] : undefined;
 
@@ -15561,7 +18006,20 @@ export function initializeIpcHandlers(appState: AppState): void {
               );
             }
 
-            const sur = await sus.understand({
+            // No describe call in front of the answer when the answer reads
+            // the image itself (screenPrepass.ts): it cost 3.5–6 s per press.
+            // The turn's record is still transcribed after the answer
+            // (IntelligenceEngine.recordLiveTurn → transcribeScreenForMemory).
+            screenFromImage = (require('./services/screen/screenPrepass') as
+              typeof import('./services/screen/screenPrepass')).answerReadsScreenshotItself({
+              mode: settings.getScreenUnderstandingMode(),
+              allowScreenshots: providerScopes.screenshots !== false,
+              visionAvailable: credentials.anyVisionProviderConfigured?.() ?? true,
+            });
+            if (screenFromImage) {
+              console.log('[IPC] generate-what-to-say: screen pre-pass skipped: the answer reads the screenshot itself', { images: validatedImagePaths?.length ?? 0 });
+            }
+            const sur = screenFromImage ? null : await sus.understand({
               modeId: 'what-to-say',
               transcript: question,
               userAction: 'what_to_say',
@@ -15577,6 +18035,7 @@ export function initializeIpcHandlers(appState: AppState): void {
               },
             });
 
+            if (sur) {
             screenContext = sur.status === 'available' ? sur : undefined;
             // NO write-through here, deliberately. `screenContext` is the
             // ANSWERING call's result — "analyze and answer concisely" — and
@@ -15598,6 +18057,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             visionModelUsed = sur.modelUsed;
             visionAttempts = Array.isArray(sur.attempts) ? sur.attempts.length : undefined;
             visionFailureReason = sur.failureReason;
+            }
           } catch (sErr: any) {
             screenContextStatus = 'failed';
             console.warn('[IPC] generate-what-to-say: ScreenUnderstandingService failed', {
@@ -15622,7 +18082,10 @@ export function initializeIpcHandlers(appState: AppState): void {
         if (options?.domContextEnvelope && process.env.NATIVELY_BROWSER_ENVELOPE_PROMPT !== 'off') {
           try {
             const envelope = sanitizeContextEnvelope(options.domContextEnvelope);
-            const header = formatEnvelopeForPrompt(envelope);
+            // Its formula markers too: an image that did not fit in this request (#645).
+            // Kept under the shared budget with room to spare: formula text added
+            // below can lengthen it, and the cut below falls on the dom copy (#646).
+            const header = appState.formulaTextFor(formatEnvelopeForPrompt(envelope, DOM_CONTEXT_MAX_CHARS - 1000), imagePaths);
             if (header) {
               effectiveDomContext = `${header}\n\n---\n\n${effectiveDomContext || ''}`.substring(
                 0,
@@ -15644,10 +18107,13 @@ export function initializeIpcHandlers(appState: AppState): void {
           received: typeof options?.domContext === 'string' ? options.domContext.length : 0,
           envelope: Boolean(options?.domContextEnvelope),
           effective: effectiveDomContext ? effectiveDomContext.length : 0,
+          // Formula images (#645) ride here too, so a page whose formulas went missing shows it.
+          images: validatedImagePaths?.length ?? 0,
         });
 
         // Question and imagePaths are now optional - IntelligenceManager infers from transcript
-        const answer = await intelligenceManager.runWhatShouldISay(
+        const phonePress = startPhonePress();
+        let answer = await phonePress.run(() => intelligenceManager.runWhatShouldISay(
           question,
           0.8,
           validatedImagePaths,
@@ -15665,13 +18131,94 @@ export function initializeIpcHandlers(appState: AppState): void {
             // current manual press). See runWhatShouldISay.forceFresh branch.
             forceFresh: true,
             screenContext,
+            pressedAt,
+            answeredBefore: pressMadeAt,
+            attachedByUser,
+            ...(screenFromImage ? { screenFromImage: true } : {}),
             promptInstruction:
               typeof options?.promptInstruction === 'string'
                 ? options.promptInstruction
                 : undefined,
             domContext: effectiveDomContext,
           },
-        );
+        ));
+        // The refusal-triggered retry of #647's Problem A. The refusal ("I
+        // can't provide a solution for a live HackerRank test") is the MODEL's
+        // judgement of a FULL-SCREEN capture: a background "Test Login" tab
+        // read as a live test. When a screenshot turn comes back refused, try
+        // ONE retry with the capture cropped to the browser's page area — the
+        // tab strip and address bar gone, the page exactly as it is. Nothing
+        // is cropped until a refusal happened, and the original image is
+        // never modified. Set NATIVELY_ASSESSMENT_RETRY=off to leave
+        // refusals unretried.
+        let refusalRetry: { cropped: boolean; improved: boolean } | undefined;
+        if (
+          answer
+          && validatedImagePaths?.length
+          && process.env.NATIVELY_ASSESSMENT_RETRY !== 'off'
+        ) {
+          const { isAssessmentRefusal } = require('./llm/AnswerValidator') as typeof import('./llm/AnswerValidator');
+          if (isAssessmentRefusal(answer)) {
+            try {
+              // Crop and retry failures leave `answer` (the refusal) as the
+              // answer: the banner alone carries the suggestion.
+              const { cropToBrowserPageArea, croppedImagePathFor } = require('./services/screen/BrowserPageCrop') as typeof import('./services/screen/BrowserPageCrop');
+              const { screen: electronScreen } = require('electron');
+              const lastImagePath = validatedImagePaths[validatedImagePaths.length - 1];
+              const croppedImagePath = croppedImagePathFor(lastImagePath);
+              const crop = await cropToBrowserPageArea(
+                lastImagePath,
+                croppedImagePath,
+                electronScreen.getAllDisplays().map(({ bounds, scaleFactor }: Electron.Display) => ({ ...bounds, scaleFactor })),
+              );
+              if (crop) {
+                const retryPaths = validatedImagePaths.slice(0, -1).concat(croppedImagePath);
+                const retryAnswer = await phonePress.run(() => intelligenceManager.runWhatShouldISay(
+                  question,
+                  0.8,
+                  retryPaths,
+                  {
+                    skipCooldown: true,
+                    forceFresh: true,
+                    answeredBefore: pressMadeAt,
+                    attachedByUser,
+                    promptInstruction:
+                      typeof options?.promptInstruction === 'string'
+                        ? options.promptInstruction
+                        : undefined,
+                    domContext: effectiveDomContext,
+                    // The cropped image is still read by the answer itself.
+                    ...(screenFromImage ? { screenFromImage: true } : {}),
+                    // No screenContext on the retry: the pre-pass described
+                    // the original capture, tab strip and all, and its text
+                    // would re-tell the model what we cropped away.
+                  },
+                ));
+                if (retryAnswer) {
+                  // Both runs recorded a turn, each with the screenshot: the
+                  // refusal is dropped from the conversation, so it neither
+                  // takes a screen's room nor steers the next follow-up toward
+                  // refusing. The retry's own turn stands, whatever it said.
+                  try {
+                    (require('./context-intelligence/question/conversation-state-store') as
+                      typeof import('./context-intelligence/question/conversation-state-store'))
+                      // runWhatShouldISay recorded the retry before returning,
+                      // so it is the newest turn, even when it gave the refusal's text.
+                      .removeAnsweredTurn(intelligenceManager.conversationSessionId(), answer, { skipNewest: true });
+                  } catch { /* continuity only */ }
+                  // The retry replaces the refusal; `improved` tells the
+                  // renderer whether the retry ANSWERED (true) or refused
+                  // again (false).
+                  refusalRetry = { cropped: true, improved: !isAssessmentRefusal(retryAnswer) };
+                  if (refusalRetry.improved) answer = retryAnswer;
+                  console.log('[AssessmentRetry] retried the refused screenshot answer with the browser page area', refusalRetry);
+                }
+              }
+            } catch (retryErr: any) {
+              console.warn('[AssessmentRetry] retry with the page-area crop failed:', retryErr?.message ?? retryErr);
+            }
+          }
+        }
         if (answer) {
           // The conversation-ring write lives in IntelligenceEngine.runWhatShouldISay
           // now, not here. Placed at this IPC handler it only ever recorded a
@@ -15681,10 +18228,10 @@ export function initializeIpcHandlers(appState: AppState): void {
           // screenshot attached to it. `screenContext` computed above is passed
           // into runWhatShouldISay, so the engine records the screen text too.
           try {
-            PhoneMirrorService.getInstance().publishAssistantMessage(
+            if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
               crypto.randomUUID(),
               answer,
-              'What to Answer',
+              PHONE_LABELS.whatToAnswer,
             );
           } catch (_) {}
         }
@@ -15698,6 +18245,12 @@ export function initializeIpcHandlers(appState: AppState): void {
           visionFailureReason,
           imageCount: validatedImagePaths?.length || 0,
           usedImageInput: Boolean(validatedImagePaths?.length),
+          // #647 Problem A: the screenshot answer came back as an assessment
+          // refusal and was retried with the capture cropped to the browser's
+          // page area. `cropped`: a crop was made; `improved`: the retry
+          // answered. The renderer shows its banner on `cropped` and re-asks
+          // on `improved` only.
+          refusalRetry,
         };
       } catch (error: any) {
         console.error('[IPC] generate-what-to-say error:', error);
@@ -15713,6 +18266,24 @@ export function initializeIpcHandlers(appState: AppState): void {
         };
       }
       });
+      } catch (e) {
+        pressThrew = true;
+        throw e;
+      } finally {
+        let pressKind: ReturnType<typeof classifyAnswerPress> | null = null;
+        try {
+          pressKind = classifyAnswerPress({
+            threw: pressThrew,
+            error: pressResult?.error,
+            answer: pressResult?.answer,
+            answersBefore,
+            answersAfter: appState.getIntelligenceManager?.()?.getAnswerCount?.(),
+          });
+          pressDone(pressKind);
+        } catch { /* analytics never touches the answer */ }
+        try { if (pressKind) appState.onManualWhatToAnswerEnded?.(autoAnswerPress, pressKind); } catch { /* never touches the answer */ }
+      }
+      return pressResult;
     },
   );
 
@@ -15720,22 +18291,21 @@ export function initializeIpcHandlers(appState: AppState): void {
     return _tracked(async () => {
     try {
       const intelligenceManager = appState.getIntelligenceManager();
-      const clarification = await intelligenceManager.runClarify();
-      // If null returned without throwing, the engine already set mode to idle.
-      // We must still ensure the frontend un-sticks — emit an error so onIntelligenceError fires.
-      if (clarification === null) {
-        const win = appState.getMainWindow();
-        win?.webContents.send('intelligence-error', {
-          error:
-            'Could not generate a clarifying question. Try again after some audio context is available.',
-          mode: 'clarify',
-        });
-      } else {
+      const phonePress = startPhonePress();
+      const clarification = await phonePress.run(() => intelligenceManager.runClarify());
+      // A null is not worded here. The engine reports its own failures (an
+      // error event with the reason), and the other way to get a null is a
+      // Clarify the user cancelled or an answer overtook. This handler used to
+      // post "Could not generate a clarifying question. Try again after some
+      // audio context is available." for all three: a second line under a real
+      // failure, and a failure notice for a press the user had stopped.
+      // The overlay takes its own empty placeholder away (handleClarify).
+      if (clarification !== null) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             clarification,
-            'Clarify',
+            PHONE_LABELS.clarify,
           );
         } catch (_) {}
       }
@@ -15763,6 +18333,9 @@ export function initializeIpcHandlers(appState: AppState): void {
       for (const p of paths) {
         try {
           const out = await optimizer.optimize(p, { profile, provider: 'openai', cacheKey: p });
+          // So the conversation reads and names the screenshot, not the copy.
+          (require('./context-intelligence/question/conversation-state') as
+            typeof import('./context-intelligence/question/conversation-state')).noteScreenshotCopy(out.path, p);
           optimized.push(out.path);
         } catch (err: any) {
           console.warn(
@@ -15817,16 +18390,17 @@ export function initializeIpcHandlers(appState: AppState): void {
       );
 
       const intelligenceManager = appState.getIntelligenceManager();
-      const hint = await intelligenceManager.runCodeHint(
+      const phonePress = startPhonePress();
+      const hint = await phonePress.run(() => intelligenceManager.runCodeHint(
         optimizedPaths.length > 0 ? optimizedPaths : undefined,
         problemStatement,
-      );
+      ));
       if (hint) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             hint,
-            'Code Hint',
+            PHONE_LABELS.codeHint,
           );
         } catch (_) {}
       }
@@ -15875,16 +18449,17 @@ export function initializeIpcHandlers(appState: AppState): void {
       );
 
       const intelligenceManager = appState.getIntelligenceManager();
-      const script = await intelligenceManager.runBrainstorm(
+      const phonePress = startPhonePress();
+      const script = await phonePress.run(() => intelligenceManager.runBrainstorm(
         optimizedPaths.length > 0 ? optimizedPaths : undefined,
         problemStatement,
-      );
+      ));
       if (script) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             script,
-            'Brainstorm',
+            PHONE_LABELS.brainstorm,
           );
         } catch (_) {}
       }
@@ -15895,44 +18470,24 @@ export function initializeIpcHandlers(appState: AppState): void {
     });
   });
 
-  // Dynamic Action Button Mode (Recap vs Brainstorm)
-  safeHandle('get-action-button-mode', () => {
-    const { SettingsManager } = require('./services/SettingsManager');
-    const sm = SettingsManager.getInstance();
-    return sm.get('actionButtonMode') ?? 'recap';
-  });
-
-  safeHandle('set-action-button-mode', (_, mode: 'recap' | 'brainstorm') => {
-    const { SettingsManager } = require('./services/SettingsManager');
-    const sm = SettingsManager.getInstance();
-    if (!sm.set('actionButtonMode', mode)) {
-      // R-24: the write was refused (degraded settings store). Returning
-      // success — and broadcasting below — put every window on a value disk
-      // never received, which silently reverted on the next launch.
-      return { success: false, error: 'settings_store_degraded' };
-    }
-
-    BrowserWindow.getAllWindows().forEach((win) => {
-      if (!win.isDestroyed()) {
-        win.webContents.send('action-button-mode-changed', mode);
-      }
-    });
-
-    return { success: true };
-  });
+  // The Recap/Brainstorm slot ("Interview Mode", get/set-action-button-mode)
+  // was removed on 2026-10-20: Brainstorm is its own overlay button, picked in
+  // Settings › Overlay (overlay-buttons:set below). SettingsManager still
+  // carries actionButtonMode so an old settings file loads; nothing reads it.
 
   // MODE 3: Follow-Up (Refinement)
   safeHandle('generate-follow-up', async (_, intent: string, userRequest?: string) => {
     return _tracked(async () => {
     try {
       const intelligenceManager = appState.getIntelligenceManager();
-      const refined = await intelligenceManager.runFollowUp(intent, userRequest);
+      const phonePress = startPhonePress();
+      const refined = await phonePress.run(() => intelligenceManager.runFollowUp(intent, userRequest));
       if (refined) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             refined,
-            'Follow Up',
+            PHONE_LABELS.followUp,
           );
         } catch (_) {}
       }
@@ -15948,13 +18503,14 @@ export function initializeIpcHandlers(appState: AppState): void {
     return _tracked(async () => {
     try {
       const intelligenceManager = appState.getIntelligenceManager();
-      const summary = await intelligenceManager.runRecap();
+      const phonePress = startPhonePress();
+      const summary = await phonePress.run(() => intelligenceManager.runRecap());
       if (summary) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             summary,
-            'Recap',
+            PHONE_LABELS.recap,
           );
         } catch (_) {}
       }
@@ -15970,13 +18526,14 @@ export function initializeIpcHandlers(appState: AppState): void {
     return _tracked(async () => {
     try {
       const intelligenceManager = appState.getIntelligenceManager();
-      const questions = await intelligenceManager.runFollowUpQuestions();
+      const phonePress = startPhonePress();
+      const questions = await phonePress.run(() => intelligenceManager.runFollowUpQuestions());
       if (questions) {
         try {
-          PhoneMirrorService.getInstance().publishAssistantMessage(
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(
             crypto.randomUUID(),
             questions,
-            'Follow-Up Questions',
+            PHONE_LABELS.followUpQuestions,
           );
         } catch (_) {}
       }
@@ -15985,6 +18542,154 @@ export function initializeIpcHandlers(appState: AppState): void {
       throw error;
     }
     }, (r: any) => !r || r.questions === null || r.questions === undefined);
+  });
+
+  // The live helpers: What did I miss?, Define, Sound smart (llm/liveHelpers.ts).
+  // `opts.sinceMs` is the user's last interaction with the overlay before this
+  // press, read by What did I miss? only.
+  safeHandle('generate-live-helper', async (_, action: unknown, opts?: { sinceMs?: unknown }) => {
+    const { isLiveHelperAction } = require('./llm/liveHelpers') as typeof import('./llm/liveHelpers');
+    if (!isLiveHelperAction(action)) return { text: null };
+    const sinceMs = typeof opts?.sinceMs === 'number' && Number.isFinite(opts.sinceMs) ? opts.sinceMs : undefined;
+    return _tracked(async () => {
+      const phonePress = startPhonePress();
+      const text = await phonePress.run(() => appState.getIntelligenceManager().runLiveHelper(action, { sinceMs }));
+      if (text) {
+        try {
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(crypto.randomUUID(), text, liveHelperLabel(action));
+        } catch (_) {}
+      }
+      return { text };
+    }, (r: any) => !r || r.text === null || r.text === undefined);
+  });
+
+  // Notepad recipes (llm/noteRecipes.ts, 2026-10-31): Granola's recipe list. A
+  // finished meeting is read whole (notes + transcript, as its Ask does); a live
+  // one is its transcript so far plus what the user typed in the notepad.
+  // Step 1 of the stepped recipes (the meeting's commitments) is the same for todos, tldr
+  // and the email: kept for the last few contexts, so a second recipe on the same meeting
+  // makes one model call, not two. A live meeting's context changes as it goes, so it misses.
+  const recipeCommitmentsCache = new Map<string, import('./llm/recipePipeline').CommitmentsJson>();
+  const recipeCommitmentsKey = (context: string) => require('node:crypto').createHash('sha1').update(context).digest('hex') as string;
+  const rememberRecipeCommitments = (key: string, value: import('./llm/recipePipeline').CommitmentsJson) => {
+    recipeCommitmentsCache.delete(key);
+    recipeCommitmentsCache.set(key, value);
+    while (recipeCommitmentsCache.size > 8) recipeCommitmentsCache.delete(recipeCommitmentsCache.keys().next().value as string);
+  };
+
+  safeHandle('note-recipe:run', async (_, input: unknown) => {
+    const { recipeId, extra, meetingId, phase, notes } = (input && typeof input === 'object' ? input : {}) as
+      { recipeId?: unknown; extra?: unknown; meetingId?: unknown; phase?: unknown; notes?: unknown };
+    const { noteRecipeById, recipeSystemPrompt, recipeUserPrompt, liveRecipeContext, calendarLine } = require('./llm/noteRecipes') as typeof import('./llm/noteRecipes');
+    const recipe = typeof recipeId === 'string' ? noteRecipeById(recipeId) : undefined;
+    if (!recipe?.instruction) return { text: null, error: 'unknown_recipe' };
+    const llmHelper = appState.processingHelper?.getLLMHelper?.();
+    if (!llmHelper) return { text: null, error: 'no_model' };
+    let context: string | null = null;
+    if (phase === 'ended' && typeof meetingId === 'string' && meetingId) {
+      context = appState.getRAGManager()?.getMeetingRecipeContext(meetingId, 30000) ?? null;
+    } else {
+      const { isSpokenSavedLine } = require('./intelligence/savedTranscriptOrigin') as typeof import('./intelligence/savedTranscriptOrigin');
+      context = liveRecipeContext(
+        (appState.getIntelligenceManager()?.getCurrentMeetingFullTranscript?.() ?? []).filter((l) => isSpokenSavedLine(l)),
+        typeof notes === 'string' ? notes : '',
+      );
+    }
+    if (!context) return { text: null, error: 'no_transcript' };
+    const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+    const userName = appState.getUserName?.() ?? null;
+    const system = recipeSystemPrompt({ userName, today, calendar: calendarLine(new Date()) });
+    const extraText = typeof extra === 'string' ? extra.slice(0, 500) : '';
+    const chat = (s: string, u: string) => llmHelper.chat(u, undefined, undefined, s, true /* skipModeInjection */);
+    return _tracked(async () => {
+      let recipeContext = context!;
+      // Todos, tldr and the follow-up email run in steps (llm/recipePipeline.ts): the model
+      // lists the commitments, code checks each one's ME/THEM line, and code writes the fixed
+      // shape. A failed step falls back to the one-prompt recipe below, with the checked
+      // list of who does what when step 1 worked.
+      const pipeline = require('./llm/recipePipeline') as typeof import('./llm/recipePipeline');
+      if (pipeline.isSteppedRecipe(recipe.id)) {
+        try {
+          const startMs = phase === 'ended' && typeof meetingId === 'string' ? DatabaseManager.getInstance().getMeetingTimes(meetingId)?.startMs : 0;
+          // A finished meeting whose other side was told apart by voice: "THEM (Noah): ..."
+          // lines, so a promise is credited to the person who made it.
+          if (phase === 'ended' && typeof meetingId === 'string') {
+            const details: any = DatabaseManager.getInstance().getMeetingDetails(meetingId);
+            recipeContext = pipeline.withVoiceTranscript(recipeContext, details?.transcript, details?.detailedSummary?.speakerLabels ?? details?.speakerLabels);
+          }
+          const key = recipeCommitmentsKey(recipeContext);
+          const result = await pipeline.runSteppedRecipe({
+            recipeId: recipe.id,
+            context: recipeContext,
+            meetingDate: startMs ? new Date(startMs) : new Date(),
+            userName,
+            shape: pipeline.canWriteEnglishShape(extraText, llmHelper.getAiResponseLanguage?.(), recipeContext),
+            chat,
+            commitments: recipeCommitmentsCache.get(key) ?? null,
+          });
+          if (result.commitments) rememberRecipeCommitments(key, result.commitments);
+          if (result.text) return { text: result.text };
+          if (result.facts) recipeContext = `${recipeContext}\n\n${result.facts}`;
+        } catch (e: any) {
+          console.warn('[note-recipe] stepped recipe failed, using the one-prompt recipe:', e?.message || e);
+        }
+      }
+      const user = recipeUserPrompt({ recipe, extra: extraText, context: recipeContext });
+      const text = (await chat(system, user))?.trim() || null;
+      return { text };
+    }, (r: any) => !r || !r.text);
+  });
+
+  // Settings › Overlay › Your buttons (llm/customButtons.ts). Saving a button
+  // rewrites the user's description into a contract in the style of the
+  // built-in buttons; a model that is missing or fails leaves the fallback
+  // (the description's lines as sentences), so a save never fails on it.
+  safeHandle('custom-button:compile', async (_, input: unknown) => {
+    const { name, description } = (input && typeof input === 'object' ? input : {}) as { name?: unknown; description?: unknown };
+    if (typeof name !== 'string' || typeof description !== 'string') return { instruction: '', source: 'fallback' };
+    const { compileCustomButtonInstruction, fallbackCustomButtonInstruction, CUSTOM_BUTTON_DESCRIPTION_MAX_CHARS } =
+      require('./llm/customButtons') as typeof import('./llm/customButtons');
+    const cleanName = Array.from(name.trim()).slice(0, 10).join('');
+    const cleanDescription = description.slice(0, CUSTOM_BUTTON_DESCRIPTION_MAX_CHARS);
+    const llmHelper = appState.processingHelper?.getLLMHelper?.();
+    if (!llmHelper) return { instruction: fallbackCustomButtonInstruction(cleanDescription), source: 'fallback' };
+    return compileCustomButtonInstruction(cleanName, cleanDescription, (system, user) =>
+      llmHelper.chat(user, undefined, undefined, system, true /* skipModeInjection */));
+  });
+
+  // A press of a custom button: its contract runs as a live helper does
+  // (IntelligenceEngine.runCustomButton). The screenshot, when the button
+  // takes one, was captured by the renderer through take-screenshot.
+  safeHandle('generate-custom-button', async (_, input: unknown) => {
+    const { name, instruction, imagePaths, readMinutes } = (input && typeof input === 'object' ? input : {}) as { name?: unknown; instruction?: unknown; imagePaths?: unknown; readMinutes?: unknown };
+    if (typeof name !== 'string' || !name.trim() || typeof instruction !== 'string') return { text: null };
+    const paths = Array.isArray(imagePaths) ? imagePaths.filter((p): p is string => typeof p === 'string').slice(0, 5) : [];
+    if (paths.length) {
+      // SECURITY: only images under userData, as generate-brainstorm.
+      const { app } = require('electron');
+      const { validateImagePath } = require('./utils/curlUtils');
+      const userDataDir = app.getPath('userData');
+      for (const imagePath of paths) {
+        const validation = validateImagePath(imagePath, userDataDir);
+        if (!validation.isValid) {
+          console.warn(`[IPC] generate-custom-button: invalid image path rejected: ${validation.reason}`);
+          return { text: null, error: 'invalid_image_path' };
+        }
+      }
+    }
+    const button = { name: Array.from(name.trim()).slice(0, 10).join(''), instruction: instruction.slice(0, 1200) };
+    const { customButtonReadSeconds } = require('./llm/customButtons') as typeof import('./llm/customButtons');
+    const readSeconds = customButtonReadSeconds(readMinutes);
+    return _tracked(async () => {
+      const phonePress = startPhonePress();
+      const text = await phonePress.run(() => appState.getIntelligenceManager().runCustomButton(button, paths, readSeconds));
+      if (text) {
+        try {
+          if (!phonePress.answeredOnPhone) PhoneMirrorService.getInstance().publishAssistantMessage(crypto.randomUUID(), text, button.name);
+        } catch (_) {}
+      }
+      return { text };
+    }, (r: any) => !r || r.text === null || r.text === undefined);
   });
 
   // MODE 5: Manual Answer (Fallback)
@@ -16232,6 +18937,30 @@ export function initializeIpcHandlers(appState: AppState): void {
     return CalendarManager.getInstance().getUpcomingEvents();
   });
 
+  // Every calendar source this platform offers (Google, Outlook, Apple Calendar
+  // on macOS, a calendar link), with where each stands, for Settings › Calendar.
+  safeHandle('calendar-get-sources', async () => {
+    const { CalendarManager } = require('./services/CalendarManager');
+    return CalendarManager.getInstance().getSourceStatuses();
+  });
+
+  // Connects one source. `input` is the pasted link for 'ics'. Answers a
+  // sentence written for the row when it did not connect, never a code.
+  safeHandle('calendar-source-connect', async (_, id: unknown, input?: unknown) => {
+    if (id !== 'google' && id !== 'outlook' && id !== 'apple' && id !== 'ics') return { success: false };
+    if (input !== undefined && (typeof input !== 'string' || input.length > 4096)) return { success: false };
+    const { CalendarManager } = require('./services/CalendarManager');
+    const error = await CalendarManager.getInstance().connectSource(id, input);
+    return error ? { success: false, error } : { success: true };
+  });
+
+  safeHandle('calendar-source-disconnect', async (_, id: unknown) => {
+    if (id !== 'google' && id !== 'outlook' && id !== 'apple' && id !== 'ics') return { success: false };
+    const { CalendarManager } = require('./services/CalendarManager');
+    await CalendarManager.getInstance().disconnectSource(id);
+    return { success: true };
+  });
+
   // The calendars whose events sync (ticked in Google Calendar), for Settings → Calendar.
   safeHandle('calendar-get-synced-calendars', async () => {
     const { CalendarManager } = require('./services/CalendarManager');
@@ -16246,6 +18975,418 @@ export function initializeIpcHandlers(appState: AppState): void {
     if (!SettingsManager.getInstance().set('meetingDetectionEnabled', on)) return { success: false, error: 'settings_store_degraded' };
     require('./services/meetingDetection/wireMeetingDetection').setMeetingDetectionActive(on);
     return { success: true };
+  });
+
+  // Start automatically (Settings › Calendar, under Detect meetings): a detected
+  // call starts Natively after a 10 s countdown unless Not now. Unset = off.
+  // Read when each offer is made.
+  safeHandle('get-meeting-auto-start-enabled', async () => SettingsManager.getInstance().get('meetingAutoStartEnabled') === true);
+  safeHandle('set-meeting-auto-start-enabled', async (_, on: boolean) => {
+    if (typeof on !== 'boolean') return { success: false };
+    if (!SettingsManager.getInstance().set('meetingAutoStartEnabled', on)) return { success: false, error: 'settings_store_degraded' };
+    // Off stops a countdown running now; the offer stays as plain Start / Not now.
+    if (!on) require('./services/meetingDetection/wireMeetingDetection').getMeetingOffers()?.autoStartOff();
+    return { success: true };
+  });
+  // The launcher's "meeting detected" panel: Start and Not now
+  // (services/meetingDetection/meetingOffer.ts).
+  safeHandle('meeting-offer:start', async (_, id: string) => {
+    if (typeof id !== 'string') return { success: false };
+    const offers = require('./services/meetingDetection/wireMeetingDetection').getMeetingOffers();
+    return { success: !!offers?.start(id) };
+  });
+  safeHandle('meeting-offer:dismiss', async (_, id: string) => {
+    if (typeof id !== 'string') return { success: false };
+    require('./services/meetingDetection/wireMeetingDetection').getMeetingOffers()?.dismiss(id);
+    return { success: true };
+  });
+  // The offer on screen now, for a launcher that (re)loads while one is up.
+  safeHandle('meeting-offer:current', async () => require('./services/meetingDetection/wireMeetingDetection').getMeetingOffers()?.view() ?? null);
+  // Calendar reminder lead time (Settings › Calendar): 1, 2 or 5 minutes, or
+  // 0 = Off. Unset = 2. The pending reminders are re-planned at once.
+  safeHandle('get-calendar-reminder-minutes', async () => {
+    const { reminderMinutes } = require('./services/meetingDetection/meetingOffer');
+    return reminderMinutes(SettingsManager.getInstance().get('calendarReminderMinutes'));
+  });
+  safeHandle('set-calendar-reminder-minutes', async (_, minutes: number) => {
+    const { REMINDER_SETTING_CHOICES } = require('./services/meetingDetection/meetingOffer');
+    if (!REMINDER_SETTING_CHOICES.includes(minutes)) return { success: false };
+    if (!SettingsManager.getInstance().set('calendarReminderMinutes', minutes)) return { success: false, error: 'settings_store_degraded' };
+    try { require('./services/CalendarManager').CalendarManager.getInstance().rescheduleReminders(); } catch { /* next refresh applies it */ }
+    return { success: true };
+  });
+
+  // End meetings automatically when the call ends (Settings › Calendar, next to
+  // Detect meetings). Unset = on. Read at each meeting start, so a change
+  // applies from the next meeting.
+  safeHandle('get-meeting-auto-stop-enabled', async () => SettingsManager.getInstance().get('meetingAutoStopEnabled') ?? true);
+  safeHandle('set-meeting-auto-stop-enabled', async (_, on: boolean) => {
+    if (typeof on !== 'boolean') return { success: false };
+    if (!SettingsManager.getInstance().set('meetingAutoStopEnabled', on)) return { success: false, error: 'settings_store_degraded' };
+    // Off takes effect at once for a running meeting; on, from the next one.
+    if (!on) appState.getMeetingAutoStop?.()?.end();
+    return { success: true };
+  });
+  // Dictation (Settings › Audio). Unset = off. Its shortcut is registered only
+  // while on, so the switch re-registers; off drops a dictation in progress.
+  safeHandle('get-dictation-enabled', async () => SettingsManager.getInstance().get('dictationEnabled') === true);
+  safeHandle('set-dictation-enabled', async (_, on: boolean) => {
+    if (typeof on !== 'boolean') return { success: false };
+    if (!SettingsManager.getInstance().set('dictationEnabled', on)) return { success: false, error: 'settings_store_degraded' };
+    if (!on) require('./services/dictation/wireDictation').cancelDictation();
+    try { require('./services/KeybindManager').KeybindManager.getInstance().refreshRegistrations(); } catch { /* applies at the next registration pass */ }
+    return { success: true };
+  });
+  // Follow the meeting app's mute (Settings › Audio). Unset = on. Applies at
+  // once: off unmutes the mic channel immediately.
+  safeHandle('get-follow-meeting-mute', async () => SettingsManager.getInstance().get('followMeetingMute') ?? true);
+  safeHandle('set-follow-meeting-mute', async (_, on: boolean) => {
+    if (typeof on !== 'boolean') return { success: false };
+    if (!SettingsManager.getInstance().set('followMeetingMute', on)) return { success: false, error: 'settings_store_degraded' };
+    require('./services/meeting/MeetingMuteSync').meetingMuteSync.setEnabled(on);
+    return { success: true };
+  });
+  // The overlay asks once when it mounts; changes arrive as 'meeting-mute-changed'.
+  safeHandle('get-meeting-mute-state', async () => {
+    const { meetingMuteSync, muteSourceName } = require('./services/meeting/MeetingMuteSync');
+    const state = meetingMuteSync.state();
+    return { muted: state.muted, app: muteSourceName(state.app) };
+  });
+  // Snapshot shared screens (Settings › Calendar). Unset = off. Read at every
+  // picture, so a change applies within one capture interval.
+  safeHandle('get-screen-share-snapshots', async () => SettingsManager.getInstance().get('screenShareSnapshots') === true);
+  safeHandle('set-screen-share-snapshots', async (_, on: boolean) => {
+    if (typeof on !== 'boolean') return { success: false };
+    if (!SettingsManager.getInstance().set('screenShareSnapshots', on)) return { success: false, error: 'settings_store_degraded' };
+    return { success: true };
+  });
+  // The overlay's "stops in 1 minute" notice: Keep going.
+  safeHandle('meeting-auto-stop-keep-going', async () => {
+    appState.getMeetingAutoStop?.()?.keepGoing();
+    return { success: true };
+  });
+  // Pause / resume transcription (the notepad's pill; services/meeting/transcriptionPause.ts).
+  safeHandle('meeting:get-transcription-paused', async () => appState.isTranscriptionPaused());
+  safeHandle('meeting:set-transcription-paused', async (_, paused: unknown) => {
+    if (typeof paused !== 'boolean') return { success: false, paused: appState.isTranscriptionPaused() };
+    const ok = appState.setTranscriptionPaused(paused);
+    return { success: ok, paused: appState.isTranscriptionPaused() };
+  });
+  // The user is typing in the overlay: no auto-stop under their hands.
+  // Fire-and-forget from the renderer, throttled there.
+  safeOn('meeting-auto-stop-typing', () => {
+    appState.getMeetingAutoStop?.()?.noteTyping();
+  });
+
+  // ==========================================
+  // The notes window (`?window=notes`, 2026-10-15)
+  // ==========================================
+  // The overlay's Notes button opens or hides it; its own X hides it. The
+  // text goes to main on every change (services/meeting/liveNotesSession.ts),
+  // which keeps it with the running meeting and hands it to the notes at Stop.
+  safeHandle('notes-window:toggle', async () => {
+    return { open: appState.notesWindowHelper.toggle() };
+  });
+  safeHandle('notes-window:close', async () => {
+    appState.notesWindowHelper.hide(true);
+    return { success: true };
+  });
+  safeHandle('notes-window:is-open', async () => appState.notesWindowHelper.isVisible());
+  // Settings › Overlay's switcher: what a meeting opens, the overlay or the
+  // notepad (utils/meetingSurface.ts; read at every meeting start).
+  safeHandle('meeting-surface:get', async () => normalizeMeetingSurface(SettingsManager.getInstance().get('meetingSurface')));
+  safeHandle('meeting-surface:set', async (_, surface: unknown) => {
+    if (surface !== 'overlay' && surface !== 'notepad') return { success: false };
+    const before = normalizeMeetingSurface(SettingsManager.getInstance().get('meetingSurface'));
+    if (!SettingsManager.getInstance().set('meetingSurface', surface)) return { success: false, error: 'settings_store_degraded' };
+    try { funnelTelemetry.meetingSurfaceSet(before, surface); } catch { /* analytics only */ }
+    // First-run guide step 7 asks for the notepad.
+    guideSurfaceSet(surface);
+    return { success: true };
+  });
+  safeHandle('live-notes:get-state', async () => appState.getLiveNotes().getState());
+  // The notes window's heading (2026-10-20, laid out like Granola's): the
+  // running meeting's title and how many people, from its calendar event once
+  // linked (SessionCalendarLinker fills that in a few seconds after the start,
+  // so the window asks again while the meeting runs).
+  // The notepad's heading (NotesWindow.tsx): the running meeting's title, its
+  // event (time, Join, people) and the names its transcript uses. The title is
+  // the session's (the user's, else the linked event's), then the event's.
+  const liveMeta = (create: boolean): any => {
+    let meta: any = null;
+    try { meta = appState.getIntelligenceManager().liveMeetingMetadata(); } catch { /* no session */ }
+    if (!meta && create) {
+      meta = {};
+      appState.getIntelligenceManager().setMeetingMetadata(meta);
+    }
+    return meta;
+  };
+  safeHandle('live-notes:meeting-info', async () => {
+    if (!appState.getIsMeetingActive()) return { live: false, title: null, people: 0 };
+    const meta = liveMeta(false);
+    const event = meta?.calendarEvent;
+    const title = typeof meta?.title === 'string' && meta.title.trim() ? meta.title.trim()
+      : typeof event?.title === 'string' && event.title.trim() ? event.title.trim() : null;
+    const attendees: Array<{ email: string; name: string | null }> = Array.isArray(event?.attendees)
+      ? event.attendees
+        .filter((a: any) => a && typeof a.email === 'string' && a.email)
+        .map((a: any) => ({ email: a.email, name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : null }))
+      : [];
+    let selfEmail: string | null = null;
+    try {
+      const { CalendarManager } = require('./services/CalendarManager');
+      selfEmail = CalendarManager.getInstance().getConnectionStatus()?.email ?? null;
+    } catch { /* no calendar */ }
+    let speakers = { me: 'You', them: 'Them' };
+    try {
+      const { calendarSpeakerLabels } = require('./services/calendar/calendarSessionMatch');
+      const labels = calendarSpeakerLabels(event, appState.getCurrentUserName?.() ?? undefined);
+      // A first name for the other side only in a two-person call; "You" stays "You".
+      if (labels?.speaker_1 && attendees.length === 2) speakers = { me: 'You', them: labels.speaker_1 };
+    } catch { /* the plain names */ }
+    return {
+      live: true,
+      title,
+      people: attendees.length,
+      event: event && typeof event.id === 'string'
+        ? { id: event.id, title: event.title ?? null, startTime: event.startTime ?? null, endTime: event.endTime ?? null, link: typeof event.link === 'string' ? event.link : null }
+        : null,
+      attendees,
+      selfEmail,
+      speakers,
+    };
+  });
+  // The notepad's template ("/" › Templates, All templates…): the sections the
+  // running (or next) meeting's notes are written in. Notes only, live answers
+  // keep the mode. Pro or a live trial, as Regenerate in a template; clearing
+  // (null) never asks for either.
+  safeHandle('live-notes:set-template', async (_event, id: unknown) => {
+    const mgr = appState.getIntelligenceManager();
+    if (!mgr) return { success: false };
+    if (id === null) return { success: mgr.setLiveNoteTemplate(null) };
+    const { noteTemplateById } = require('./services/meeting/noteTemplates') as typeof import('./services/meeting/noteTemplates');
+    if (!noteTemplateById(id)) return { success: false, error: 'unknown_template' };
+    const { noteTemplateGate } = require('./services/meeting/notesTemplateGate') as typeof import('./services/meeting/notesTemplateGate');
+    if (noteTemplateGate(id as string, isProOrTrialActive)) return proRefusal();
+    return { success: mgr.setLiveNoteTemplate(id as string) };
+  });
+  safeHandle('live-notes:get-template', async () => appState.getIntelligenceManager()?.getLiveNoteTemplate() ?? null);
+  // The heading's title, typed by the user: the meeting is saved under it (the
+  // calendar linker and the notes' own title never replace a title it did not set).
+  safeHandle('live-notes:set-title', async (_event, title: unknown) => {
+    if (!appState.getIsMeetingActive() || typeof title !== 'string') return { success: false };
+    const next = title.replace(/\s+/g, ' ').trim().slice(0, 120);
+    const meta = liveMeta(true);
+    if (next) meta.title = next;
+    else delete meta.title;
+    return { success: true, title: next || null };
+  });
+  // The event popover's "Link a different event": the calendar's events around now.
+  safeHandle('live-notes:calendar-candidates', async () => {
+    if (!appState.getIsMeetingActive()) return [];
+    try {
+      const { CalendarManager } = require('./services/CalendarManager');
+      const { toEventSnapshot } = require('./services/calendar/calendarSessionMatch');
+      const now = Date.now();
+      const events = await CalendarManager.getInstance().getEventsBetween(now - 3 * 60 * 60_000, now + 60 * 60_000);
+      return events
+        .filter((e: any) => e.selfResponse !== 'declined')
+        .sort((a: any, b: any) => Math.abs(Date.parse(a.startTime) - now) - Math.abs(Date.parse(b.startTime) - now))
+        .slice(0, 8)
+        .map((e: any) => {
+          const snap = toEventSnapshot(e, 'user');
+          return { id: snap.id, title: snap.title, startTime: snap.startTime, endTime: snap.endTime, people: Array.isArray(snap.attendees) ? snap.attendees.length : 0 };
+        });
+    } catch (error: any) {
+      console.error('[IPC] live-notes:calendar-candidates failed:', error?.message);
+      return [];
+    }
+  });
+  // Link the running meeting to an event the user picked (or none). The title
+  // follows the event unless the user typed one.
+  safeHandle('live-notes:link-event', async (_event, input: { eventId?: unknown; keepTitle?: unknown }) => {
+    if (!appState.getIsMeetingActive()) return { success: false };
+    const eventId = input?.eventId;
+    const meta = liveMeta(true);
+    const oldEventTitle = typeof meta.calendarEvent?.title === 'string' ? meta.calendarEvent.title : null;
+    const titleFollowsEvent = !meta.title || meta.title === oldEventTitle;
+    if (eventId === null) {
+      delete meta.calendarEventId;
+      delete meta.calendarEvent;
+      meta.source = 'manual';
+      if (titleFollowsEvent) delete meta.title;
+      return { success: true };
+    }
+    if (typeof eventId !== 'string' || !eventId) return { success: false };
+    try {
+      const { CalendarManager } = require('./services/CalendarManager');
+      const { toEventSnapshot } = require('./services/calendar/calendarSessionMatch');
+      const now = Date.now();
+      // Looked up again here rather than trusting the renderer's copy.
+      const event = (await CalendarManager.getInstance().getEventsBetween(now - 3 * 60 * 60_000, now + 60 * 60_000)).find((e: any) => e.id === eventId);
+      if (!event || !appState.getIsMeetingActive()) return { success: false };
+      meta.calendarEventId = event.id;
+      meta.calendarEvent = toEventSnapshot(event, 'user');
+      meta.source = 'calendar';
+      if (titleFollowsEvent) meta.title = event.title;
+      return { success: true };
+    } catch (error: any) {
+      console.error('[IPC] live-notes:link-event failed:', error?.message);
+      return { success: false };
+    }
+  });
+  // Add or remove a person on the linked event, for this meeting only (the
+  // notes' people; the calendar itself is never written).
+  safeHandle('live-notes:set-attendees', async (_event, input: { add?: unknown; remove?: unknown }) => {
+    if (!appState.getIsMeetingActive()) return { success: false };
+    const meta = liveMeta(false);
+    const event = meta?.calendarEvent;
+    if (!event || !Array.isArray(event.attendees)) return { success: false };
+    const add = typeof input?.add === 'string' ? input.add.trim().toLowerCase() : '';
+    const remove = typeof input?.remove === 'string' ? input.remove.trim().toLowerCase() : '';
+    if (add) {
+      if (!/^[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+$/.test(add) || add.length > 254) return { success: false, error: 'invalid_email' };
+      if (!event.attendees.some((a: any) => typeof a?.email === 'string' && a.email.toLowerCase() === add)) {
+        event.attendees = [...event.attendees, { email: add }];
+      }
+    }
+    if (remove) {
+      event.attendees = event.attendees.filter((a: any) => !(typeof a?.email === 'string' && a.email.toLowerCase() === remove));
+    }
+    return { success: true };
+  });
+  safeOn('live-notes:set-text', (_event, text: unknown) => {
+    if (typeof text !== 'string') return;
+    appState.getLiveNotes().setText(text);
+    // That something was typed, never what (FunnelTelemetry keeps it in memory after the first).
+    if (text.trim()) { try { funnelTelemetry.notepadUsed('notes_typed'); } catch { /* analytics only */ } }
+  });
+  // Copy from a window that never takes focus: the notepad, and the overlay on
+  // Windows (WS_EX_NOACTIVATE). The page's clipboard API needs a focused
+  // document; main's clipboard does not. Every renderer copy button goes through
+  // 'clipboard:write-text' (src/lib/copyText.ts).
+  const writeClipboardText = (text: unknown) => {
+    if (typeof text !== 'string' || !text || text.length > 2_000_000) return { success: false };
+    try {
+      clipboard.writeText(text);
+    } catch {
+      return { success: false };
+    }
+    return { success: true };
+  };
+  safeHandle('notes-window:copy-text', async (_event, text: unknown) => writeClipboardText(text));
+  safeHandle('clipboard:write-text', async (_event, text: unknown) => writeClipboardText(text));
+  // "Open meeting" in the notes window after Stop: the launcher opens that
+  // meeting's page (App's launcher request, as Settings › About's demo meeting).
+  safeHandle('notes-window:open-meeting', async (_event, meetingId: unknown) => {
+    if (typeof meetingId !== 'string' || !meetingId) return { success: false };
+    const launcherWin = appState.getWindowHelper().getLauncherWindow();
+    if (!launcherWin || launcherWin.isDestroyed()) return { success: false };
+    launcherWin.webContents.send('launcher:open-meeting', meetingId);
+    if (appState.getUndetectable()) {
+      // As settings:open-tab: a launcher show outside switchToLauncher re-drives stealth.
+      launcherWin.showInactive();
+      appState.reassertUndetectableStealth();
+    } else {
+      launcherWin.show();
+      launcherWin.focus();
+    }
+    return { success: true };
+  });
+
+  // The meeting page's notepad button (2026-11-02): the notepad opens on a
+  // saved meeting, its notes on the page (liveNotesSession.openSaved). Not
+  // while a meeting runs: the notepad belongs to that meeting then.
+  safeHandle('notes-window:open-saved-meeting', async (_event, meetingId: unknown) => {
+    if (typeof meetingId !== 'string' || !meetingId) return { success: false, code: 'not-found' };
+    const db = DatabaseManager.getInstance();
+    const block = openInNotepadBlockReason({ exists: !!db.getMeetingTiming(meetingId), meetingActive: appState.getIsMeetingActive() });
+    if (block) return { success: false, code: block };
+    if (!appState.getLiveNotes().openSaved(meetingId, db.getMeetingUserNotes(meetingId))) return { success: false, code: 'meeting-running' };
+    // Without focus, as every notepad show (NotesWindowHelper.open): it floats
+    // above the launcher, and a click in the page starts typing through the
+    // keyboard hook. The same call on macOS (panel) and Windows (notesWindowPolicy).
+    appState.notesWindowHelper.open({ activate: false });
+    return { success: true };
+  });
+
+  // Resume (2026-11-02, services/meeting/meetingResume.ts): recording again
+  // into a saved meeting, under its id. Through startMeeting, so it queues and
+  // coalesces with every other start; main opens what the meeting was taken on.
+  safeHandle('meeting:resume', async (_event, meetingId: unknown, request?: { audio?: { inputDeviceId?: unknown; outputDeviceId?: unknown }; doNotPersist?: unknown }) => {
+    if (typeof meetingId !== 'string' || !meetingId) return { success: false, code: 'not-found' };
+    const details = DatabaseManager.getInstance().getMeetingDetails(meetingId);
+    // A start already queued or under way counts as running: startMeeting would
+    // join it (or replace a queued one, such as a calendar auto-start).
+    const block = resumeBlockReason({ exists: !!details, meetingActive: appState.getIsMeetingActive() || appState.hasPendingMeetingStart() });
+    if (block) return { success: false, code: block };
+    const deviceId = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+    try {
+      await appState.startMeeting({
+        resumeMeetingId: meetingId,
+        audio: { inputDeviceId: deviceId(request?.audio?.inputDeviceId), outputDeviceId: deviceId(request?.audio?.outputDeviceId) },
+        doNotPersist: request?.doNotPersist === true,
+      });
+      return { success: true };
+    } catch (error: any) {
+      console.error('Error resuming meeting:', error);
+      return { success: false, error: error?.message, code: error?.code };
+    }
+  });
+
+  // Earlier versions of a meeting's notes (one tab each on the meeting page)
+  // and thumbs up / down on the notes (services/meeting/notesRatings.ts).
+  safeHandle('meeting-notes:versions', async (_event, meetingId: unknown) => {
+    if (typeof meetingId !== 'string' || !meetingId) return [];
+    return DatabaseManager.getInstance().getNotesVersions(meetingId);
+  });
+  safeHandle('meeting-notes:rate', async (_event, input: { meetingId?: unknown; rating?: unknown; comment?: unknown; versionId?: unknown }) => {
+    const { rateMeetingNotes } = require('./services/meeting/notesRatings') as typeof import('./services/meeting/notesRatings');
+    if (!input || typeof input.meetingId !== 'string' || (input.rating !== 'up' && input.rating !== 'down')) return { success: false };
+    const ok = rateMeetingNotes(DatabaseManager.getInstance(), {
+      meetingId: input.meetingId,
+      rating: input.rating,
+      comment: typeof input.comment === 'string' ? input.comment : null,
+      versionId: typeof input.versionId === 'number' ? input.versionId : null,
+    });
+    return { success: ok };
+  });
+  safeHandle('meeting-notes:get-rating', async (_event, input: { meetingId?: unknown; versionId?: unknown }) => {
+    const { getMeetingNotesRating } = require('./services/meeting/notesRatings') as typeof import('./services/meeting/notesRatings');
+    if (!input || typeof input.meetingId !== 'string') return null;
+    return getMeetingNotesRating(DatabaseManager.getInstance(), input.meetingId, typeof input.versionId === 'number' ? input.versionId : null);
+  });
+  // Compare: two versions of the notes as "A" and "B" in a random order, named
+  // only after the pick (services/meeting/notesCompare.ts). Local only.
+  let notesComparisons: import('./services/meeting/notesCompare').NotesComparisons | null = null;
+  const comparisons = () => {
+    if (!notesComparisons) {
+      const { NotesComparisons } = require('./services/meeting/notesCompare') as typeof import('./services/meeting/notesCompare');
+      notesComparisons = new NotesComparisons(DatabaseManager.getInstance());
+    }
+    return notesComparisons;
+  };
+  const versionRef = (v: unknown): number | null | undefined => (v === null || v === 'current' ? null : typeof v === 'number' && Number.isInteger(v) ? v : undefined);
+  safeHandle('meeting-notes:compare-start', async (_event, input: { meetingId?: unknown; versions?: unknown }) => {
+    if (!input || typeof input.meetingId !== 'string' || !Array.isArray(input.versions) || input.versions.length !== 2) return null;
+    const [x, y] = input.versions.map(versionRef);
+    if (x === undefined || y === undefined) return null;
+    return comparisons().start(input.meetingId, [x, y]);
+  });
+  safeHandle('meeting-notes:compare-pick', async (_event, input: { id?: unknown; choice?: unknown; reason?: unknown }) => {
+    if (!input || typeof input.id !== 'string' || (input.choice !== 'A' && input.choice !== 'B' && input.choice !== 'same')) return null;
+    const res = comparisons().pick(input.id, input.choice, typeof input.reason === 'string' ? input.reason : null);
+    // The losing version is gone (an earlier winner became the notes): the
+    // meeting list and search follow, like after a Regenerate. Connectors are
+    // not sent the notes again.
+    if (res && res.removed !== null) {
+      if (res.promoted !== null) {
+        appState.getRAGManager()?.indexMeetingSummary(res.meetingId).catch((e: any) =>
+          console.warn('[IPC] summary re-index after a Compare pick failed (non-fatal):', e?.message || e));
+      }
+      try { BrowserWindow.getAllWindows().forEach((w) => { if (!w.isDestroyed()) w.webContents.send('meetings-updated'); }); } catch { /* non-fatal */ }
+    }
+    return res;
   });
 
   safeHandle('calendar-refresh', async () => {
@@ -16421,6 +19562,8 @@ export function initializeIpcHandlers(appState: AppState): void {
         }
       }
       if (ok) {
+        // The invite's people are who the meeting was with (People view).
+        try { reindexOrganisePeople(meetingId); } catch { /* re-read later */ }
         BrowserWindow.getAllWindows().forEach((w) => { if (!w.isDestroyed()) w.webContents.send('meetings-updated'); });
       }
       return { success: ok };
@@ -16444,6 +19587,12 @@ export function initializeIpcHandlers(appState: AppState): void {
       }
     },
   );
+
+  // The default mail app (name + icon) for the follow-up sheet's send menu.
+  safeHandle('mail-app-info', async () => {
+    const { defaultMailApp } = require('./utils/mailApp');
+    return defaultMailApp(process.platform, app).catch(() => null);
+  });
 
   // ==========================================
   // RAG (Retrieval-Augmented Generation) Handlers
@@ -16480,8 +19629,11 @@ export function initializeIpcHandlers(appState: AppState): void {
     'rag:query-meeting',
     async (event, { meetingId, query }: { meetingId: string; query: string }) => {
       const ragManager = appState.getRAGManager();
+      // A finished meeting that fits is read whole (rag/wholeMeetingContext.ts): it needs neither
+      // the embedding model nor this meeting's embeddings, so its Ask never waits on them.
+      const readsWhole = !!ragManager?.canReadWholeMeeting(meetingId);
 
-      if (!ragManager || !ragManager.isReady()) {
+      if (!ragManager || (!readsWhole && !ragManager.isReady())) {
         // Fallback to regular chat if RAG not available
         console.log('[RAG] Not ready, falling back to regular chat');
         return { fallback: true };
@@ -16490,6 +19642,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       // For completed meetings, check if post-meeting RAG is processed.
       // For live meetings with JIT indexing, let RAGManager.queryMeeting() decide.
       if (
+        !readsWhole &&
         !ragManager.isMeetingProcessed(meetingId) &&
         !ragManager.isLiveIndexingActive(meetingId)
       ) {
@@ -16722,6 +19875,14 @@ export function initializeIpcHandlers(appState: AppState): void {
     const { ModesManager } = require('./services/ModesManager');
     const manualActiveMode = ModesManager.getInstance().getActiveMode();
 
+    // The phone's Speak chip shows this turn too: the question once the first
+    // words arrive (a fallback before then publishes it itself), then the
+    // answer under the same id, which resolves the chip's Thinking.
+    let onPhone = false;
+    const mirrorToPhone = (send: (phone: PhoneMirrorService) => void) => {
+      try { send(PhoneMirrorService.getInstance()); } catch { /* mirror only */ }
+    };
+
     try {
       const stream = ragManager.queryMeeting(liveMeetingId, query, abortController.signal);
 
@@ -16736,6 +19897,11 @@ export function initializeIpcHandlers(appState: AppState): void {
         if (abortController.signal.aborted) break;
         ragLiveAnswer += chunk;
         event.sender.send('rag:stream-chunk', { live: true, chunk });
+        mirrorToPhone((phone) => {
+          if (!onPhone) phone.publishUserMessage(queryKey, query, { awaitingAnswer: true });
+          onPhone = true;
+          phone.publishToken(queryKey, chunk);
+        });
       }
 
       // See the meeting-scoped handler's identical comment above — a stale
@@ -16744,9 +19910,14 @@ export function initializeIpcHandlers(appState: AppState): void {
       if (!abortController.signal.aborted) {
         event.sender.send('rag:stream-complete', { live: true });
         recordLiveRagTurn(event.sender.id, query, ragLiveAnswer, manualActiveMode);
+        if (onPhone) mirrorToPhone((phone) => phone.publishDone(queryKey, ragLiveAnswer));
+      } else if (onPhone) {
+        mirrorToPhone((phone) => phone.publishError(queryKey, 'a newer question replaced it'));
       }
       return { success: true };
     } catch (error: any) {
+      // Cut off mid-answer (a fallback below publishes the question again).
+      if (onPhone) mirrorToPhone((phone) => phone.publishError(queryKey, error?.name === 'AbortError' ? 'a newer question replaced it' : 'it was cut off'));
       if (error.name !== 'AbortError') {
         const msg = error.message || '';
         // If JIT RAG failed (no embeddings yet, no relevant context), fallback to regular chat
@@ -16771,12 +19942,14 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   // Query global (cross-meeting search)
-  safeHandle('rag:query-global', async (event, { query }: { query: string }) => {
+  safeHandle('rag:query-global', async (event, { query, folderId }: { query: string; folderId?: string }) => {
     const ragManager = appState.getRAGManager();
 
     if (!ragManager || !ragManager.isReady()) {
       return { fallback: true };
     }
+    // Asked from a folder: only that folder's meetings are searched.
+    const scope = typeof folderId === 'string' && folderId ? { meetingIds: organiseFolderMeetingIds(folderId) } : undefined;
 
     abortPriorRAGQueriesOfClass((key) => key.startsWith('global-'));
     const abortController = new AbortController();
@@ -16785,7 +19958,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     activeRAGQueries.set(queryKey, abortController);
 
     try {
-      const stream = ragManager.queryGlobal(query, abortController.signal);
+      const stream = ragManager.queryGlobal(query, abortController.signal, scope);
 
       for await (const chunk of stream) {
         if (abortController.signal.aborted) break;
@@ -16903,15 +20076,87 @@ export function initializeIpcHandlers(appState: AppState): void {
     return key;
   };
 
+  // ── "Cue Cards" (services/knowledge/ownAnswers.ts) ─────────────────────
+  // What the user says about themselves that no résumé states. Drafted from the
+  // résumé when one is saved; read by a meeting only once the user approves or
+  // writes it.
+  const broadcastOwnAnswersUpdated = (written: string[]): void => {
+    BrowserWindow.getAllWindows().forEach((win) => {
+      try { if (!win.isDestroyed()) win.webContents.send('profile:own-answers-updated', { written }); } catch { /* window gone */ }
+    });
+  };
+  const kickOwnAnswerDrafts = (orchestrator: any, opts: { onlyMissing?: boolean } = {}): Promise<string[]> => {
+    try {
+      const { draftOwnAnswers, profileDocumentText } = require('./services/knowledge/ownAnswersDrafting') as typeof import('./services/knowledge/ownAnswersDrafting');
+      const store = require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore');
+      const llmHelper = appState.processingHelper.getLLMHelper();
+      return draftOwnAnswers({
+        generate: (prompt) => llmHelper.generateContentStructured(prompt),
+        resumeText: () => profileDocumentText(orchestrator?.activeResume),
+        jobText: () => profileDocumentText(orchestrator?.activeJD),
+        listAnswers: store.listOwnAnswers,
+        storeDrafts: store.storeOwnAnswerDrafts,
+        onFinished: broadcastOwnAnswersUpdated,
+      }, opts);
+    } catch (e: any) {
+      console.warn('[IPC] own answers: drafting could not start:', e?.message || e);
+      return Promise.resolve([]);
+    }
+  };
+
+  safeHandle('profile:get-own-answers', async () => {
+    try {
+      const { OWN_ANSWER_QUESTIONS } = require('./services/knowledge/ownAnswers') as typeof import('./services/knowledge/ownAnswers');
+      const { listOwnAnswers } = require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore');
+      const { isDraftingOwnAnswers } = require('./services/knowledge/ownAnswersDrafting') as typeof import('./services/knowledge/ownAnswersDrafting');
+      return { success: true, questions: OWN_ANSWER_QUESTIONS, answers: listOwnAnswers(), drafting: isDraftingOwnAnswers() };
+    } catch (error: any) {
+      return { success: false, error: error.message, questions: [], answers: [], drafting: false };
+    }
+  });
+
+  safeHandle('profile:save-own-answer', async (_, key: string, text: string) => {
+    try {
+      if (!isProOrTrialActive()) return proRefusal();
+      const { saveOwnAnswer } = require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore');
+      const saved = saveOwnAnswer(String(key ?? ''), text);
+      return saved.ok ? { success: true, text: saved.text } : { success: false, error: 'That answer could not be saved.' };
+    } catch (error: any) {
+      console.error('[IPC] profile:save-own-answer error:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
+  safeHandle('profile:use-own-answer-drafts', async (_, keys?: string[]) => {
+    try {
+      if (!isProOrTrialActive()) return proRefusal();
+      const { useOwnAnswerDrafts } = require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore');
+      const changed = useOwnAnswerDrafts(Array.isArray(keys) ? keys.map(String) : undefined);
+      return { success: true, changed };
+    } catch (error: any) {
+      console.error('[IPC] profile:use-own-answer-drafts error:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
+  safeHandle('profile:draft-own-answers', async () => {
+    try {
+      if (!isProOrTrialActive()) return proRefusal();
+      const orchestrator = appState.getKnowledgeOrchestrator();
+      if (!orchestrator?.getStatus?.().hasResume) return { success: false, error: 'Add a résumé first: the drafts are written from it.' };
+      const written = await kickOwnAnswerDrafts(orchestrator);
+      return { success: true, written };
+    } catch (error: any) {
+      console.error('[IPC] profile:draft-own-answers error:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
   safeHandle('profile:upload-resume', async (_, filePath: string) => {
     try {
       // Premium gate: require active license or free trial for profile features
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const resolvedPath = consumeSelectedProfilePath(filePath);
       if (!resolvedPath) {
@@ -16930,6 +20175,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       const result = await orchestrator.ingestDocument(resolvedPath, DocType.RESUME);
       // Index the raw text for the profile path's semantic arm (fire and forget).
       if (result?.success) { try { require('./services/knowledge/v3ProfileSources').kickProfileRawIndex(orchestrator); } catch { /* non-fatal */ } }
+      // Draft "Cue Cards" from the new résumé (fire and forget; the upload does not wait for it).
+      if (result?.success) void kickOwnAnswerDrafts(orchestrator);
       if (!result?.success && path.extname(resolvedPath).toLowerCase() === '.doc') {
         return { success: false, error: 'Legacy Word .doc files are not supported. Save the file as .docx and upload it again.' };
       }
@@ -17018,11 +20265,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       // Premium gate: only allow enabling profile mode with active license or free trial
       if (enabled && !isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const orchestrator = appState.getKnowledgeOrchestrator();
       if (!orchestrator) {
@@ -17059,6 +20302,12 @@ export function initializeIpcHandlers(appState: AppState): void {
       // cross-tier rollback rather than call sequencing.
       const { deleteProfileTransactional } = require('./services/knowledge/deleteProfileTransactional') as typeof import('./services/knowledge/deleteProfileTransactional');
       deleteProfileTransactional(orchestrator, DocType.RESUME, 'resume');
+      // Drafts of "Cue Cards" were written from this résumé: they go with it.
+      // What the user wrote or approved is theirs and stays.
+      try {
+        (require('./services/knowledge/OwnAnswersStore') as typeof import('./services/knowledge/OwnAnswersStore')).deleteOwnAnswerDrafts();
+        broadcastOwnAnswersUpdated([]);
+      } catch (e: any) { console.warn('[IPC] profile:delete: own-answer drafts not cleared:', e?.message || e); }
       // Pictures of Profile Intelligence show the résumé: they go with it.
       void clearGenieSnapshots('profile').catch(() => {});
       return { success: true };
@@ -17075,6 +20324,70 @@ export function initializeIpcHandlers(appState: AppState): void {
     } catch (error: any) {
       return null;
     }
+  });
+
+  // ── GitHub repositories (#781, services/repoBrief) ──────────────────────
+  // Up to five public repositories, offered from the résumé's project links or
+  // pasted. The Natively API reads each one and writes an interview brief; the
+  // brief is kept on this device and read by answers about that code.
+  const repoBriefs = () => {
+    const mod = require('./services/repoBrief') as typeof import('./services/repoBrief');
+    return mod.peekRepoBriefManager()
+      ?? mod.initRepoBriefs(() => appState.getKnowledgeOrchestrator()?.getProfileData?.() ?? null);
+  };
+  let repoBriefsBroadcasting = false;
+  const repoBriefsView = () => {
+    const m = repoBriefs();
+    if (!repoBriefsBroadcasting) {
+      repoBriefsBroadcasting = true;
+      m.on('changed', () => {
+        const view = repoBriefsView();
+        BrowserWindow.getAllWindows().forEach((win) => {
+          try { if (!win.isDestroyed()) win.webContents.send('repo-briefs:updated', view); } catch { /* window gone */ }
+        });
+      });
+    }
+    const { suggestReposFromResume, MAX_REPOS } = require('./services/repoBrief/githubRepoLinks') as typeof import('./services/repoBrief/githubRepoLinks');
+    let profile: any = null;
+    try { profile = appState.getKnowledgeOrchestrator()?.getProfileData?.() ?? null; } catch { /* no résumé */ }
+    const repos = m.list();
+    const added = new Set(repos.map((r) => r.key));
+    const suggestions = suggestReposFromResume(profile, null, 20)
+      .filter((s) => !added.has(`${s.owner}/${s.repo}`.toLowerCase()))
+      .slice(0, MAX_REPOS);
+    return { repos, suggestions, max: MAX_REPOS };
+  };
+
+  safeHandle('repo-briefs:list', async () => {
+    try { return repoBriefsView(); } catch (error: any) {
+      console.error('[IPC] repo-briefs:list failed:', error?.message);
+      return { repos: [], suggestions: [], max: 5 };
+    }
+  });
+
+  safeHandle('repo-briefs:add', async (_, url: unknown, projectName?: unknown) => {
+    if (!isProOrTrialActive()) {
+      return proRefusal('Repository briefs are part of Natively Pro.');
+    }
+    if (typeof url !== 'string' || url.length > 500) return { success: false, error: 'Expected a link like github.com/owner/repo' };
+    const name = typeof projectName === 'string' ? projectName : undefined;
+    const res = repoBriefs().add(url, { projectName: name });
+    return res.ok ? { success: true, ...repoBriefsView() } : { success: false, error: res.error };
+  });
+
+  safeHandle('repo-briefs:remove', async (_, key: unknown) => {
+    if (typeof key !== 'string') return { success: false };
+    const ok = repoBriefs().remove(key);
+    return { success: ok, ...repoBriefsView() };
+  });
+
+  safeHandle('repo-briefs:refresh', async (_, key: unknown) => {
+    if (!isProOrTrialActive()) {
+      return proRefusal('Repository briefs are part of Natively Pro.');
+    }
+    if (typeof key !== 'string') return { success: false };
+    const ok = repoBriefs().refresh(key);
+    return { success: ok, ...repoBriefsView() };
   });
 
   // Standalone dossier hydration — reads the cached company-research dossier
@@ -17135,11 +20448,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       // Premium gate
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const resolvedPath = consumeSelectedProfilePath(filePath);
       if (!resolvedPath) {
@@ -17158,6 +20467,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       const result = await orchestrator.ingestDocument(resolvedPath, DocType.JD);
       // Index the raw text for the profile path's semantic arm (fire and forget).
       if (result?.success) { try { require('./services/knowledge/v3ProfileSources').kickProfileRawIndex(orchestrator); } catch { /* non-fatal */ } }
+      // A job is now loaded: draft the answer about the role, and any other box still empty.
+      if (result?.success) void kickOwnAnswerDrafts(orchestrator, { onlyMissing: true });
       if (!result?.success && path.extname(resolvedPath).toLowerCase() === '.doc') {
         return { success: false, error: 'Legacy Word .doc files are not supported. Save the file as .docx and upload it again.' };
       }
@@ -17207,7 +20518,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // any file is written — a non-conformant bundle is refused, never shipped.
   safeHandle('knowledge:export-profile-pack', async () => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfProfileMarkdownExportEnabled } = require('./intelligence/intelligenceFlags') as typeof import('./intelligence/intelligenceFlags');
       if (!isOkfProfileMarkdownExportEnabled()) return { success: false, error: 'export_flag_off' };
 
@@ -17255,7 +20566,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // own handler above.
   safeHandle('knowledge:list-profile-packs', async () => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required', packs: [] };
+      if (!isProOrTrialActive()) return proRefusal(undefined, { packs: [] });
       const { isOkfProfileKnowledgeUiEnabled } = require('./intelligence/intelligenceFlags') as typeof import('./intelligence/intelligenceFlags');
       if (!isOkfProfileKnowledgeUiEnabled()) return { success: false, error: 'ui_flag_off', packs: [] };
       const { ProfilePackBuilder } = require('./services/knowledge/ProfilePackBuilder') as typeof import('./services/knowledge/ProfilePackBuilder');
@@ -17272,7 +20583,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:get-profile-pack', async (_, kind: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfProfileKnowledgeUiEnabled } = require('./intelligence/intelligenceFlags') as typeof import('./intelligence/intelligenceFlags');
       if (!isOkfProfileKnowledgeUiEnabled()) return { success: false, error: 'ui_flag_off' };
       const { ProfilePackBuilder } = require('./services/knowledge/ProfilePackBuilder') as typeof import('./services/knowledge/ProfilePackBuilder');
@@ -17308,11 +20619,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       console.log(`[CompanyIntel-research] invoked for companyName="${companyName}" forceRefresh=${forceRefresh}`);
       // Premium gate
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const orchestrator = appState.getKnowledgeOrchestrator();
       if (!orchestrator) {
@@ -17358,11 +20665,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       // Premium gate
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const orchestrator = appState.getKnowledgeOrchestrator();
       if (!orchestrator) {
@@ -17396,11 +20699,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       // Premium gate
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error:
-            'Pro license required. Please activate a license key to use Profile Intelligence features.',
-        };
+        return proRefusal('Profile Intelligence is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const orchestrator = appState.getKnowledgeOrchestrator();
       if (!orchestrator) {
@@ -17555,10 +20854,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('roleInsight:analyse', async (event, options: { jobUrl?: string; skipExternalVerification?: boolean } = {}) => {
     try {
       if (!isProOrTrialActive()) {
-        return {
-          success: false,
-          error: 'Pro license required. Please activate a license key to use Role Insight.',
-        };
+        return proRefusal('Role Insight is part of Natively Pro. Activate a licence or start the free trial to use it.');
       }
       const service = getRoleInsightService();
       if (!service) return { success: false, error: 'Role Insight is not available in this build.' };
@@ -17625,7 +20921,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('roleInsight:apply-correction', async (_, args: any) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'Pro license required.' };
+      if (!isProOrTrialActive()) return proRefusal();
       const service = getRoleInsightService();
       if (!service) return { success: false, error: 'Role Insight is not available.' };
       if (!args?.analysisId || !args?.kind) return { success: false, error: 'Invalid correction request.' };
@@ -17649,7 +20945,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('roleInsight:answer-clarification', async (_, args: any) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'Pro license required.' };
+      if (!isProOrTrialActive()) return proRefusal();
       const service = getRoleInsightService();
       if (!service) return { success: false, error: 'Role Insight is not available.' };
       if (!args?.analysisId || !args?.requirementId || !args?.answer) {
@@ -17674,7 +20970,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // Intelligence evidence, so the UI can gate it behind an explicit second step.
   safeHandle('roleInsight:save-to-profile', async (_, args: any) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'Pro license required.' };
+      if (!isProOrTrialActive()) return proRefusal();
       const service = getRoleInsightService();
       if (!service) return { success: false, error: 'Role Insight is not available.' };
       if (!args?.analysisId || !args?.requirementId || !args?.claim) {
@@ -17699,7 +20995,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('roleInsight:paste-jd', async (_, text: string) => {
     let tempPath: string | null = null;
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'Pro license required.' };
+      if (!isProOrTrialActive()) return proRefusal();
       if (typeof text !== 'string' || text.trim().length < 200) {
         return { success: false, error: 'Paste the full job description — this looks too short to analyse.' };
       }
@@ -17719,6 +21015,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       const result = await orchestrator.ingestDocument(resolved, DocType.JD);
       // Index the raw text for the profile path's semantic arm (fire and forget).
       if (result?.success) { try { require('./services/knowledge/v3ProfileSources').kickProfileRawIndex(orchestrator); } catch { /* non-fatal */ } }
+      if (result?.success) void kickOwnAnswerDrafts(orchestrator, { onlyMissing: true });
       if (result?.success) {
         try {
           orchestrator.setKnowledgeMode(true);
@@ -17745,7 +21042,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   safeHandle('roleInsight:import-jd-url', async (_, url: string) => {
     let tempPath: string | null = null;
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'Pro license required.' };
+      if (!isProOrTrialActive()) return proRefusal();
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
         return { success: false, error: 'Enter a valid job posting URL starting with http:// or https://' };
       }
@@ -17961,7 +21258,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('modes:create', async (_, params: { name: string; templateType: string }) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { ModesManager } = require('./services/ModesManager');
       const mode = ModesManager.getInstance().createMode({
         name: params.name,
@@ -17993,7 +21290,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       },
     ) => {
       try {
-        if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+        if (!isProOrTrialActive()) return proRefusal();
         if (!params?.brief || typeof params.brief !== 'string' || params.brief.trim().length < 8) {
           return { success: false, error: 'brief_too_short' };
         }
@@ -18056,11 +21353,11 @@ export function initializeIpcHandlers(appState: AppState): void {
         // Also gate if the existing mode is already non-general (editing a pro mode requires pro).
         if (!isProOrTrialActive()) {
           if (updates.templateType && updates.templateType !== 'general') {
-            return { success: false, error: 'pro_required' };
+            return proRefusal();
           }
           const existing = mgr.getModes().find((m: any) => m.id === id);
           if (existing && existing.templateType !== 'general') {
-            return { success: false, error: 'pro_required' };
+            return proRefusal();
           }
         }
         mgr.updateMode(id, updates);
@@ -18239,7 +21536,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('modes:delete', async (_, id: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { ModesManager } = require('./services/ModesManager');
       ModesManager.getInstance().deleteMode(id);
       return { success: true };
@@ -18258,7 +21555,7 @@ export function initializeIpcHandlers(appState: AppState): void {
           .getModes()
           .find((m: any) => m.id === id);
         if (targetMode && targetMode.templateType !== 'general' && !isProOrTrialActive()) {
-          return { success: false, error: 'pro_required' };
+          return proRefusal();
         }
       }
       const { ModesManager } = require('./services/ModesManager');
@@ -18314,6 +21611,9 @@ export function initializeIpcHandlers(appState: AppState): void {
       try { _manualCodingState.clearAllSessions(); } catch { /* non-fatal */ }
 
       ModesManager.getInstance().setActiveMode(id);
+      // Speech Auto Answer holds for the next ask was heard under the old mode:
+      // it must not prefix the new mode's first question (F-CTX-03, 2026-11-13).
+      try { appState.onAutoAnswerModeChanged?.(); } catch { /* non-fatal */ }
       // Supersede in-flight LIVE answers too (the abort loop above only covers
       // manual chat streams): a WTA generation planned under the old mode must
       // not finalize into a UI now showing the new one.
@@ -18421,7 +21721,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     // profile:upload-resume already uses correctly.
     let selectedPath: string | undefined;
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const result: any = await dialog.showOpenDialog({
         properties: ['openFile'],
         filters: [
@@ -18456,7 +21756,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('modes:delete-reference-file', async (_, id: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { ModesManager } = require('./services/ModesManager');
       ModesManager.getInstance().deleteReferenceFile(id);
       return { success: true };
@@ -18527,7 +21827,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:regenerate-pack', async (_, params: { fileId: string; modeId: string; fileName: string }) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfKnowledgeUiEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfKnowledgeUiEnabled()) return { success: false, error: 'okf_knowledge_ui_disabled' };
       const { ModesManager } = require('./services/ModesManager');
@@ -18553,7 +21853,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:export-pack', async (_, fileId: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfMarkdownExportEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfMarkdownExportEnabled()) return { success: false, error: 'okf_markdown_export_disabled' };
       const { KnowledgeManager } = require('./services/knowledge/KnowledgeManager');
@@ -18591,7 +21891,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:edit-card', async (_, params: { cardId: string; title?: string; body?: string; entities?: string[]; tags?: string[] }) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfUserEditableCardsEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfUserEditableCardsEnabled()) return { success: false, error: 'okf_user_editable_cards_disabled' };
       const { editCard } = require('./services/knowledge/OkfCardEditor');
@@ -18605,7 +21905,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:approve-card', async (_, cardId: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfUserEditableCardsEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfUserEditableCardsEnabled()) return { success: false, error: 'okf_user_editable_cards_disabled' };
       const { approveCard } = require('./services/knowledge/OkfCardEditor');
@@ -18619,7 +21919,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:reject-card', async (_, cardId: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfUserEditableCardsEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfUserEditableCardsEnabled()) return { success: false, error: 'okf_user_editable_cards_disabled' };
       const { rejectCard } = require('./services/knowledge/OkfCardEditor');
@@ -18633,7 +21933,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('knowledge:restore-card-version', async (_, params: { cardId: string; versionId: string }) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { isOkfUserEditableCardsEnabled } = require('./intelligence/intelligenceFlags');
       if (!isOkfUserEditableCardsEnabled()) return { success: false, error: 'okf_user_editable_cards_disabled' };
       const { restoreCardVersion } = require('./services/knowledge/OkfCardEditor');
@@ -18822,7 +22122,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     'modes:add-note-section',
     async (_, modeId: string, title: string, description: string) => {
       try {
-        if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+        if (!isProOrTrialActive()) return proRefusal();
         const { ModesManager } = require('./services/ModesManager');
         const section = ModesManager.getInstance().addNoteSection({ modeId, title, description });
         return { success: true, section };
@@ -18837,7 +22137,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     'modes:update-note-section',
     async (_, id: string, updates: { title?: string; description?: string }) => {
       try {
-        if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+        if (!isProOrTrialActive()) return proRefusal();
         const { ModesManager } = require('./services/ModesManager');
         ModesManager.getInstance().updateNoteSection(id, updates);
         return { success: true };
@@ -18850,7 +22150,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle('modes:delete-note-section', async (_, id: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { ModesManager } = require('./services/ModesManager');
       ModesManager.getInstance().deleteNoteSection(id);
       return { success: true };
@@ -18860,9 +22160,41 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // A note template's sections as this mode's notes template (Modes Manager ›
+  // Notes template › Use a template). Same Pro gate as editing a section.
+  safeHandle('modes:apply-note-template', async (_, modeId: string, templateId: string) => {
+    try {
+      if (!isProOrTrialActive()) return proRefusal();
+      const { noteTemplateById, MODE_DEFAULT_NOTE_TEMPLATE_ID } = require('./services/meeting/noteTemplates') as typeof import('./services/meeting/noteTemplates');
+      const toDefault = templateId === MODE_DEFAULT_NOTE_TEMPLATE_ID;
+      const template = toDefault ? null : noteTemplateById(templateId);
+      if (!toDefault && !template) return { success: false, error: 'unknown_template' };
+      const { ModesManager } = require('./services/ModesManager');
+      const mgr = ModesManager.getInstance();
+      if (!mgr.getModes().some((m: { id: string }) => m.id === modeId)) return { success: false, error: 'unknown_mode' };
+      // "This mode": the sections its type starts with, back after a Remove template.
+      const sections = mgr.replaceNoteSectionsWith(modeId, toDefault ? mgr.defaultNoteSectionsFor(modeId) : template!.sections);
+      return sections ? { success: true, sections } : { success: false, error: 'write_failed' };
+    } catch (e: any) {
+      console.error('[IPC] modes:apply-note-template error:', e);
+      return { success: false, error: e.message };
+    }
+  });
+
+  // What "This mode" in Use a template puts back: read only, for its label and check.
+  safeHandle('modes:get-default-note-sections', async (_, modeId: string) => {
+    try {
+      const { ModesManager } = require('./services/ModesManager');
+      return ModesManager.getInstance().defaultNoteSectionsFor(modeId);
+    } catch (e: any) {
+      console.error('[IPC] modes:get-default-note-sections error:', e);
+      return [];
+    }
+  });
+
   safeHandle('modes:remove-all-note-sections', async (_, modeId: string) => {
     try {
-      if (!isProOrTrialActive()) return { success: false, error: 'pro_required' };
+      if (!isProOrTrialActive()) return proRefusal();
       const { ModesManager } = require('./services/ModesManager');
       ModesManager.getInstance().removeAllNoteSections(modeId);
       return { success: true };
@@ -18896,7 +22228,7 @@ export function initializeIpcHandlers(appState: AppState): void {
       enabled: (info as any)?.enabled,
       clients: (info as any)?.clients,
       extensionConnected: (info as any)?.extensionConnected,
-      // A number, not a payload: ends Sync's pairing countdown on a Re-pair,
+      // A number, not a payload: ends Companion's pairing countdown on a Re-pair,
       // which changes none of the flags above (PhoneMirrorService /pair).
       extPairedAt: (info as any)?.extPairedAt,
     };
@@ -18956,7 +22288,13 @@ export function initializeIpcHandlers(appState: AppState): void {
         safeMeta,
         safeMeta?.hasSensitiveSignals === true,
       );
-      return { autoPolicy: decision.autoPolicy, category: decision.category };
+      // The coding switches and "Hold back unsure pages" apply to the AI path too.
+      const settings = SettingsManager.getInstance().getBrowserContextSettings();
+      const autoPolicy = autoContextVerdict(decision, {
+        codingEnabled: codingAutoAttachEnabled(settings),
+        holdBackUnsure: settings.askBeforeUnknown,
+      });
+      return { autoPolicy, category: decision.category };
     });
   }
 
@@ -18988,6 +22326,20 @@ export function initializeIpcHandlers(appState: AppState): void {
     } catch (e: any) {
       console.warn('[IPC] skills:delete error:', e?.message || e);
       return { success: false, error: e?.message || 'failed to delete skill' };
+    }
+  });
+
+  // "Use in every answer" (Settings › Skills, 2026-11-09). A switched-on skill
+  // rides every live and typed answer without its /name prefix: a skill only
+  // ever applied when typed, so one written to "answer in my voice" never
+  // reached a live answer.
+  safeHandle('skills:set-always-on', async (_evt, id: string, alwaysOn: boolean) => {
+    try {
+      if (typeof id !== 'string' || typeof alwaysOn !== 'boolean') return { success: false, error: 'invalid arguments' };
+      return SkillsManager.getInstance().setSkillAlwaysOn(id, alwaysOn);
+    } catch (e: any) {
+      console.warn('[IPC] skills:set-always-on error:', e?.message || e);
+      return { success: false, error: e?.message || 'failed to update skill' };
     }
   });
 
@@ -19213,39 +22565,19 @@ export function initializeIpcHandlers(appState: AppState): void {
   // Smart Browser Context v2 — pre-answer auto-context pull. The renderer calls
   // this just before generating an answer; the extension auto-attaches a coding
   // page if one is in front, otherwise resolves attached:false and the answer
-  // proceeds without browser context. Honors the user's auto-attach setting.
+  // proceeds without browser context. Honors the user's auto-detect and
+  // auto-attach settings (see buildAutoContextRequest).
   safeHandle('phone-mirror:request-auto-context', async () => {
     try {
-      const settings = SettingsManager.getInstance().getBrowserContextSettings();
-      // Opted-in extra categories that should auto-attach beyond coding (their
-      // registry policy is 'ask'). The extension treats these as eligible locally
-      // (no AI needed) when their toggle is on.
-      const extraCategories: BrowserContextCategory[] = [];
-      if (settings.autoDetectJobDescriptions) extraCategories.push('job_description');
-      if (settings.autoDetectDeveloperDocs) extraCategories.push('developer_docs');
-
-      // Proceed when ANY auto path is enabled: coding auto-attach, an extra
-      // category, the opt-in AI classifier, or experimental full-page mode. All
-      // of them relax only the coding-only gate — NEVER the sensitive floor
-      // (email/chat/banking/auth stay blocked in the extension).
-      const anyEnabled =
-        settings.autoAttachCoding ||
-        settings.experimentalFullPageCapture ||
-        settings.aiClassifierEnabled ||
-        extraCategories.length > 0;
-      if (!anyEnabled) {
+      const request = buildAutoContextRequest(SettingsManager.getInstance().getBrowserContextSettings());
+      if (!request) {
         return { attached: false, reason: 'disabled' };
       }
-      return await PhoneMirrorService.getInstance().requestAutoContext({
-        // When "auto-attach coding" is OFF, tell the extension to NOT treat a
-        // high-confidence coding page as eligible — otherwise a coding page would
-        // still be captured whenever any OTHER auto path (JD/docs/AI/full-page) is
-        // on. The other paths are independent and unaffected.
-        codingEnabled: settings.autoAttachCoding,
-        fullPage: settings.experimentalFullPageCapture,
-        aiClassify: settings.aiClassifierEnabled,
-        extraCategories: extraCategories.length ? extraCategories : undefined,
-      });
+      const { formulaImages, unreadableFormulas, ...result } = await PhoneMirrorService.getInstance().requestAutoContext(request);
+      // Formulas the page draws with no text (#645): the extension's image of
+      // them goes to the answer that asked for this context, not to the renderer.
+      if (formulaImages?.length) void appState.handFormulaImagesToAnswer(formulaImages, unreadableFormulas ?? 0);
+      return result;
     } catch (e: any) {
       console.error('[IPC] phone-mirror:request-auto-context error:', e);
       return { attached: false, reason: e?.message || 'failed to request auto context' };
@@ -19285,10 +22617,14 @@ export function initializeIpcHandlers(appState: AppState): void {
     overlayTrayLive = true;
     if (!phoneTrayReporters.has(event.sender)) {
       phoneTrayReporters.add(event.sender);
-      // A closed overlay has no tray; the phone must not keep showing one.
+      // A closed overlay has no tray and records nothing; the phone must not
+      // keep showing either.
       event.sender.once('destroyed', () => {
         overlayTrayLive = false;
-        try { PhoneMirrorService.getInstance().setAttachments([]); } catch { /* mirror only */ }
+        try {
+          PhoneMirrorService.getInstance().setAttachments([]);
+          PhoneMirrorService.getInstance().setRecording(false);
+        } catch { /* mirror only */ }
       });
     }
     return true;
@@ -19330,6 +22666,15 @@ export function initializeIpcHandlers(appState: AppState): void {
       );
     } catch (e) {
       console.warn('[PhoneMirror] attachments mirror failed:', e);
+    }
+  });
+  // The overlay's Answer button recording (it reads Stop), for the phone's chip.
+  safeOn('phone-mirror:recording', (event, active: unknown) => {
+    if (!fromOverlayWindow(event) || typeof active !== 'boolean') return;
+    try {
+      PhoneMirrorService.getInstance().setRecording(active);
+    } catch (e) {
+      console.warn('[PhoneMirror] recording mirror failed:', e);
     }
   });
   safeOn('phone-mirror:images-sent', (event, id: unknown, paths: unknown) => {
@@ -19400,7 +22745,11 @@ export function initializeIpcHandlers(appState: AppState): void {
   PhoneMirrorService.getInstance().onPhoneCommand(async (cmd) => {
     const win = appState.getMainWindow();
 
-    if (cmd.type === 'action') {
+    if (cmd.type === 'visibility') {
+      // Show / Hide (#667): main's Toggle Visibility path, not the renderer's
+      // global-shortcut channel (Cmd/Ctrl+B is handled in main).
+      appState.setVisibilityFromPhone(cmd.visible, cmd.id);
+    } else if (cmd.type === 'action') {
       // Re-use the same global-shortcut dispatch path the keyboard uses.
       // This keeps phone actions identical to key-triggered stealth actions.
       const helper = appState.getWindowHelper();
@@ -19436,6 +22785,10 @@ export function initializeIpcHandlers(appState: AppState): void {
       // or mode switch mid-answer would save this answer into the context that
       // replaced the one it was asked in. The phone still gets the full answer.
       const myPhoneContextEpoch = intelligenceManager.getContextEpoch();
+      // The conversation this question was asked in, for recording it below.
+      const myPhoneConversationKey = (() => {
+        try { return intelligenceManager.conversationSessionId(); } catch { return undefined; }
+      })();
 
       // Document-grounded custom mode (audit 2026-06-27): the phone chat path is
       // a SECOND ungated entry — it captures the rolling snapshot and saves the
@@ -19481,6 +22834,23 @@ export function initializeIpcHandlers(appState: AppState): void {
         }
       } catch (ctxErr) {
         console.warn('[PhoneMirror] Failed to capture pre-turn context:', ctxErr);
+      }
+      // Whether anything was said: the source routing below asks this of the
+      // transcript, never of the history added next.
+      const phoneHasLiveTranscript = Boolean(context && String(context).trim());
+      // The conversation so far, screenshots included (2026-11-06), read the way
+      // a button press reads it. The last 100 s above was all the phone had,
+      // so "what did that screenshot say?" asked here could not see any screen
+      // from earlier in the conversation, the phone's own or the desktop's.
+      // Not in a document-grounded mode: that mode keeps earlier answers out
+      // of the context (stripPriorAssistantTurns above).
+      if (!phoneDocGrounded) {
+        try {
+          const history = intelligenceManager.conversationHistoryBlock(context ?? '');
+          if (history) context = context?.trim() ? `${history}\n\n${context}` : history;
+        } catch (historyErr: any) {
+          console.warn('[PhoneMirror] conversation history not added:', historyErr?.message ?? historyErr);
+        }
       }
 
       intelligenceManager.addTranscript(
@@ -19565,7 +22935,7 @@ export function initializeIpcHandlers(appState: AppState): void {
                 hasReferenceFiles: Boolean((_pMode as any)?.hasReferenceFiles),
                 hasProfileFacts: _pHasProfile,
                 hasJobDescription: _pHasJd,
-                hasLiveTranscript: Boolean(context && String(context).trim()),
+                hasLiveTranscript: phoneHasLiveTranscript,
                 hasMeetingRag: false,
               },
             })
@@ -19586,7 +22956,7 @@ export function initializeIpcHandlers(appState: AppState): void {
             isDocGroundedCustomModeActive: _pMode?.documentGroundedCustomModeActive === true,
             hasReferenceFiles: Boolean((_pMode as any)?.hasReferenceFiles),
             hasCustomPrompt: Boolean((_pMode as any)?.hasCustomPrompt),
-            hasLiveTranscript: Boolean(context && String(context).trim()),
+            hasLiveTranscript: phoneHasLiveTranscript,
             hasProfileFacts: _pHasProfile,
             hasMeetingRag: false,
             hasLongTermMemory: false,
@@ -19716,7 +23086,10 @@ export function initializeIpcHandlers(appState: AppState): void {
           inputTokens: _estimatePerfTokens(`${message ?? ''}${context ?? ''}`),
           isUserCancelled: () => phoneSuperseded,
           onDiagnostics: (record) => {
-            if (record.terminationReason === 'done') return;
+            if (record.terminationReason === 'done') {
+              if (record.heldPastStallMs > 0) console.log('[Perf] phone-mirror answer held past the stall budget', record);
+              return;
+            }
             console.log('[Perf] phone-mirror turn ended early', record);
           },
         });
@@ -19775,6 +23148,15 @@ export function initializeIpcHandlers(appState: AppState): void {
           if (phoneTrim.length > 0 && !phoneInvalid && !phoneContextChanged) {
             intelligenceManager.addAssistantMessage(full, undefined, 'phone_mirror');
             intelligenceManager.logUsage('chat', message, full);
+            // Into the conversation with its screenshots and photos (2026-11-06),
+            // like a question typed on the desktop: the next question, on the
+            // phone (conversationHistoryBlock, above) or the desktop (typed,
+            // What to answer, a button), can then refer to it and its screen.
+            try {
+              intelligenceManager.recordPhoneTurn(full, String(message || ''), phoneImagePaths, myPhoneConversationKey);
+            } catch (recordErr: any) {
+              console.warn('[PhoneMirror] phone turn not recorded in the conversation:', recordErr?.message ?? recordErr);
+            }
           }
         }
       } catch (err: any) {
@@ -20288,8 +23670,11 @@ export function initializeIpcHandlers(appState: AppState): void {
         // retrieve from. Without this the harness sent the raw image only, the
         // screen port had nothing, and two "screenshot gaps" measured on
         // 2026-09-11 were the harness bypassing the product path.
-        const e2eScreenContext = (async () => {
-          if (!params.hotkey || !params.imagePaths?.length) return undefined;
+        // …and skips it exactly when that handler does (screenPrepass.ts,
+        // 2026-11-06): the answer then reads the image itself, and the press
+        // carries `screenFromImage` so the record gets the same backup read.
+        const e2eScreen = (async (): Promise<{ screenContext?: any; screenFromImage?: true }> => {
+          if (!params.hotkey || !params.imagePaths?.length) return {};
           try {
             const { getScreenUnderstandingService } = require('./services/screen/ScreenUnderstandingService');
             const { SettingsManager: SM2 } = require('./services/SettingsManager');
@@ -20297,6 +23682,16 @@ export function initializeIpcHandlers(appState: AppState): void {
             const settings2 = SM2.getInstance(); const credentials2 = CM2.getInstance();
             const providerScopes = settings2.get('providerDataScopes') || {};
             const localVisionAvailable = credentials2.anyLocalVisionProviderConfigured?.() ?? false;
+            const e2eScreenFromImage = (require('./services/screen/screenPrepass') as
+              typeof import('./services/screen/screenPrepass')).answerReadsScreenshotItself({
+              mode: settings2.getScreenUnderstandingMode(),
+              allowScreenshots: providerScopes.screenshots !== false,
+              visionAvailable: credentials2.anyVisionProviderConfigured?.() ?? true,
+            });
+            if (e2eScreenFromImage) {
+              console.log('[E2E] screen pre-pass skipped: the answer reads the screenshot itself', { images: params.imagePaths.length });
+              return { screenFromImage: true };
+            }
             const sur = await getScreenUnderstandingService().understand({
               modeId: 'what-to-say', transcript: params.question, userAction: 'what_to_say', qualityMode: 'balanced',
               imagePaths: params.imagePaths,
@@ -20310,12 +23705,16 @@ export function initializeIpcHandlers(appState: AppState): void {
               },
             });
             console.log('[E2E] screen understanding', { status: sur?.status, chars: String(sur?.extractedText ?? sur?.visibleSummary ?? '').length, provider: sur?.providerUsed, failureReason: sur?.failureReason, warnings: sur?.warnings });
-            return sur?.status === 'available' ? sur : undefined;
-          } catch (e: any) { console.warn('[E2E] screen understanding threw', e?.message); return undefined; }
+            return sur?.status === 'available' ? { screenContext: sur } : {};
+          } catch (e: any) { console.warn('[E2E] screen understanding threw', e?.message); return {}; }
         })();
         Promise.resolve(
           params.hotkey
-            ? e2eScreenContext.then((screenContext) => im.runWhatShouldISay(params.question, 0.9, params.imagePaths, { skipCooldown: true, forceFresh: true, ...(screenContext ? { screenContext } : {}) }))
+            ? e2eScreen.then(({ screenContext, screenFromImage }) => im.runWhatShouldISay(params.question, 0.9, params.imagePaths, {
+              skipCooldown: true, forceFresh: true,
+              ...(screenContext ? { screenContext } : {}),
+              ...(screenFromImage ? { screenFromImage } : {}),
+            }))
             : im.handleSuggestionTrigger({
               context: builtContext,
               lastQuestion: params.question,

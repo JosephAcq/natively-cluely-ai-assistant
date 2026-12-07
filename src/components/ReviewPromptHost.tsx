@@ -2,8 +2,11 @@
 // Reviews-prompt orchestration. Mounted once at the top level; checks the
 // backend + local ledger for eligibility, then opens the ReviewModal.
 //
-// UX rules implemented here (mirrored from the backend so we don't open a
-// flash-of-modal during slow networks):
+// In the app the launcher's orchestrator opens this card (isOpen), on the
+// review_prompt stage in src/lib/onboarding/stageCatalog.ts: right after a
+// meeting ends, once five meetings are saved (2026-12-06). The self-scheduling
+// path below (check()) is the fallback when no orchestrator drives it; its
+// ledger rules, mirrored from the backend:
 //   * After 3 sessions OR 30 minutes of usage.
 //   * "Maybe later" → 7 days or 3 more sessions.
 //   * "Don't show again" → never.
@@ -106,6 +109,17 @@ const ReviewPromptHost: React.FC<ReviewPromptHostProps> = ({ paused, isOpen: isO
 
     const isOrchestratorControlled = isOpenProp !== undefined
     const isOpen = isOrchestratorControlled ? isOpenProp : isOpenInternal
+
+    // The orchestrator opens the card by prop and never runs check(), so its
+    // showings are recorded here, once per opening.
+    const shownRef = useRef(false)
+    useEffect(() => {
+        if (!isOrchestratorControlled) return
+        if (!isOpen) { shownRef.current = false; return }
+        if (shownRef.current) return
+        shownRef.current = true
+        void window.electronAPI?.reviewMarkShown?.()
+    }, [isOrchestratorControlled, isOpen])
 
     // Expose dev helpers on `window` so we can re-show / reset state from devtools
     // without re-launching the app. These are no-ops in production.

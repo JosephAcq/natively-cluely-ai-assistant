@@ -17,7 +17,10 @@ import { getOrchestrator, type OrchestratorEvent, type UserState } from '../../l
 import type { ToasterId } from '../../lib/onboarding/orchestrator.ts';
 import { PermissionsToaster } from './PermissionsToaster';
 import { BrowserExtensionToaster } from './BrowserExtensionToaster';
-import { TrialPromoToaster } from '../trial/TrialPromoToaster';
+import { PlansToaster } from './PlansToaster';
+import { DemoVideoToaster } from './DemoVideoToaster';
+import { PurchaseReasonToaster, type PurchaseReasonChoice } from './PurchaseReasonToaster';
+import { FoundUsToaster, type FoundUsChoice } from './FoundUsToaster';
 import { SupportToaster } from '../SupportToaster';
 import ReviewPromptHost from '../ReviewPromptHost';
 import {
@@ -28,7 +31,10 @@ import {
 } from '../../premium';
 import { CARDS, DAY_MS } from '../../lib/cards/cardPolicy.mjs';
 import { createShowingRecorder } from '../../lib/cards/outcomeLatch.mjs';
-import { startTrialWithRetry } from '../../lib/trial/trialStart.mjs';
+import { PURCHASE_REASON_CARD_OUTCOME, purchaseReasonProps } from '../../lib/cards/purchaseReason.mjs';
+import { FOUND_US_CARD_OUTCOME, foundUsProps } from '../../lib/cards/foundUs.mjs';
+import { createOrchestratorEventChannel } from '../../lib/onboarding/orchestratorEventChannel.mjs';
+import { dispatchGuide } from '../guide/useGuide';
 
 /** Why a card closed, as the card reports it: its primary action, an explicit "never", or a plain close. */
 // 'after_error': the trial promo closed after our own error (network, server);
@@ -51,10 +57,13 @@ interface HostProps {
 
 // ─── Event channel ────────────────────────────────────────────────
 
-let emitFn: ((e: OrchestratorEvent) => void) | null = null;
+// Events sent before the provider mounts are kept and handed over when it
+// does: the Launcher's 'launcher:mounted' arrives first in the commit that
+// mounts both after Welcome (orchestratorEventChannel.mjs).
+const channel = createOrchestratorEventChannel<OrchestratorEvent>();
 
 export function emitOrchestratorEvent(e: OrchestratorEvent): void {
-  emitFn?.(e);
+  channel.emit(e);
 }
 
 export function setUserState(patch: Partial<UserState>): void {
@@ -73,14 +82,14 @@ export const OrchestratorProvider: React.FC<ProviderProps> = ({ children }) => {
   const [activeId, setActiveId] = useState<ToasterId | null>(null);
 
   useEffect(() => {
-    emitFn = orch.emit.bind(orch);
+    const detach = channel.attach(orch.emit.bind(orch));
     // Subscribe to state changes for the host
     const unsubscribe = orch.subscribe((state) => {
       setActiveId(state.activeToasterId);
     });
 
     return () => {
-      emitFn = null;
+      detach();
       unsubscribe();
     };
   }, [orch]);
@@ -127,6 +136,55 @@ export const OrchestratedToasterHost: React.FC<HostProps> = ({ onOpenSettings, o
     else recorder.outcome(reason ?? 'later');
     orch.markDismissed(id);
   };
+  /** The Plans card closed, however: the first-run guide starts here for a
+   *  brand-new user (src/lib/onboarding/firstRunGuide.mjs decides who). */
+  const closePlans = (reason?: CloseReason) => {
+    closeWith('plans')(reason);
+    if (forced) return;
+    const us = orch.getUserState();
+    dispatchGuide({
+      type: 'plans_closed',
+      facts: {
+        hasOwnAiKey: us.hasOwnAiKey,
+        hasNativelyKey: us.hasNativelyKey,
+        isPremium: us.isPremium,
+        launchCount: us.cardLedger?.launchCount ?? 1,
+      },
+    });
+  };
+  /**
+   * The purchase survey closed: one purchase_reason event for the tap, with
+   * the last checkout's product and surface, then the card outcome (an answer
+   * is acted, "Not now" a later, "Don't ask again" a never). A forced (dev)
+   * showing sends nothing, like the ledger.
+   */
+  const closePurchaseReason = (choice: PurchaseReasonChoice) => {
+    if (!forced) {
+      const props = purchaseReasonProps(
+        choice.outcome,
+        orch.getUserState().lastCheckout,
+        choice.outcome === 'answered' ? choice.answer : undefined,
+      );
+      window.electronAPI?.funnelTrack?.('purchase_reason', props)?.catch?.(() => {});
+    }
+    const outcome = PURCHASE_REASON_CARD_OUTCOME[choice.outcome];
+    closeWith('purchase_reason')(outcome === 'later' ? undefined : outcome);
+  };
+  /**
+   * "Where did you find us?": the tap is reported the moment it lands, before
+   * the card's close animation, so nothing that takes the card away in that
+   * half second (Trial ended) can lose it. One found_us event, then the card
+   * outcome (an answer is acted, "Not now" a later, "Don't ask again" a
+   * never; the recorder keeps the first). The card only asks while main sends
+   * funnel events (foundUsEligible), so the event is not awaited. A forced
+   * (dev) showing sends nothing and records nothing.
+   */
+  const chooseFoundUs = (choice: FoundUsChoice) => {
+    if (forced) return;
+    const props = foundUsProps(choice.outcome, choice.outcome === 'answered' ? choice.source : undefined);
+    window.electronAPI?.funnelTrack?.('found_us', props)?.catch?.(() => {});
+    recorder.outcome(FOUND_US_CARD_OUTCOME[choice.outcome]);
+  };
   const openSettings = (tab: string) => {
     if (onOpenSettings) onOpenSettings(tab);
     else window.electronAPI?.openSettingsTab?.(tab);
@@ -166,11 +224,21 @@ export const OrchestratedToasterHost: React.FC<HostProps> = ({ onOpenSettings, o
             // becomes true and the RAF drain loop re-raises this toaster on the
             // very next frame — making the X button appear to do nothing.
             orch.setUserState({ permsShown: true });
+            // Counted in main: after a close the card waits 7 days to come
+            // back at launch, and after the third it stops (permissionsCardPolicy.mjs).
+            // Granting everything clears it at the next launch check (App.tsx).
+            if (!forced) window.electronAPI?.permissionsCardRecord?.('dismissed')?.catch?.(() => {});
             if (!forced) window.electronAPI?.funnelTrack?.('onboarding_stage', { stage: 'permissions', action: 'completed' })?.catch?.(() => {});
             onDismiss('permissions')();
           }}
         />
       );
+
+    case 'plans':
+      return <PlansToaster isOpen={true} onDismiss={closePlans} onOpenPlans={() => openSettings('plans')} />;
+
+    case 'demo_video':
+      return <DemoVideoToaster isOpen={true} onDismiss={closeWith('demo_video')} />;
 
     case 'browser_extension':
       // No onSkip: a card's waits live in the card ledger, never in a skip.
@@ -187,35 +255,9 @@ export const OrchestratedToasterHost: React.FC<HostProps> = ({ onOpenSettings, o
       return null;
 
     case 'trial_promo':
-      // TrialPromoToaster needs additional props for start/manual setup,
-      // which it reads from window.electronAPI at runtime. The orchestrator
-      // hands it `isOpen` and onDismiss only.
-      return (
-        <TrialPromoToaster
-          isOpen={true}
-          hasNativelyKey={orch.getUserState().hasNativelyKey}
-          hasTrialToken={orch.getUserState().hasTrialToken}
-          onDismiss={closeWith('trial_promo')}
-          onStartTrial={async () => {
-            // Our own errors (network, server) are retried once; the server's
-            // answers are final (spec §6 row 8).
-            const kind = await startTrialWithRetry(() => window.electronAPI?.startTrial?.('trial_promo') ?? Promise.resolve(undefined));
-            if (kind === 'started') { orch.setUserState({ hasTrialToken: true, trialClaimed: true }); recorder.outcome('acted'); }
-            // Already used on this device: the promo retires and the card
-            // offers a key or the user's own keys instead.
-            if (kind === 'unavailable') { orch.setUserState({ trialClaimed: true }); recorder.outcome('never'); }
-            // The toaster reports the dismiss itself, once its close has
-            // played: dismissing here would unmount it mid-genie.
-            return kind;
-          }}
-          onGetKey={() => openSettings('plans')}
-          onManualSetup={() => {
-            // "I'll set up manually" is a decision: the trial promo retires.
-            recorder.outcome('acted');
-            openSettings('ai-providers');
-          }}
-        />
-      );
+      // No card any more: the trial starts by itself with a meeting
+      // (src/lib/trial/autoTrial.mjs). The id stays, for ledgers that hold it.
+      return null;
 
     case 'quiet_window':
       // Internal gate — never renders a visible component.
@@ -287,6 +329,12 @@ export const OrchestratedToasterHost: React.FC<HostProps> = ({ onOpenSettings, o
           onUpgrade={() => openSettings('plans')}
         />
       );
+
+    case 'purchase_reason':
+      return <PurchaseReasonToaster isOpen={true} onClose={closePurchaseReason} />;
+
+    case 'found_us':
+      return <FoundUsToaster isOpen={true} onChoice={chooseFoundUs} onClose={onDismiss('found_us')} />;
 
     case 'review_prompt':
       return (

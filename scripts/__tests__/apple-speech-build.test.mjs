@@ -86,17 +86,12 @@ test('generated local helper is gitignored', () => {
   assert.match(ignore, new RegExp('^/resources/apple-speech/' + buildScript.HELPER_NAME + '$', 'm'));
 });
 
-test('Apple Speech helper name is brand-free and matches the runtime lookup', () => {
-  // The helper is spawned as a child process, so its basename AND path appear in
-  // process enumeration — it must never carry the brand (that was the v2.9.1
-  // "natively-apple-speech" stealth leak). And the built name must equal what
-  // electron/audio/AppleSpeechSTT.ts looks up, or Apple Speech STT silently breaks
-  // at runtime (helper spawn ENOENT).
-  assert.doesNotMatch(
-    buildScript.HELPER_NAME,
-    /natively/i,
-    `HELPER_NAME "${buildScript.HELPER_NAME}" must not contain the brand`,
-  );
+test('Apple Speech helper name matches the runtime lookup', () => {
+  // Stealth is reverted: the helper carries the brand like the rest of the app
+  // (HELPER_NAME = disguise-name.cjs darwin value + "-asr" = "Natively-asr").
+  // The only invariant left is that the BUILT name equals what
+  // electron/audio/AppleSpeechSTT.ts looks up, or Apple Speech STT silently
+  // breaks at runtime (helper spawn ENOENT).
   const runtime = fs.readFileSync(path.join(repoRoot, 'electron', 'audio', 'AppleSpeechSTT.ts'), 'utf8');
   assert.ok(
     runtime.includes(`'${buildScript.HELPER_NAME}'`),
@@ -214,7 +209,7 @@ test('afterPack destination is private to one target app', () => {
   });
 });
 
-test('composite afterPack builds the helper before the existing signing hook', async () => {
+test('composite afterPack builds the helpers before the existing signing hook', async () => {
   const events = [];
   const context = { arch: 3 };
   await runAfterPack(context, {
@@ -222,12 +217,21 @@ test('composite afterPack builds the helper before the existing signing hook', a
       assert.equal(received, context);
       events.push('build');
     },
+    buildParakeetAne: async (received) => {
+      assert.equal(received, context);
+      events.push('parakeet-ane');
+    },
+    bundleVcRuntime: async () => { events.push('vc-runtime'); },
+    flipFuses: async (received) => {
+      assert.equal(received, context);
+      events.push('fuses');
+    },
     signApp: async (received) => {
       assert.equal(received, context);
       events.push('sign');
     },
   });
-  assert.deepEqual(events, ['build', 'sign']);
+  assert.deepEqual(events, ['build', 'parakeet-ane', 'vc-runtime', 'fuses', 'sign']);
 });
 
 test('a helper build failure stops signing and therefore stops packaging', async () => {

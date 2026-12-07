@@ -38,6 +38,33 @@ const KNOWN_OLLAMA_NATIVE_CTX: Array<[RegExp, number]> = [
   [/^deepseek-coder/i, 16_000],
 ];
 
+// The context window Natively asks Ollama for, per request (options.num_ctx),
+// and trims prompts to. Without num_ctx Ollama runs every model at its own
+// default, 4096 tokens on any machine with under 24 GiB of VRAM (docs.ollama.com
+// /context-length), while the app trimmed to 32k-128k: the ~6k-token system
+// prompt alone overflowed, and Ollama dropped the start of the prompt without
+// an error. Capped below the model's native window because the KV cache grows
+// with it (an 8B model needs ~2 GB at 16k), which a 16 GB laptop has to hold
+// next to the weights.
+const OLLAMA_NUM_CTX_CAP: Record<'local-large' | 'local-small', number> = {
+  'local-large': 16_384,
+  'local-small': 8_192,
+};
+
+/**
+ * The context window to request from Ollama for `modelId` and to trim the
+ * prompt to. `OLLAMA_NUM_CTX` (a positive integer) replaces the cap for users
+ * with the memory for more; it never exceeds the model's native window.
+ */
+export function ollamaRequestContext(modelId: string, env: NodeJS.ProcessEnv = process.env): number {
+  const caps = getModelCapabilities(modelId, true);
+  const override = Number(env.OLLAMA_NUM_CTX);
+  const cap = Number.isInteger(override) && override > 0
+    ? override
+    : OLLAMA_NUM_CTX_CAP[caps.tier === 'local-large' ? 'local-large' : 'local-small'];
+  return Math.min(caps.maxContextTokens, cap);
+}
+
 /**
  * Strip Natively's own routing prefix, and then the upstream segment a gateway
  * puts in front of the real model name.
@@ -74,7 +101,11 @@ const KNOWN_OLLAMA_NATIVE_CTX: Array<[RegExp, number]> = [
 // by their own catalogue — come back supportsImages:false.
 // AgentRouter is Fluxion's shape (bare vendor ids behind the prefix), so the
 // same single strip leaves `claude-opus-5` — the id the predicates know.
-const ROUTING_PREFIX_RE = /^(?:litellm|nvidia_nim|openrouter|fluxion|ninerouter|agentrouter)\//i;
+// OpenCode is Fluxion's shape too (`opencode/claude-sonnet-5-5`): one bare,
+// slash-free vendor id behind the prefix, so the single strip below already
+// leaves the id the predicates know. Its ids are the REAL vendors' own, which
+// is why it must be in this list at all.
+const ROUTING_PREFIX_RE = /^(?:litellm|nvidia_nim|openrouter|fluxion|ninerouter|agentrouter|opencode)\//i;
 export function stripProviderRoutingPrefix(id: string): string {
   if (!ROUTING_PREFIX_RE.test(id)) return id;
   const withoutProvider = id.replace(ROUTING_PREFIX_RE, '');
@@ -90,9 +121,7 @@ function isCloudIdentifier(id: string): boolean {
   const s = id.toLowerCase();
   if (s === 'natively' || s.startsWith('natively-')) return true;
   if (s.startsWith('gemini-') || s.startsWith('models/gemini')) return true;
-  if (s.startsWith('gpt-') || s.startsWith('o1-') || s.startsWith('o3-') || s.startsWith('o4-') || s.startsWith('chatgpt-')) return true;
-  // Bare `o1` / `o3`: OpenAI's own ids, which the `o1-` prefixes above miss.
-  if (/^o[1-9]$/.test(s)) return true;
+  if (isOpenAiModelId(s)) return true;
   if (s.startsWith('claude-')) return true;
   // DeepSeek cloud API (OpenAI-compatible). The local Ollama "deepseek-coder"
   // family is handled by the isOllama branch above.
@@ -134,6 +163,7 @@ function isLargeGroqModel(id: string): boolean {
 // silently re-armed the "Groq vision refused" bug).
 import { groqSupportsImages } from './groqModels';
 import { isDeepseekModelId } from './deepseekModels';
+import { isOpenAiModelId } from './openaiModels';
 import { isOllamaVisionModelByName, modelNameSuggestsVision } from './visionCapability';
 
 // Parse parameter size from an Ollama model id like "llama3.1:8b" or "qwen2.5-coder:14b".
@@ -176,6 +206,20 @@ const OPENAI_VISION_EXTRA_RE = /^(?:o[13](?:-pro)?|o4-mini(?:-high)?|gpt-4-turbo
 function deepseekFlashReadsImages(routedId: string, strippedLower: string): boolean {
   const direct = (routedId || '').toLowerCase() === strippedLower;
   return (direct || /^agentrouter\//i.test(routedId || '')) && /^deepseek-(?:v\d+-)?flash(?:$|-)/.test(strippedLower);
+}
+
+/** Results of the unknown-model fallback below: their window is the cloud
+ *  tier's guess, not a fact about the model. Tagged rather than flagged on the
+ *  object so ModelCapabilities keeps its shape for every other consumer. */
+const ASSUMED_WINDOW = new WeakSet<ModelCapabilities>();
+
+/**
+ * True when `caps` came from the unknown-model fallback (a custom endpoint, a
+ * gateway model no table lists), so its maxContextTokens is assumed. Only the
+ * object getModelCapabilities returned carries the tag; a copy does not.
+ */
+export function hasAssumedContextWindow(caps: ModelCapabilities): boolean {
+  return ASSUMED_WINDOW.has(caps);
 }
 
 export function getModelCapabilities(modelId: string, isOllama: boolean): ModelCapabilities {
@@ -291,7 +335,7 @@ export function getModelCapabilities(modelId: string, isOllama: boolean): ModelC
 
   // Unknown -> conservative cloud assumption (custom providers are usually large hosted).
   const b = TIER_BUDGETS['cloud'];
-  return {
+  const assumed: ModelCapabilities = {
     tier: 'cloud',
     maxContextTokens: b.max,
     promptBudgetTokens: b.system,
@@ -300,6 +344,8 @@ export function getModelCapabilities(modelId: string, isOllama: boolean): ModelC
     supportsImages: gatewayVisionHint,
     name: displayId || 'unknown',
   };
+  ASSUMED_WINDOW.add(assumed);
+  return assumed;
 }
 
 export function selectPromptTier(modelId: string, isOllama: boolean): PromptTier {

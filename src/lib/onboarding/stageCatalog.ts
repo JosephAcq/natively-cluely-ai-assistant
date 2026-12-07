@@ -5,7 +5,8 @@
  * Order matters: stages are evaluated front-to-back and the first eligible
  * wins (single-slot invariant), so the promotional stages' order IS their
  * priority. A stage that names a `card` also obeys the card ledger (strikes,
- * retirement, day one, the 72 h budget, one card of its class per launch);
+ * retirement, day one, the 72 h budget, onboarding cards 24 h apart), and
+ * every visible stage shares one full-window card per launch;
  * those rules live in the orchestrator and src/lib/cards/cardPolicy.mjs. The
  * predicates here only say whether a card is relevant to this user at all.
  *
@@ -16,6 +17,8 @@
 
 import type { Ctx, StageConfig, ToasterId, UserState, Triggers } from './orchestrator';
 import { entryOf } from '../cards/cardPolicy.mjs';
+import { purchaseReasonEligible } from '../cards/purchaseReason.mjs';
+import { foundUsEligible, earliestSchedulerTime } from '../cards/foundUs.mjs';
 
 /**
  * Engagement policy for the review prompt, mirrored from the review ledger
@@ -49,6 +52,22 @@ export function reviewEngagementMet(ctx: Ctx): boolean {
     || ctx.totalUsageMs >= REVIEW_PROMPT_MIN_USAGE_MS;
 }
 
+/**
+ * When the review card asks (the owner, 2026-12-06): right after a meeting
+ * ends, once the user has had a few real meetings. A rating given just after
+ * the product was used is about the product; one asked at launch is about the
+ * interruption. The engagement floor above still holds (it is the ledgers'
+ * shared rule, ReviewPromptPolicyParity), and five saved meetings clears it in
+ * practice.
+ */
+export const REVIEW_PROMPT_MIN_MEETINGS = 5;
+
+/** A meeting ended this launch and the user has had enough of them. */
+export function reviewAfterMeetingMet(ctx: Ctx): boolean {
+  return ctx.meetingEndedThisLaunch === true
+    && (ctx.userState?.savedMeetingCount ?? 0) >= REVIEW_PROMPT_MIN_MEETINGS;
+}
+
 /** Support asks only engaged users: 10 AI questions or 10 launches. */
 export const SUPPORT_MIN_TURNS = 10;
 export const SUPPORT_MIN_LAUNCHES = 10;
@@ -66,13 +85,15 @@ const home = (ms: number): Triggers => ({
 const hasNoKeys = (s: UserState) => !s.hasNativelyKey && !s.hasOwnAiKey;
 
 /** No promotional card during a free trial, none for Max/Ultra subscribers. */
-const promoAudience = (s: UserState) => !s.hasTrialToken && s.planTier !== 'max' && s.planTier !== 'ultra';
+const promoAudience = (s: UserState) => !s.hasTrialToken && s.planTier !== 'max' && s.planTier !== 'ultra' && s.planTier !== 'unlimited';
 
 export const STAGE_ORDER: ToasterId[] = [
   'permissions',
-  'trial_promo',
+  'plans',
+  'demo_video',
   'natively_api_new',
   'browser_extension',
+  'found_us',
   'profile_intelligence',
   'modes_manager',
   'max_ultra',
@@ -81,12 +102,15 @@ export const STAGE_ORDER: ToasterId[] = [
   'jd_ad',
   'review_prompt',
   'support',
+  'purchase_reason',
 ];
 
 export const STAGES: StageConfig[] = [
   // ── Essential ─────────────────────────────────────────────────
   // Permissions — first launch, then only when a required permission needs
-  // attention (src/lib/permissionAttentionPolicy.mjs).
+  // attention (src/lib/permissionAttentionPolicy.mjs) and the user has not put
+  // it off (src/lib/permissionsCardPolicy.mjs, applied where App.tsx pushes
+  // permissionsNeedAttention).
   {
     id: 'permissions',
     order: 1,
@@ -97,25 +121,50 @@ export const STAGES: StageConfig[] = [
       (s.permsShown && !s.permissionsNeedAttention),
     reEligibility: (s) => s.permissionsNeedAttention,
     reopensWhenReEligible: true,
+    // A meeting that could not start for a missing permission: this card is
+    // the way out, even after this launch's one card.
+    bypassesLaunchCap: (s) => s.permissionsRecoveryRequested,
   },
 
   // ── Onboarding (day 1 allowed, one per launch) ────────────────
-  // Free-trial promo: for someone with no way to get an answer yet.
+  // Natively Plans: the first card after getting started (welcome → tour →
+  // permissions), for anyone not on a plan, a trial or a Natively key. Same
+  // 6 s deadline as the cards after it, so `order` decides between them.
   {
-    id: 'trial_promo',
+    id: 'plans',
     order: 2,
-    card: 'trial_promo',
+    card: 'plans',
     triggers: home(6_000),
     requiresStages: ['permissions'],
-    customPredicate: ({ userState: s }) =>
-      hasNoKeys(s) && !s.isPremium && !s.trialClaimed && !s.hasTrialToken,
+    customPredicate: ({ userState: s }) => promoAudience(s) && !s.isPremium && !s.hasNativelyKey,
   },
 
-  // Natively API "Skip the setup": the same need, once the trial is not an
-  // option (used, or its promo retired), so the two are never both offered.
+  // The full setup & demo film, for everyone, right after Plans: watching
+  // the setup is the most useful thing a new install can do after choosing
+  // how to pay. Help, not a sale, so no promo audience: trial users and
+  // subscribers see it too. Opening the film from the Welcome screen or
+  // Setup & Help retires it (src/lib/demoVideo.ts), as does watching it here.
+  {
+    id: 'demo_video',
+    order: 3,
+    card: 'demo_video',
+    triggers: home(6_000),
+    requiresStages: ['permissions'],
+    customPredicate: () => true,
+  },
+
+  // There is no free-trial card: the trial starts by itself when a meeting
+  // starts with no AI (src/lib/trial/autoTrial.mjs), and the overlay says so.
+  // The card reached about one new install in twelve; half of them started
+  // their first meeting with nothing set up.
+  //
+  // Natively API "Skip the setup": for someone with no way to get an answer
+  // once the trial is not an option. `trialClaimed` is set by every way a trial
+  // can end up used; the ledger test keeps installs that turned the old trial
+  // card down for good, before it was removed.
   {
     id: 'natively_api_new',
-    order: 3,
+    order: 4,
     card: 'natively_api_new',
     triggers: home(6_000),
     requiresStages: ['permissions'],
@@ -124,20 +173,43 @@ export const STAGES: StageConfig[] = [
       && (s.trialClaimed || (!!s.cardLedger && entryOf(s.cardLedger, 'trial_promo').retired)),
   },
 
-  // Browser extension: until it is connected (read live).
+  // Browser extension: until it is connected (read live). It waits as long as
+  // the API offer above: an earlier deadline would show it first and spend the
+  // launch's one onboarding card before `order` could rank them.
   {
     id: 'browser_extension',
-    order: 4,
+    order: 5,
     card: 'browser_extension',
-    triggers: home(5_000),
+    triggers: home(6_000),
     requiresStages: ['permissions'],
     customPredicate: ({ userState: s }) => s.extensionSupported && !s.extensionConnected,
+  },
+
+  // "Where did you find us?" (2026-12-06): one tap, in an install's first 7
+  // days, only while Usage statistics can send the answer
+  // (src/lib/cards/foundUs.mjs). After every onboarding card, so on a later
+  // launch it never takes their slot. On the Welcome launch it may pass the
+  // card limit right after Plans, and only then (Welcome → permissions →
+  // Plans → this): the first launch is when the answer is freshest. Someone
+  // who got another card instead of Plans is asked on a later launch. A survey card,
+  // so it neither waits for nor spends the onboarding gap or promo budget.
+  {
+    id: 'found_us',
+    order: 5.5,
+    card: 'found_us',
+    triggers: home(6_000),
+    requiresStages: ['permissions'],
+    customPredicate: (ctx) =>
+      foundUsEligible({ ...ctx.userState, meetingActive: ctx.meetingActive }, ctx.now, earliestSchedulerTime(ctx)),
+    bypassesLaunchCap: (_s, ctx) =>
+      ctx.welcomeLaunch === true && ctx.launchShown?.length === 2
+      && ctx.launchShown[0] === 'permissions' && ctx.launchShown[1] === 'plans',
   },
 
   // ── Gate-only markers (no UI; kept for their persisted completion) ──
   {
     id: 'profile_intelligence',
-    order: 5,
+    order: 6,
     onceEver: true,
     isGateOnly: true, // UI is the Launcher's header icon popover, not this stage
     triggers: home(4_000),
@@ -149,7 +221,7 @@ export const STAGES: StageConfig[] = [
   },
   {
     id: 'modes_manager',
-    order: 6,
+    order: 7,
     onceEver: true,
     isGateOnly: true, // UI is the Launcher's header icon popover, not this stage
     triggers: home(4_000),
@@ -196,8 +268,14 @@ export const STAGES: StageConfig[] = [
     card: 'review_prompt',
     triggers: home(10_000),
     // Engagement is a predicate, not `triggers`: the orchestrator ANDs triggers
-    // and the policy is "sessions OR usage" (see reviewEngagementMet).
-    customPredicate: (ctx) => promoAudience(ctx.userState) && reviewEngagementMet(ctx),
+    // and the policy is "sessions OR usage" (see reviewEngagementMet). On top
+    // of it the card waits for a meeting to end, after five saved meetings.
+    customPredicate: (ctx) =>
+      promoAudience(ctx.userState) && reviewEngagementMet(ctx) && reviewAfterMeetingMet(ctx),
+    // Most launches have already shown their one card by the time a meeting
+    // ends, so the after-meeting moment may pass this launch's card limit. The
+    // ledger (strikes, retirement, day one, the 72 h promo budget) still holds.
+    bypassesLaunchCap: (_s, ctx) => ctx.meetingEndedThisLaunch === true,
   },
   {
     id: 'support',
@@ -207,6 +285,19 @@ export const STAGES: StageConfig[] = [
     customPredicate: (ctx) =>
       promoAudience(ctx.userState) && !ctx.userState.isPremium
       && (ctx.turnCount >= SUPPORT_MIN_TURNS || launchesOf(ctx) >= SUPPORT_MIN_LAUNCHES),
+  },
+
+  // ── Survey (its own spacing: 14 days apart, 3 times at most; no promo budget) ──
+  // "What's stopping you?": 2 hours after a checkout this install opened
+  // without a paid plan, while it still has none (src/lib/cards/purchaseReason.mjs).
+  // After the promos, so a promo that is due goes first; it does not spend or
+  // wait for their budget. The meeting is on the context, not the user state.
+  {
+    id: 'purchase_reason',
+    order: 16,
+    card: 'purchase_reason',
+    triggers: home(10_000),
+    customPredicate: (ctx) => purchaseReasonEligible({ ...ctx.userState, meetingActive: ctx.meetingActive }, Date.now()),
   },
 ];
 

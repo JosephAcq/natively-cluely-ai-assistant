@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { STAGES } from '../stageCatalog.ts';
+import { STAGES, STAGE_ORDER } from '../stageCatalog.ts';
 import { DEFAULT_USER_STATE } from '../orchestrator.ts';
 import { emptyLedger, applyOutcome } from '../../cards/cardPolicy.mjs';
 
@@ -31,23 +31,26 @@ test('catalog order and card links', () => {
     [...STAGES].sort((a, b) => a.order - b.order).map((s) => [s.id, s.order, s.card ?? null]),
     [
       ['permissions', 1, null],
-      ['trial_promo', 2, 'trial_promo'],
-      ['natively_api_new', 3, 'natively_api_new'],
-      ['browser_extension', 4, 'browser_extension'],
-      ['profile_intelligence', 5, null],
-      ['modes_manager', 6, null],
+      ['plans', 2, 'plans'],
+      ['demo_video', 3, 'demo_video'],
+      ['natively_api_new', 4, 'natively_api_new'],
+      ['browser_extension', 5, 'browser_extension'],
+      ['found_us', 5.5, 'found_us'],
+      ['profile_intelligence', 6, null],
+      ['modes_manager', 7, null],
       ['max_ultra', 10, 'max_ultra'],
       ['natively_api_existing', 11, 'natively_api_existing'],
       ['profile_ad', 12, 'profile_ad'],
       ['jd_ad', 13, 'jd_ad'],
       ['review_prompt', 14, 'review_prompt'],
       ['support', 15, 'support'],
+      ['purchase_reason', 16, 'purchase_reason'],
     ],
   );
 });
 
 test('onboarding cards wait for permissions; promos wait for nothing', () => {
-  for (const id of ['trial_promo', 'natively_api_new', 'browser_extension']) {
+  for (const id of ['plans', 'demo_video', 'natively_api_new', 'browser_extension']) {
     assert.deepEqual(byId[id].requiresStages, ['permissions'], id);
   }
   for (const id of ['max_ultra', 'natively_api_existing', 'profile_ad', 'jd_ad', 'review_prompt', 'support']) {
@@ -71,20 +74,45 @@ const table = (id, rows) => {
   }
 };
 
-table('trial_promo', [
-  ['no keys, nothing claimed', {}, {}, true],
+table('plans', [
+  ['free, no keys', {}, {}, true],
+  ['free, own AI key', { hasOwnAiKey: true }, {}, true],
+  ['free, trial used', { trialClaimed: true }, {}, true],
   ['has a Natively key', { hasNativelyKey: true }, {}, false],
-  ['has an own AI key', { hasOwnAiKey: true }, {}, false],
   ['paying', { isPremium: true }, {}, false],
-  ['trial already claimed', { trialClaimed: true }, {}, false],
   ['trial running', { hasTrialToken: true }, {}, false],
+  ['Max subscriber', { planTier: 'max' }, {}, false],
+  ['Ultra subscriber', { planTier: 'ultra' }, {}, false],
+  ['no premium module (it is not an ad)', { adsAvailable: false }, {}, true],
 ]);
+
+// The demo film is help, not a sale: everyone, whatever their plan or keys.
+// The ledger alone ends it (watched here or from Welcome / Setup & Help).
+table('demo_video', [
+  ['free, no keys', {}, {}, true],
+  ['trial running', { hasTrialToken: true }, {}, true],
+  ['own AI key', { hasOwnAiKey: true }, {}, true],
+  ['Natively key', { hasNativelyKey: true }, {}, true],
+  ['paying', { isPremium: true }, {}, true],
+  ['Ultra subscriber', { planTier: 'ultra' }, {}, true],
+  ['no premium module', { adsAvailable: false }, {}, true],
+]);
+
+// The free trial is not a card (2026-10-09): it starts by itself when a meeting
+// starts with no AI (src/lib/trial/autoTrial.mjs holds that rule and its
+// table). The card id stays in the ledger and the funnel catalogue, for
+// installs that already hold an entry for it.
+test('there is no trial card stage: the trial starts with a meeting', () => {
+  assert.equal(byId.trial_promo, undefined);
+  assert.ok(!STAGE_ORDER.includes('trial_promo'));
+});
 
 const trialRetired = applyOutcome(emptyLedger(NOW), 'trial_promo', 'never', NOW);
 table('natively_api_new', [
   ['no keys, trial used', { trialClaimed: true }, {}, true],
   ['no keys, trial promo retired', { cardLedger: trialRetired }, {}, true],
-  ['no keys, trial still on offer', {}, {}, false],
+  // Never had a trial: their first meeting starts one, so no API offer yet.
+  ['no keys, trial still ahead of them', {}, {}, false],
   ['own AI key', { trialClaimed: true, hasOwnAiKey: true }, {}, false],
   ['Natively key', { trialClaimed: true, hasNativelyKey: true }, {}, false],
   ['paying', { trialClaimed: true, isPremium: true }, {}, false],
@@ -128,12 +156,18 @@ table('jd_ad', [
 ]);
 
 const launches = (n) => ({ ...emptyLedger(NOW), launchCount: n });
+// After a meeting ends, with five meetings saved (2026-12-06), on top of the
+// ledgers' engagement floor.
+const met = (user) => ({ savedMeetingCount: 5, ...user });
+const ended = (counters = {}) => ({ meetingEndedThisLaunch: true, ...counters });
 table('review_prompt', [
-  ['3 launches', { cardLedger: launches(3) }, {}, true],
-  ['2 launches, 30 min of use', { cardLedger: launches(2) }, { totalUsageMs: 30 * 60_000 }, true],
-  ['2 launches, 29 min of use', { cardLedger: launches(2) }, { totalUsageMs: 29 * 60_000 }, false],
-  ['during a trial', { cardLedger: launches(9), hasTrialToken: true }, {}, false],
-  ['Ultra subscriber', { cardLedger: launches(9), planTier: 'ultra' }, {}, false],
+  ['3 launches, after a meeting', met({ cardLedger: launches(3) }), ended(), true],
+  ['2 launches, 30 min of use, after a meeting', met({ cardLedger: launches(2) }), ended({ totalUsageMs: 30 * 60_000 }), true],
+  ['2 launches, 29 min of use', met({ cardLedger: launches(2) }), ended({ totalUsageMs: 29 * 60_000 }), false],
+  ['at launch, no meeting ended yet', met({ cardLedger: launches(9) }), {}, false],
+  ['four meetings saved', { cardLedger: launches(9), savedMeetingCount: 4 }, ended(), false],
+  ['during a trial', met({ cardLedger: launches(9), hasTrialToken: true }), ended(), false],
+  ['Ultra subscriber', met({ cardLedger: launches(9), planTier: 'ultra' }), ended(), false],
 ]);
 
 table('support', [
@@ -151,7 +185,6 @@ test('ad cards need the premium module; without it they never schedule', () => {
   assert.equal(eligible('jd_ad', { ...noPremium, hasProfile: true }), false);
   assert.equal(eligible('max_ultra', { ...noPremium, planTier: 'pro', nativelyQuotaPct: 95 }), false);
   // Cards that live in this repo are unaffected.
-  assert.equal(eligible('trial_promo', noPremium), true);
   assert.equal(eligible('browser_extension', noPremium), true);
 });
 

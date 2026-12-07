@@ -1,7 +1,8 @@
 export type CardId =
-  | 'browser_extension' | 'trial_promo' | 'natively_api_new'
-  | 'max_ultra' | 'natively_api_existing' | 'profile_ad' | 'jd_ad' | 'review_prompt' | 'support';
-export type CardClass = 'onboarding' | 'promo';
+  | 'plans' | 'browser_extension' | 'trial_promo' | 'natively_api_new' | 'demo_video'
+  | 'max_ultra' | 'natively_api_existing' | 'profile_ad' | 'jd_ad' | 'review_prompt' | 'support'
+  | 'purchase_reason' | 'found_us';
+export type CardClass = 'onboarding' | 'promo' | 'survey';
 export type Outcome = 'shown' | 'acted' | 'later' | 'never' | 'interrupted';
 
 export interface CardConfig {
@@ -9,6 +10,10 @@ export interface CardConfig {
   priority: number | null;
   followUpAfterActedMs?: number;
   actedRetiresUntilCycleEnd?: boolean;
+  /** Survey cards: the wait after each showing (ms). */
+  gapMs?: number;
+  /** Survey cards: the showing that retires it. */
+  maxShows?: number;
 }
 
 export interface Entry {
@@ -16,7 +21,7 @@ export interface Entry {
   strikes: number;
   nextEligibleAt: number | null;
   retired: boolean;
-  retiredReason: 'acted' | 'never' | 'strikes' | 'migrated' | null;
+  retiredReason: 'acted' | 'never' | 'strikes' | 'shows' | 'migrated' | null;
   retiredUntil: number | null;
   lastShownAt: number | null;
   followUpPending: boolean;
@@ -51,6 +56,7 @@ export const STRIKE_GAPS_MS: readonly number[];
 export const MAX_STRIKES: number;
 export const PROMO_BUDGET_MS: number;
 export const DAY_ONE_MS: number;
+export const ONBOARDING_GAP_MS: number;
 
 export function emptyLedger(now: number): Ledger;
 export function entryOf(ledger: Ledger, id: CardId | string): Entry;
@@ -58,6 +64,7 @@ export function applyOutcome(ledger: Ledger, id: CardId | string, outcome: Outco
 export function reopenCard(ledger: Ledger, id: CardId | string): Ledger;
 export function isCardAvailable(ledger: Ledger, id: CardId | string, now: number): boolean;
 export function promoBudgetOpen(ledger: Ledger, now: number): boolean;
+export function lastOnboardingShownAt(ledger: Ledger): number | null;
 export function dayOneOver(ledger: Ledger, now: number): boolean;
 export function msUntilCardAllowed(ledger: Ledger, id: CardId | string, now: number): number | null;
 export function pickPromotional(candidateIds: readonly (CardId | string)[], ledger: Ledger, now: number): CardId | null;

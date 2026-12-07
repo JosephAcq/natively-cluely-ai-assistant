@@ -58,6 +58,9 @@ const realClearTimeout = globalThis.clearTimeout;
 
 function installPolyfills() {
   const store = new Map();
+  // Each orchestrator built here is a new launch: no sessionStorage (Node has
+  // one per process), so this launch's card record starts empty (launchSession.mjs).
+  globalThis.sessionStorage = undefined;
   globalThis.localStorage = {
     getItem: (k) => (store.has(k) ? store.get(k) : null),
     setItem: (k, v) => store.set(k, String(v)),
@@ -333,30 +336,31 @@ test('a broken permission pushed before start() still brings the card back', () 
 });
 
 // The un-skip is for the permissions card only. trial_promo also declares a
-// reEligibility rule; a skipped trial promo must not be re-armed just because
-// a key or trial flag flips mid-session. Under the toaster policy a card's
+// reEligibility rule; a skipped card must not be re-armed just because the
+// state it depends on flips mid-session. Under the toaster policy a card's
 // skip no longer persists (the card ledger owns its waits), so the guarantee
-// is "not again this launch".
-test('a skipped trial promo is not re-armed this launch when its reEligibility flips', async () => {
+// is "not again this launch". (Written against the trial promo, which is no
+// longer a card; the extension card has the same shape: one live flag.)
+test('a skipped card is not re-armed this launch when its eligibility flips', async () => {
   const { emptyLedger } = await loadModule(join(__dirname, '..', '..', 'cards', 'cardPolicy.mjs'));
   localStorage.clear();
   timerQueue = [];
   mockNow = 0;
-  const trial = { ...STAGES.find((s) => s.id === 'trial_promo'), requiresStages: undefined };
+  const card = { ...STAGES.find((s) => s.id === 'browser_extension'), requiresStages: undefined };
   const orch = new OnboardingOrchestrator();
-  orch.start([trial]);
+  orch.start([card]);
   orch.emit({ type: 'launcher:mounted' });
   orch.emit({ type: 'foreground:change', isForeground: true });
-  orch.setUserState({ cardLedger: emptyLedger(Date.now()) });
+  orch.setUserState({ cardLedger: emptyLedger(Date.now()), extensionSupported: true, extensionConnected: false });
   mockNow += 10_000;
   for (let i = 0; i < 5; i++) flushOneFrame();
-  assert.equal(orch.getSnapshot().activeToasterId, 'trial_promo', 'precondition: the promo shows');
-  orch.markSkipped('trial_promo');
-  orch.setUserState({ hasNativelyKey: true });
-  orch.setUserState({ hasNativelyKey: false });
+  assert.equal(orch.getSnapshot().activeToasterId, 'browser_extension', 'precondition: the card shows');
+  orch.markSkipped('browser_extension');
+  orch.setUserState({ extensionConnected: true });
+  orch.setUserState({ extensionConnected: false });
   mockNow += 120_000;
   for (let i = 0; i < 5; i++) flushOneFrame();
-  assert.equal(orch.getSnapshot().activeToasterId, null, 'trial_promo must not come back this launch');
+  assert.equal(orch.getSnapshot().activeToasterId, null, 'the card must not come back this launch');
 });
 
 // A persisted queue from an older build must follow the current catalog:
@@ -396,21 +400,25 @@ test('dismissing permissions does NOT wedge other toaster stages', () => {
       extensionSupported: true,
       extensionConnected: false,
       isV2_8_OrNewer: true,
+      // One full-window card per launch; only the Welcome launch lets a
+      // second follow the permissions card (launchSession.mjs).
+      welcomeThisLaunch: true,
       // browser_extension is a card stage: it needs the card ledger loaded.
       cardLedger: { version: 1, firstLaunchAt: Date.now() - 2 * 86_400_000, launchCount: 1, lastPromoShownAt: null, imported: {}, cards: {} },
     },
   });
-  // > browser_extension requiresHomepageDuration (5 s) AND the 60 s spacing
+  // > plans requiresHomepageDuration (6 s) AND the 60 s spacing
   // after the previous card closed (toaster policy §3.2, CARD_SPACING_MS).
   mockNow += 61_000;
   flushOneFrame();
   flushOneFrame();
 
-  // The next onboarding card for a user with no keys is the free-trial promo
-  // (toaster policy §3.3: permissions → trial promo → extension).
+  // The next onboarding card for a user not on a plan is Natively Plans, the
+  // first card after getting started (permissions → plans → API offer →
+  // extension).
   assert.equal(
     orch.getSnapshot().activeToasterId,
-    'trial_promo',
+    'plans',
     'the next stage must still be reachable — the session guard is per-stage, not global',
   );
 });

@@ -7,6 +7,8 @@ import { v4 as uuidv4 } from "uuid"
 import util from "util"
 import sharp, { type OverlayOptions } from "sharp"
 import { exec as execShell } from "child_process"
+import { FORMULA_IMAGE_PREFIX } from "./services/formulaScreenshotHandoff"
+import { isDeletableScreenshotPath } from "./utils/screenshotPathPolicy"
 
 // Module-level: promisified shell exec created once per process lifetime.
 // Uses the shell-capable exec variant (not execFile) because Linux screenshot
@@ -441,10 +443,53 @@ async function stitchImages(captures: DisplayCapture[], selection: Electron.Rect
   return stitched;
 }
 
+/**
+ * One meeting app window, as a picture: for "Snapshot shared screens"
+ * (services/meeting/ScreenShareContext.ts), which reads another person's
+ * shared screen out of the Zoom / Teams window it is shown in. A window
+ * source rather than the whole display: the window is captured even when
+ * something covers it, and Natively's own overlay is never in it.
+ *
+ * Same permission gate as every other screenshot (assertScreenRecordingPermission:
+ * macOS Screen Recording must already be granted; it is never asked for from
+ * here, so this never opens a system prompt). Windows needs no permission.
+ * Returns null when no window with one of these titles is on screen.
+ */
+export async function captureWindowThumbnail(titles: string[], maxEdge: number = 1600): Promise<Electron.NativeImage | null> {
+  const wanted = new Set(titles.map((t) => t.trim()).filter(Boolean));
+  if (wanted.size === 0) return null;
+  assertScreenRecordingPermission();
+  const edge = Math.max(320, Math.min(2400, Math.round(maxEdge)));
+  const sources = await desktopCapturer.getSources({
+    types: ['window'],
+    thumbnailSize: { width: edge, height: edge },
+    fetchWindowIcons: false,
+  });
+  let best: Electron.NativeImage | null = null;
+  let bestArea = 0;
+  for (const source of sources) {
+    if (!wanted.has(source.name.trim()) || source.thumbnail.isEmpty()) continue;
+    const { width, height } = source.thumbnail.getSize();
+    if (width * height > bestArea) {
+      best = source.thumbnail;
+      bestArea = width * height;
+    }
+  }
+  return best;
+}
+
 export class ScreenshotHelper {
   private screenshotQueue: string[] = []
   private extraScreenshotQueue: string[] = []
   private readonly MAX_SCREENSHOTS = 5
+  // The extension's formula images (#645), one list per capture, kept apart
+  // from the queues so they never push out the user's own screenshots.
+  private formulaImageCaptures: string[][] = []
+  // The first and last formula number each of those shows.
+  private formulaImageRanges = new Map<string, [number, number]>()
+  // The newest capture's, and the one before it in case an answer is still
+  // reading those.
+  private readonly MAX_FORMULA_IMAGE_CAPTURES = 2
 
   private readonly screenshotDir: string
   private readonly extraScreenshotDir: string
@@ -813,6 +858,40 @@ export class ScreenshotHelper {
     return imagePath
   }
 
+  /**
+   * Save one page capture's formula images (#645). They join neither queue, so
+   * they never push out a screenshot; the captures before the last two are
+   * deleted.
+   */
+  public async addFormulaImages(
+    images: Array<{ data: Buffer; ext: 'jpg' | 'png' | 'webp'; formulas?: [number, number] }>,
+  ): Promise<string[]> {
+    const dir = this.view === 'queue' ? this.screenshotDir : this.extraScreenshotDir
+    const paths: string[] = []
+    try {
+      for (const image of images) {
+        const imagePath = path.join(dir, `${FORMULA_IMAGE_PREFIX}${uuidv4()}.${image.ext}`)
+        await fs.promises.writeFile(imagePath, image.data)
+        paths.push(imagePath)
+        if (image.formulas) this.formulaImageRanges.set(imagePath, image.formulas)
+      }
+    } catch (error) {
+      paths.forEach((p) => this.formulaImageRanges.delete(p))
+      await Promise.all(paths.map((p) => fs.promises.unlink(p).catch(() => {})))
+      throw error
+    }
+    this.formulaImageCaptures.push(paths)
+    const removed = this.formulaImageCaptures.splice(0, Math.max(0, this.formulaImageCaptures.length - this.MAX_FORMULA_IMAGE_CAPTURES)).flat()
+    removed.forEach((p) => this.formulaImageRanges.delete(p))
+    await Promise.all(removed.map((p) => fs.promises.unlink(p).catch(() => {})))
+    return paths
+  }
+
+  /** The first and last formula number a formula image shows, if known. */
+  public formulaRangeOf(imagePath: string): [number, number] | undefined {
+    return this.formulaImageRanges.get(imagePath)
+  }
+
   public getView(): "queue" | "solutions" {
     return this.view
   }
@@ -852,6 +931,12 @@ export class ScreenshotHelper {
       })
     })
     this.extraScreenshotQueue = []
+
+    this.formulaImageCaptures.flat().forEach((imagePath) => {
+      fs.unlink(imagePath, () => {})
+    })
+    this.formulaImageCaptures = []
+    this.formulaImageRanges.clear()
   }
 
   /**
@@ -914,11 +999,22 @@ export class ScreenshotHelper {
     throw new Error(`Failed to read screenshot after ${maxRetries} retries (${maxRetries * delay}ms): ${filepath}`)
   }
 
+  /** The folders this helper writes screenshots to; nothing else may be deleted. */
+  public getScreenshotDirectories(): string[] {
+    return [this.screenshotDir, this.extraScreenshotDir]
+  }
+
   public async deleteScreenshot(
     path: string
   ): Promise<{ success: boolean; error?: string }> {
+    if (!isDeletableScreenshotPath(path, this.getScreenshotDirectories(), process.platform)) {
+      console.warn('[ScreenshotHelper] deleteScreenshot: path is not a screenshot, refused')
+      return { success: false, error: 'Path not allowed' }
+    }
     try {
       await fs.promises.unlink(path)
+      this.formulaImageCaptures = this.formulaImageCaptures.map((paths) => paths.filter((p) => p !== path))
+      this.formulaImageRanges.delete(path)
       if (this.view === "queue") {
         this.screenshotQueue = this.screenshotQueue.filter(
           (filePath) => filePath !== path

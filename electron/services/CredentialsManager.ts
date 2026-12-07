@@ -14,6 +14,7 @@ import { deriveFallbackKey, encryptCredentialBlob, decryptCredentialBlob } from 
 // used to live here is exactly how the two answers drifted apart.
 import { customProviderSupportsVision, customProviderIsLocal } from '../llm/visionCapability';
 import { readActiveCustomProvider } from '../llm/activeCustomProvider';
+import type { OpencodeGoAccess, OpencodeModelMeta } from '../llm/opencode/types';
 import { normalizeSttLanguageKey } from '../config/languages';
 import { resolveSttModel, type SttModelProvider } from '../audio/sttModelCatalog';
 
@@ -97,7 +98,7 @@ export interface CurlProvider {
  * and setter build the key by concatenation, so adding a name here without the
  * field would silently read and write `undefined`.
  */
-export type PreferredModelProvider = 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter';
+export type PreferredModelProvider = 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter' | 'opencode';
 
 export interface StoredCredentials {
     geminiApiKey?: string;
@@ -141,6 +142,23 @@ export interface StoredCredentials {
     /** Model for cheap internal calls (Auto Answer judge, query rewrite, classification). */
     fastModel?: string;
     nativelyApiKey?: string;
+    /**
+     * A PACK key held beside a monthly/yearly key in nativelyApiKey (2026-11-17).
+     * The server keeps packs and subscriptions on separate keys; the app holds
+     * both and uses this one FIRST: from when it is held until the pack's own
+     * time is over, or it runs out of something the plan still has
+     * (nativelyPackInUseUntil; services/packs/nativelyPackFallback.ts). Never
+     * set alone: a lone pack key lives in nativelyApiKey like any key.
+     */
+    nativelyPackApiKey?: string;
+    /** ISO time until which the pack key is the one in use: the pack's use-by date, or a shorter hold when the server did not name it. */
+    nativelyPackInUseUntil?: string;
+    /**
+     * The pack moved the AI / speech-to-text / Fast Response to Natively API
+     * for this key (fingerprint) and what they were before
+     * (services/packs/packNativelySwitch.ts, 2026-11-19).
+     */
+    nativelyPackSwitch?: NativelySwitchMemory;
     /**
      * Optional bearer token for a user-hosted OpenAI-compatible embedding
      * endpoint. Lives here rather than in settings.json because that file is
@@ -190,11 +208,55 @@ export interface StoredCredentials {
      * MODEL (llm/agentRouter.ts agentRouterProtocolFor), not per key.
      */
     agentrouterApiKey?: string;
+    /**
+     * OpenCode Console inference key. ONE key fronts FOUR wire protocols
+     * (Chat Completions, Responses, Anthropic Messages, Gemini generateContent)
+     * and each model is served by exactly one of them, so the key alone is not
+     * enough to dispatch: the per-model metadata below decides which adapter
+     * runs.
+     */
+    opencodeApiKey?: string;
+    /**
+     * Per-model routing metadata, as `/inference/v1/models` reported it.
+     *
+     * Keyed by OpenCode's OWN wire id (`claude-sonnet-5-5`), never the routed
+     * form (`opencode/claude-sonnet-5-5`): the adapters strip exactly one
+     * prefix and look up the result, and storing both forms is how the two
+     * would drift.
+     *
+     * Absent or empty means "no catalogue yet" — never "no models". The
+     * presets in llm/opencode/catalog.ts keep the provider usable until the
+     * first fetch lands.
+     */
+    opencodeModelMeta?: Record<string, OpencodeModelMeta>;
+    /**
+     * The subset of `opencodeModelMeta` whose catalogue entry carries an
+     * image/* input modality. Persisted because VisionProviderRegistry has to
+     * answer "can this model read an image?" synchronously, with no handle on
+     * LLMHelper's in-memory copy.
+     *
+     * ABSENT OR EMPTY MEANS UNKNOWN, never "none" — a cold cache must not read
+     * as "this provider has no vision models".
+     */
+    opencodeVisionModels?: string[];
+    /**
+     * Whether the saved OpenCode key has a Go subscription, as a real request
+     * showed it ('yes' | 'no'); absent = not learned yet. Neither catalogue can
+     * answer this, because the Go list is public. Cleared with a changed key.
+     */
+    opencodeGoAccess?: 'yes' | 'no';
+    /**
+     * The OpenCode model the user promoted to this provider's default, stored
+     * prefixed (`opencode/<model>`) for the reason the LiteLLM field gives: it
+     * must be the same id the picker, the allow-list and modelAvailable() all
+     * compare against.
+     */
+    opencodePreferredModel?: string;
     jinaApiKey?: string;
     /** Voyage AI key, used for EMBEDDINGS (Voyage is embeddings-only here). */
     voyageApiKey?: string;
     // STT Provider settings
-    sttProvider?: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech';
+    sttProvider?: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech';
     nvidiaNimSttModel?: string;
     /** Model per provider where the model is only a value on the app's own
         endpoint (sttModelCatalog.ts). Absent = the provider's default. */
@@ -212,6 +274,7 @@ export interface StoredCredentials {
     ibmWatsonApiKey?: string;
     ibmWatsonRegion?: string;
     sonioxApiKey?: string;
+    qwenAsrApiKey?: string;
     sttLanguage?: string;
     aiResponseLanguage?: string;
     // Tavily Search
@@ -313,6 +376,14 @@ export interface StoredCredentials {
     trialStartedAt?: string;   // ISO timestamp
     trialClaimed?: boolean;  // set true on first claim, never cleared — hides start card permanently
     /**
+     * Set once the trial is over by the server's word or by the trial clock
+     * (services/trialClock.ts). Pro then stays off for this trial even when the
+     * computer's clock is wound back below trialExpiresAt. Cleared by a new trial.
+     */
+    trialEndedAt?: string;
+    /** The furthest time the trial clock reached (epoch ms); it never runs backwards. */
+    trialClockMs?: number;
+    /**
      * Companion-extension pairing token. LOOPBACK-SCOPED — only the extension uses
      * it, over 127.0.0.1, and it never travels the wire off-box. Persisted
      * (encrypted via safeStorage) so the extension pairs ONCE and survives
@@ -358,6 +429,24 @@ export interface StoredCredentials {
         projectId: string;
     };
 }
+
+/**
+ * What the Natively switch remembers (services/packs/packNativelySwitch.ts
+ * PackSwitchMemory): the key it ran for, by fingerprint, and the settings it
+ * moved. Mirrored here so this file needs no import from there.
+ */
+type NativelySwitchMemory = {
+    keyId: string;
+    prev: {
+        defaultModel?: string;
+        sttProvider?: string;
+        fastMode?: boolean;
+        rerankerProvider?: string;
+        embedding?: { mode?: string; provider?: string; model?: string; dimensions?: number };
+    };
+    pack?: boolean;
+    ended?: boolean;
+};
 
 export class CredentialsManager {
     private static instance: CredentialsManager;
@@ -1039,7 +1128,7 @@ export class CredentialsManager {
         return this.credentials.customProviders || [];
     }
 
-    public getSttProvider(): 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech' {
+    public getSttProvider(): 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech' {
         const provider = this.credentials.sttProvider || 'none';
         // Self-heal: if provider is 'none' but a Natively key exists, the user is in a
         // broken state (key cleared then re-entered via a path that skipped auto-promote,
@@ -1122,6 +1211,10 @@ export class CredentialsManager {
 
     public getSonioxApiKey(): string | undefined {
         return this.credentials.sonioxApiKey;
+    }
+
+    public getQwenAsrApiKey(): string | undefined {
+        return this.credentials.qwenAsrApiKey;
     }
 
     public getTavilyApiKey(): string | undefined {
@@ -1326,8 +1419,74 @@ export class CredentialsManager {
         return true;
     }
 
-    public getNativelyApiKey(): string | undefined {
+    /**
+     * The Natively key IN USE: the saved key, or the pack key held beside it
+     * while it is in use: a live pack is used first (see nativelyPackFallback.ts).
+     * Every request, the voice pipeline, retrieval and the pack clock read this.
+     */
+    public getNativelyApiKey(now: number = Date.now()): string | undefined {
+        return this.isNativelyPackInUse(now) ? this.credentials.nativelyPackApiKey : this.credentials.nativelyApiKey;
+    }
+
+    /** The saved (main) Natively key, whatever is in use right now. */
+    public getMainNativelyApiKey(): string | undefined {
         return this.credentials.nativelyApiKey;
+    }
+
+    public getNativelyPackApiKey(): string | undefined {
+        return this.credentials.nativelyPackApiKey;
+    }
+
+    public getNativelyPackInUseUntil(): string | undefined {
+        return this.credentials.nativelyPackInUseUntil;
+    }
+
+    public isNativelyPackInUse(now: number = Date.now()): boolean {
+        const until = Date.parse(this.credentials.nativelyPackInUseUntil || '');
+        return !!this.credentials.nativelyPackApiKey && Number.isFinite(until) && until > now;
+    }
+
+    public getNativelyPackSwitch(): NativelySwitchMemory | undefined {
+        return this.credentials.nativelyPackSwitch;
+    }
+
+    /**
+     * The pack switch to or from Natively API (services/packs/packNativelySwitch.ts):
+     * the settings named and what to remember, in ONE save, so a refused or
+     * failed write never leaves the settings moved with nothing to put them back
+     * from. False: nothing was saved.
+     */
+    public applyNativelyPackSwitch(
+        change: { defaultModel?: string; sttProvider?: string },
+        memory: NativelySwitchMemory | null,
+    ): boolean {
+        if (this.refuseWriteWhileDegraded('natively pack switch')) return false;
+        const before = { ...this.credentials };
+        if (change.defaultModel !== undefined) this.credentials.defaultModel = change.defaultModel;
+        if (change.sttProvider !== undefined) this.credentials.sttProvider = change.sttProvider as StoredCredentials['sttProvider'];
+        this.credentials.nativelyPackSwitch = memory ?? undefined;
+        if (this.saveCredentials()) return true;
+        this.credentials = before;
+        return false;
+    }
+
+    /** Hold (or drop, with null) a pack key beside the saved key. Dropping or replacing it ends its use. */
+    public setNativelyPackApiKey(key: string | null): boolean {
+        if (this.refuseWriteWhileDegraded('set natively pack key')) return false;
+        const trimmed = (key || '').trim();
+        // Another key never inherits the old one's in-use time.
+        if ((trimmed || undefined) !== this.credentials.nativelyPackApiKey) this.credentials.nativelyPackInUseUntil = undefined;
+        this.credentials.nativelyPackApiKey = trimmed || undefined;
+        this.saveCredentials();
+        return true;
+    }
+
+    /** Use the pack key until `iso` (the pack's use-by date, or a hold), or stop using it with null. */
+    public setNativelyPackInUseUntil(iso: string | null): boolean {
+        if (this.refuseWriteWhileDegraded('set natively pack in use')) return false;
+        this.credentials.nativelyPackInUseUntil = iso && this.credentials.nativelyPackApiKey ? iso : undefined;
+        this.saveCredentials();
+        return true;
     }
 
     public getDisabledProviders(): string[] {
@@ -1408,6 +1567,82 @@ export class CredentialsManager {
         console.log(`[CredentialsManager] 9Router model cache updated (${models.length} model(s))`);
     }
 
+    // ── OpenCode ──────────────────────────────────────────────────────────
+
+    public getOpencodeApiKey(): string | undefined {
+        return this.credentials.opencodeApiKey;
+    }
+
+    /**
+     * Persist the OpenCode key.
+     *
+     * A CHANGED key clears the catalogue with it: metadata fetched with one
+     * workspace's key names models another workspace may not serve, so keeping
+     * it would offer ids that only 404. A same-key re-save keeps the catalogue
+     * (the common case is a user pasting the key again after a restart).
+     * Returns the real write result, per the convention on the STT key setters,
+     * so Settings can report a refused write instead of a false "Saved".
+     */
+    public setOpencodeApiKey(key: string): boolean {
+        if (this.refuseWriteWhileDegraded('set opencode api key')) return false;
+        const trimmed = (key || '').trim();
+        const previous = (this.credentials.opencodeApiKey || '').trim();
+        this.credentials.opencodeApiKey = trimmed || undefined;
+        if (!trimmed || trimmed !== previous) {
+            this.credentials.opencodeModelMeta = undefined;
+            this.credentials.opencodeVisionModels = undefined;
+            this.credentials.opencodeGoAccess = undefined;
+            // A default naming a model on the old workspace is worse than none.
+            this.credentials.opencodePreferredModel = undefined;
+        }
+        const persisted = this.saveCredentials();
+        console.log(
+            trimmed
+                ? `[CredentialsManager] OpenCode API key updated (persisted=${persisted})`
+                : `[CredentialsManager] OpenCode API key cleared (persisted=${persisted})`,
+        );
+        return persisted;
+    }
+
+    public getOpencodeModelMeta(): Record<string, OpencodeModelMeta> {
+        return this.credentials.opencodeModelMeta || {};
+    }
+
+    public setOpencodeModelMeta(meta: Record<string, OpencodeModelMeta>): boolean {
+        if (this.refuseWriteWhileDegraded('set opencode model meta')) return false;
+        this.credentials.opencodeModelMeta = meta;
+        return this.saveCredentials();
+    }
+
+    public getOpencodeGoAccess(): OpencodeGoAccess {
+        const v = this.credentials.opencodeGoAccess;
+        return v === 'yes' || v === 'no' ? v : 'unknown';
+    }
+
+    /**
+     * Store the usage endpoint's answer for `forKey`. Dropped when it is about
+     * another key: a read that outlived a key change must not hand the old
+     * key's Go status to the new one.
+     */
+    public setOpencodeGoAccess(access: OpencodeGoAccess, forKey: string): boolean {
+        if ((forKey || '').trim() !== (this.credentials.opencodeApiKey || '').trim()) return false;
+        if (this.refuseWriteWhileDegraded('set opencode go access')) return false;
+        const next = access === 'yes' || access === 'no' ? access : undefined;
+        if (this.credentials.opencodeGoAccess === next) return true;
+        this.credentials.opencodeGoAccess = next;
+        return this.saveCredentials();
+    }
+
+    public getOpencodeVisionModels(): string[] {
+        return this.credentials.opencodeVisionModels || [];
+    }
+
+    public setOpencodeVisionModels(ids: string[]): boolean {
+        if (this.refuseWriteWhileDegraded('set opencode vision models')) return false;
+        this.credentials.opencodeVisionModels = ids;
+        return this.saveCredentials();
+    }
+
     public getAllCredentials(): StoredCredentials {
         return { ...this.credentials };
     }
@@ -1426,6 +1661,10 @@ export class CredentialsManager {
         if (this.getClaudeApiKey()) return true;                 // Claude vision
         if (this.getGeminiApiKey()) return true;                 // Gemini vision
         if (this.getGroqApiKey()) return true;                   // Groq qwen3.8-27b vision
+        // OpenCode's catalogue says per model whether it reads images, and the
+        // screenshot chain gates on that. Presence here only says the provider
+        // is configured: a text-only model is refused at the seat.
+        if (this.getOpencodeApiKey()) return true;
         // Custom providers. TWO fixes over the previous `customProviders.some(
         // p => p.multimodal === true)`:
         //   • getAllCustomProviders() — the old read missed the store the
@@ -1639,7 +1878,7 @@ export class CredentialsManager {
         return persisted;
     }
 
-    public setSttProvider(provider: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech'): boolean {
+    public setSttProvider(provider: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim' | 'natively' | 'local-whisper' | 'apple-speech'): boolean {
         if (this.refuseWriteWhileDegraded('set stt provider')) return false;
         this.credentials.sttProvider = provider;
         const persisted = this.saveCredentials();
@@ -1749,6 +1988,12 @@ export class CredentialsManager {
         return persisted;
     }
 
+    public setQwenAsrApiKey(key: string): boolean {
+        if (this.refuseWriteWhileDegraded('set qwen asr api key')) return false;
+        this.credentials.qwenAsrApiKey = (key || '').trim() || undefined;
+        return this.saveCredentials();
+    }
+
     public setTavilyApiKey(key: string): void {
         if (this.refuseWriteWhileDegraded('set tavily api key')) return;
         // Store undefined (not empty string) when removing, so hasKey() checks stay consistent
@@ -1776,7 +2021,7 @@ export class CredentialsManager {
      * renderer state — the masked pre-population regression from #318 was
      * caused by exactly that pattern. This getter is test-time only.
      */
-    public getStoredSttKeyForProvider(provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim'): string | undefined {
+    public getStoredSttKeyForProvider(provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim'): string | undefined {
         switch (provider) {
             case 'groq':       return this.credentials.groqSttApiKey;
             case 'openai':     return this.credentials.openAiSttApiKey;
@@ -1785,6 +2030,7 @@ export class CredentialsManager {
             case 'azure':      return this.credentials.azureApiKey;
             case 'ibmwatson':  return this.credentials.ibmWatsonApiKey;
             case 'soniox':     return this.credentials.sonioxApiKey;
+            case 'qwen':       return this.credentials.qwenAsrApiKey;
             case 'nvidia_nim': return this.credentials.nvidiaNimApiKey;
         }
     }
@@ -1816,6 +2062,70 @@ export class CredentialsManager {
     }
 
     /**
+     * The settings a pack moved to Natively API (services/packs/packNativelySwitch.ts)
+     * go back to what they were, where they are still on Natively API. Mutates
+     * only; the caller saves.
+     */
+    private packFastModeListener: ((on: boolean) => void) | null = null;
+    private packEmbeddingListener: ((choice: NonNullable<NativelySwitchMemory['prev']['embedding']>) => void) | null = null;
+
+    /** Applies a Fast Response Mode the pack put-back turned on again to the running AI and the windows. */
+    public setPackFastModeListener(fn: ((on: boolean) => void) | null): void {
+        this.packFastModeListener = fn;
+    }
+
+    /** Puts back the embedding choice the switch replaced (re-indexing runs there, after this save). */
+    public setPackEmbeddingListener(fn: ((choice: NonNullable<NativelySwitchMemory['prev']['embedding']>) => void) | null): void {
+        this.packEmbeddingListener = fn;
+    }
+
+    private putBackPackSwitch(reason: string, changed: { defaultModel?: string; sttProvider?: string; rerankerProvider?: string }): void {
+        const packSwitch = this.credentials.nativelyPackSwitch;
+        if (!packSwitch) return;
+        this.credentials.nativelyPackSwitch = undefined;
+        const prev = packSwitch.prev || {};
+        if (prev.defaultModel && this.credentials.defaultModel === 'natively') {
+            this.credentials.defaultModel = prev.defaultModel;
+            changed.defaultModel = prev.defaultModel;
+        }
+        if (prev.sttProvider && this.credentials.sttProvider === 'natively') {
+            this.credentials.sttProvider = prev.sttProvider as StoredCredentials['sttProvider'];
+            changed.sttProvider = prev.sttProvider;
+        }
+        // Fast Response Mode lives in SettingsManager (like the reranker above).
+        // Saved here; the running AI and the windows follow through the
+        // listener ipcHandlers registers (setPackFastModeListener).
+        if (prev.fastMode) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                const { SettingsManager } = require('./SettingsManager');
+                const settings = SettingsManager.getInstance();
+                if (!settings.get('groqFastTextMode') && settings.set('groqFastTextMode', true)) {
+                    try { this.packFastModeListener?.(true); } catch { /* the next launch or toggle applies it */ }
+                }
+            } catch { /* the user turns it on again */ }
+        }
+        // The reranker, back to the user's own while it is still on Natively API.
+        if (prev.rerankerProvider) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                const { SettingsManager } = require('./SettingsManager');
+                const settings = SettingsManager.getInstance();
+                const current = (settings.get('reranker') as { provider?: string } | undefined) ?? {};
+                if (current.provider === 'natively' && settings.set('reranker', { ...current, provider: prev.rerankerProvider })) {
+                    changed.rerankerProvider = prev.rerankerProvider;
+                }
+            } catch { /* the reranker revert below still lands on local */ }
+        }
+        // Embeddings: put back through the Retrieval settings path (it checks the
+        // provider and re-indexes), which runs after this save.
+        if (prev.embedding) {
+            try { this.packEmbeddingListener?.(prev.embedding); } catch { /* the user picks it again */ }
+        }
+        console.log(`[CredentialsManager] ${reason} — put back the settings from before the Natively switch`);
+    }
+
+    /**
      * Undo the auto-promotions setNativelyApiKey() performs when a key is stored.
      * Mutates only; the caller saves.
      *
@@ -1824,6 +2134,9 @@ export class CredentialsManager {
      */
     private applyNativelyAutoDefaultRevert(reason: string): { defaultModel?: string; sttProvider?: string; rerankerProvider?: string } {
         const changed: { defaultModel?: string; sttProvider?: string; rerankerProvider?: string } = {};
+        // A pack moved these to Natively API: what was there before goes back
+        // first, not the fallbacks below.
+        this.putBackPackSwitch(reason, changed);
         if (this.credentials.defaultModel === 'natively') {
             this.credentials.defaultModel = 'gemini-3.1-flash-lite';
             changed.defaultModel = this.credentials.defaultModel;
@@ -1918,17 +2231,21 @@ export class CredentialsManager {
      */
     public revertNativelyAutoDefaults(reason: string): { defaultModel?: string; sttProvider?: string; rerankerProvider?: string } {
         if (this.refuseWriteWhileDegraded('revert natively auto defaults')) return {};
+        const hadPackSwitch = !!this.credentials.nativelyPackSwitch;
         const changed = this.applyNativelyAutoDefaultRevert(reason);
         // rerankerProvider is deliberately NOT part of this condition: it lives
         // in SettingsManager and has already persisted itself. Adding it here
         // would write the credentials file for a change that is not in it.
-        if (changed.defaultModel || changed.sttProvider) this.saveCredentials();
+        if (changed.defaultModel || changed.sttProvider || hadPackSwitch) this.saveCredentials();
         return changed;
     }
 
     public setNativelyApiKey(key: string): void {
         if (this.refuseWriteWhileDegraded('set natively api key')) return;
         const trimmed = key.trim();
+        // A different saved key starts fresh: whatever ran the old one out does
+        // not apply to it, so the held pack key goes back to standing by.
+        if ((trimmed || undefined) !== this.credentials.nativelyApiKey) this.credentials.nativelyPackInUseUntil = undefined;
         this.credentials.nativelyApiKey = trimmed || undefined;
 
         if (trimmed) {
@@ -2089,6 +2406,57 @@ export class CredentialsManager {
         return this.credentials.trialClaimed === true;
     }
 
+    public getTrialEndedAt(): string | undefined {
+        return this.credentials.trialEndedAt;
+    }
+
+    /**
+     * The trial is over (the server said so, or the trial clock passed its
+     * expiry). Memory always, disk only on a healthy store, as setTrialToken
+     * does. A no-op without a trial, or once already marked.
+     */
+    public markTrialEnded(): void {
+        if (!this.credentials.trialToken || this.credentials.trialEndedAt) return;
+        this.credentials.trialEndedAt = new Date().toISOString();
+        console.log('[CredentialsManager] Trial marked ended');
+        this.saveSoon('persist trial ended');
+    }
+
+    public getTrialClockMs(): number | undefined {
+        const v = this.credentials.trialClockMs;
+        return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+    }
+
+    /** Memory always, disk only on a healthy store. The caller spaces the writes. */
+    public setTrialClockMs(ms: number): void {
+        if (!this.credentials.trialToken || !Number.isFinite(ms)) return;
+        this.credentials.trialClockMs = ms;
+        this.saveSoon('persist trial clock');
+    }
+
+    private saveSoonPending = false;
+    /**
+     * Save on the next turn of the event loop, not inside the caller. The trial
+     * clock and the trial-ended mark are written from proAccess.isProOrTrialActive,
+     * which sits on the live-answer and MCP request paths; a full encrypt and
+     * write there (slow under antivirus on Windows) held those up. Several
+     * calls before it runs make one write of the latest state. Memory is
+     * already updated, so every read sees the new value at once.
+     */
+    private saveSoon(op: string): void {
+        if (this.saveSoonPending) return;
+        this.saveSoonPending = true;
+        setTimeout(() => {
+            this.saveSoonPending = false;
+            try {
+                if (this.refuseWriteWhileDegraded(op)) return;
+                this.saveCredentials();
+            } catch (e: any) {
+                console.warn(`[CredentialsManager] ${op} failed:`, e?.message || e);
+            }
+        }, 0);
+    }
+
     /**
      * Store a started trial.
      *
@@ -2117,6 +2485,11 @@ export class CredentialsManager {
         this.credentials.trialExpiresAt = expiresAt;
         this.credentials.trialStartedAt = startedAt;
         this.credentials.trialClaimed = true;
+        // A new trial starts its own clock at the server's start time.
+        delete this.credentials.trialEndedAt;
+        const startedMs = Date.parse(startedAt);
+        if (Number.isFinite(startedMs)) this.credentials.trialClockMs = startedMs;
+        else delete this.credentials.trialClockMs;
 
         if (this.refuseWriteWhileDegraded('persist trial token')) {
             console.warn('[CredentialsManager] Trial token held in MEMORY ONLY — the credential store is degraded, '
@@ -2140,9 +2513,29 @@ export class CredentialsManager {
         delete this.credentials.trialToken;
         delete this.credentials.trialExpiresAt;
         delete this.credentials.trialStartedAt;
+        delete this.credentials.trialEndedAt;
+        delete this.credentials.trialClockMs;
         // trialClaimed intentionally NOT cleared — keeps start card hidden after token wipe
         this.saveCredentials();
         console.log('[CredentialsManager] Trial token cleared');
+    }
+
+    /**
+     * Remember that this device has had its free trial, without holding one.
+     * The automatic start (src/lib/trial/autoTrial.mjs) calls this when the
+     * server says the trial is already used: with no card left to record that
+     * answer, this flag is what stops the next meeting asking again and lets
+     * the Natively API card take the trial's place.
+     *
+     * Memory always, disk only on a healthy store, as setTrialToken does: a
+     * degraded session then still stops asking, and the next healthy launch
+     * asks once more and writes the answer.
+     */
+    public markTrialClaimed(): { changed: boolean; persisted: boolean } {
+        if (this.credentials.trialClaimed === true) return { changed: false, persisted: true };
+        this.credentials.trialClaimed = true;
+        if (this.refuseWriteWhileDegraded('persist trial claimed')) return { changed: true, persisted: false };
+        return { changed: true, persisted: this.saveCredentials() };
     }
 
     /**
@@ -2167,6 +2560,8 @@ export class CredentialsManager {
         delete c.trialExpiresAt;
         delete c.trialStartedAt;
         delete c.trialClaimed;
+        delete c.trialEndedAt;
+        delete c.trialClockMs;
         const persisted = this.saveCredentials();
         console.log(persisted
             ? '[CredentialsManager] Trial claim reset (trial campaign)'
@@ -3002,7 +3397,7 @@ export const USE_STORED_KEY_SENTINEL = '__USE_STORED__';
  * resolution contract independently verifiable (M-1 from the pre-release review).
  */
 export function resolveSttTestKey(
-    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox',
+    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen',
     apiKey: string | undefined | null,
 ): { ok: true; apiKey: string } | { ok: false; error: string } {
     if (apiKey === USE_STORED_KEY_SENTINEL) {

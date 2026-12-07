@@ -7,6 +7,17 @@ import { ES_GENERATED } from './i18n.es.generated';
 import { ONBOARDING_RU, ONBOARDING_ZH, ONBOARDING_JA, ONBOARDING_ES } from './i18n.onboarding';
 import { DIRECT_ASSIST_RU, DIRECT_ASSIST_ZH, DIRECT_ASSIST_JA, DIRECT_ASSIST_ES } from './i18n.directAssist';
 import { CREDENTIAL_STORES_RU, CREDENTIAL_STORES_ZH, CREDENTIAL_STORES_JA, CREDENTIAL_STORES_ES } from './i18n.credentialStores';
+import { TRIAL_NOTICE_RU, TRIAL_NOTICE_ZH, TRIAL_NOTICE_JA, TRIAL_NOTICE_ES } from './i18n.trial';
+import { ASSIST_RU, ASSIST_ZH, ASSIST_JA, ASSIST_ES } from './i18n.assist';
+import { AMBIENT_CHAT_RU, AMBIENT_CHAT_ZH, AMBIENT_CHAT_JA, AMBIENT_CHAT_ES } from './i18n.ambientChat';
+import { STT_STATUS_RU, STT_STATUS_ZH, STT_STATUS_JA, STT_STATUS_ES } from './i18n.sttStatus';
+import { SCREENSHOT_SCREEN_RU, SCREENSHOT_SCREEN_ZH, SCREENSHOT_SCREEN_JA, SCREENSHOT_SCREEN_ES } from './i18n.screenshotScreen';
+import { SCREENSHOT_QUESTION_RU, SCREENSHOT_QUESTION_ZH, SCREENSHOT_QUESTION_JA, SCREENSHOT_QUESTION_ES } from './i18n.screenshotQuestion';
+import { ANSWER_LENGTH_RU, ANSWER_LENGTH_ZH, ANSWER_LENGTH_JA, ANSWER_LENGTH_ES } from './i18n.answerLength';
+import { KEY_RESEND_RU, KEY_RESEND_ZH, KEY_RESEND_JA, KEY_RESEND_ES } from './i18n.keyResend';
+import { OWN_KEY_REFUSED_RU, OWN_KEY_REFUSED_ZH, OWN_KEY_REFUSED_JA, OWN_KEY_REFUSED_ES } from './i18n.ownKeyRefused';
+import { PURCHASE_REASON_RU, PURCHASE_REASON_ZH, PURCHASE_REASON_JA, PURCHASE_REASON_ES } from './i18n.purchaseReason';
+import { FOUND_US_RU, FOUND_US_ZH, FOUND_US_JA, FOUND_US_ES } from './i18n.foundUs';
 
 // ─── Lightweight in-house i18n ────────────────────────────────────────────────
 // No external dependency. `t(englishText)` returns the translation for the
@@ -51,6 +62,17 @@ const RU: Record<string, string> = {
     ...ONBOARDING_RU,
     ...DIRECT_ASSIST_RU,
     ...CREDENTIAL_STORES_RU,
+    ...TRIAL_NOTICE_RU,
+    ...ASSIST_RU,
+    ...AMBIENT_CHAT_RU,
+    ...STT_STATUS_RU,
+    ...SCREENSHOT_SCREEN_RU,
+    ...SCREENSHOT_QUESTION_RU,
+    ...ANSWER_LENGTH_RU,
+    ...KEY_RESEND_RU,
+    ...OWN_KEY_REFUSED_RU,
+    ...PURCHASE_REASON_RU,
+    ...FOUND_US_RU,
     // ── Settings sidebar / navigation ──
     'General': 'Основные',
     'AI Providers': 'AI-провайдеры',
@@ -58,7 +80,7 @@ const RU: Record<string, string> = {
     'Calendar': 'Календарь',
     'Audio': 'Звук',
     'Keybinds': 'Горячие клавиши',
-    'Sync': 'Синхронизация',
+    'Companion': 'Компаньон',
     'Intelligence': 'Интеллект',
     'Setup & Help': 'Настройка и помощь',
     'About': 'О программе',
@@ -205,6 +227,18 @@ const RU: Record<string, string> = {
     'Support Development': 'Поддержать разработку',
     'Natively is independent source-available software.': 'Natively — независимое ПО с открытым исходным кодом.',
     'Support Project': 'Поддержать проект',
+    // Settings > About, the affiliate row (2026-10-14).
+    'Affiliate Program': 'Партнёрская программа',
+    'Recommend Natively and earn a commission on every sale.': 'Рекомендуйте Natively и получайте комиссию с каждой продажи.',
+    'Affiliate': 'Партнёрам',
+    // Settings > About, the Reviews section (2026-10-11).
+    'Reviews': 'Отзывы',
+    'Tell us how Natively is working for you.': 'Расскажите, как вам работается с Natively.',
+    'Rate Natively': 'Оценить Natively',
+    'A star rating and a few words, if you like.': 'Оценка в звёздах и, если хотите, пара слов.',
+    'This install has already sent a review. Thank you.': 'С этой установки отзыв уже отправлен. Спасибо.',
+    'Write a review': 'Написать отзыв',
+    'Sent': 'Отправлено',
     'Enter your license key': 'Введите лицензионный ключ',
     'Help & Setup Guide': 'Помощь и настройка',
     'Help Guide': 'Руководство',
@@ -283,6 +317,17 @@ const ZH: Record<string, string> = {
     ...ONBOARDING_ZH,
     ...DIRECT_ASSIST_ZH,
     ...CREDENTIAL_STORES_ZH,
+    ...TRIAL_NOTICE_ZH,
+    ...ASSIST_ZH,
+    ...AMBIENT_CHAT_ZH,
+    ...STT_STATUS_ZH,
+    ...SCREENSHOT_SCREEN_ZH,
+    ...SCREENSHOT_QUESTION_ZH,
+    ...ANSWER_LENGTH_ZH,
+    ...KEY_RESEND_ZH,
+    ...OWN_KEY_REFUSED_ZH,
+    ...PURCHASE_REASON_ZH,
+    ...FOUND_US_ZH,
     'Language': '语言',
     'English': '英语',
     'Russian': '俄语',
@@ -302,6 +347,17 @@ const JA: Record<string, string> = {
     ...ONBOARDING_JA,
     ...DIRECT_ASSIST_JA,
     ...CREDENTIAL_STORES_JA,
+    ...TRIAL_NOTICE_JA,
+    ...ASSIST_JA,
+    ...AMBIENT_CHAT_JA,
+    ...STT_STATUS_JA,
+    ...SCREENSHOT_SCREEN_JA,
+    ...SCREENSHOT_QUESTION_JA,
+    ...ANSWER_LENGTH_JA,
+    ...KEY_RESEND_JA,
+    ...OWN_KEY_REFUSED_JA,
+    ...PURCHASE_REASON_JA,
+    ...FOUND_US_JA,
     'Language': '言語',
     'English': '英語',
     'Russian': 'ロシア語',
@@ -320,6 +376,17 @@ const ES: Record<string, string> = {
     ...ONBOARDING_ES,
     ...DIRECT_ASSIST_ES,
     ...CREDENTIAL_STORES_ES,
+    ...TRIAL_NOTICE_ES,
+    ...ASSIST_ES,
+    ...AMBIENT_CHAT_ES,
+    ...STT_STATUS_ES,
+    ...SCREENSHOT_SCREEN_ES,
+    ...SCREENSHOT_QUESTION_ES,
+    ...ANSWER_LENGTH_ES,
+    ...KEY_RESEND_ES,
+    ...OWN_KEY_REFUSED_ES,
+    ...PURCHASE_REASON_ES,
+    ...FOUND_US_ES,
     'Language': 'Idioma',
     'English': 'Inglés',
     'Russian': 'Ruso',

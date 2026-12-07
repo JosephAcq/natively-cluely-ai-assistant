@@ -18,6 +18,8 @@ module.exports = {
           component: 'var(--bg-component)',
           'toggle-switch': 'var(--bg-toggle-switch)',
           'item-surface': 'var(--bg-item-surface)',
+          // Settings row icon tiles (falls back to item-surface outside Settings).
+          'settings-tile': 'var(--bg-settings-tile, var(--bg-item-surface))',
           'item-active': 'var(--bg-item-active)',
         },
         // Never chain a Tailwind /NN opacity modifier onto any accent-*, on-accent, or
@@ -74,7 +76,8 @@ module.exports = {
       fontFamily: {
         sans: ["Inter", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "Helvetica", "Arial", "sans-serif"],
         celeb: ["CelebMF", "sans-serif"],
-        "celeb-light": ["CelebMFLight", "sans-serif"]
+        "celeb-light": ["CelebMFLight", "sans-serif"],
+        "plex-serif": ['"IBM Plex Serif"', "ui-serif", "Georgia", "Cambria", '"Times New Roman"', "serif"]
       },
       transitionTimingFunction: {
         "apple-ease": "cubic-bezier(0.25, 1, 0.5, 1)",

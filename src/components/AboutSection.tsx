@@ -1,11 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
 import {
     Github, Twitter, Linkedin, Instagram, Send, Star, Bug, Mail, Heart,
-    CalendarCheck, Workflow, Smartphone, ListOrdered,
-    LayoutGrid, Search, FileText, UserRound, PlayCircle,
-    HardDrive, Sliders, Lock, ArrowRight,
+    LayoutGrid, Search, FileText, PlayCircle,
+    HardDrive, Sliders, Lock, ArrowRight, Check, HandCoins,
+    FolderGit2, MonitorOff, SquareTerminal, KeyRound,
 } from 'lucide-react';
+import { ProfileIntelligenceIcon } from './ProfileIntelligenceIcon';
 import { AutoAnswerIcon } from './AutoAnswerIcon';
 import evinProfile from '../assets/evin.png';
 // Each platform's own app icon: the Liquid Glass render macOS shows in the Dock
@@ -21,6 +23,7 @@ import { LiquidGlassBadge } from '../ui-components/LiquidGlassBadge';
 import { SETTINGS_BTN, SettingsRow, SettingsSectionHeading } from './settings/SettingsRow';
 // The learn-more hover (.t-learn), shared with Plans' "Open" / "Email" actions.
 import './settings/HowItWorksRefund.css';
+import ReviewModal from './ReviewModal';
 
 // Built from the AI Providers panel's `.aip-*` system (the same one Retrieval
 // adopts), so About reads as part of Settings rather than its own UI: aip-card
@@ -59,28 +62,51 @@ interface AboutItem { title: string; body: string; badge?: string; Icon: AboutIc
 // names where a feature lives in its line ("In Retrieval") rather than with a
 // button (the owner's call); a row that does carry a button keeps its line
 // under ~55 characters so it stays on one line beside it.
-// 2.9 official build, the owner's picks from the last 30 days of commits:
-// Auto Answer (off by default and "Beta" in General; the judge skips asks
-// named to someone else, 2cf229bd), embeddings + rerankers, Phone Mirror 2.0
-// (nav label "Sync"), Calendar sync (calendarSessionMatch + follow-up draft),
-// and Visual Answers (live diagrams and charts in answers; named and put in
-// place of "Better UI and animations" on 2026-10-06, at the owner's word; it
-// has no Settings tab to point at). Undetectable is
-// deliberately not claimed here: the owner won't promise it. Nothing here
-// needs the Companion extension.
+// 3.0, the owner's picks (2026-11-01) from the commits since v2.9.2:
+// Notepad (#649, 55933295: recipes, live transcript, Ask that reads the
+// whole meeting), your own overlay buttons (bd462875, Settings › Overlay
+// "Your buttons", written from plain sentences), Connectors (Settings ›
+// Connectors: Gmail, Slack, Notion, CRMs, Zapier, webhooks), share notes as
+// a link (#657, the meeting's Share menu), and follow-up emails in your
+// style (meeting header compose sheet; style per mode in Modes Manager).
+// Undetectable is deliberately not claimed here: the owner won't promise it.
+// Nothing here needs the Companion extension.
+// 3.2 (2026-11-15), from the commits since v3.1.0: Auto Answer's on-device
+// decider (589f1c5a, rows in Settings › Intelligence since 4d4ba426), Answer
+// length (98b827c0, one global row in Settings › Overlay), every overlay
+// answer streamed to the paired phone (43f099d7), faster screenshot answers
+// (3eef9657: first word 9.7 s -> 4.1 s measured 2026-11-06) together with the
+// screenshot question (#726, Settings › Overlay "Screenshot question"), and BYOK Soniox
+// stt-rt-v6 / ElevenLabs Scribe v3 plus Nepali (a5b063f9, #736; the speech
+// provider and its key live in Settings › Audio).
+// 3.2.1 (2026-11-19), patch rows for the same "What's New in v3.2" heading: the
+// diagnostic report (#759, shown in Natively API settings only when a connection
+// finding appears, sent only when the person chooses), and one Natively key that
+// moves AI, speech and search to Natively API (PR #767, pack-switch-to-natively).
+// Answer length, the speech-model row and "Packs keep working" moved out to keep five.
+// 3.3 (2026-12-01), the owner's picks from the commits since v3.2.1: Auto
+// Answer decider student v5 (87bbc0550), GitHub repos as interview sources
+// (#781, Profile Intelligence › Project Intel since be70e3d14), hide while the
+// screen is mirrored in Undetectable (#630, macOS CGDisplayIsInMirrorSet,
+// Windows Duplicate), show/hide from the phone mirror page (#667), and the
+// HackerRank/LeetCode run result in the page capture (#646).
+// 3.3.1 (2026-12-07), a patch row for the same "What's New in v3.3" heading:
+// Project Intel on a Pro licence (79b00015b) and Profile Intelligence on every
+// own-key provider (5e432e4a2) lead, replacing "Show and hide from your phone"
+// to keep five.
 const WHATS_NEW: AboutItem[] = [
-    { title: 'Auto Answer', body: 'Answers when a question ends, and skips ones meant for others. In General.', badge: 'Beta', Icon: AutoAnswerIcon },
-    { title: 'Visual Answers', body: 'System designs, flows and charts, drawn live inside the answer.', Icon: Workflow },
-    { title: 'Phone Mirror 2.0', body: 'Live transcript, streaming answers and photos from your phone. In Sync.', Icon: Smartphone },
-    { title: 'Calendar sync', body: 'Meetings link to their event, with names and a follow-up email. In Calendar.', Icon: CalendarCheck },
-    { title: 'Embeddings and rerankers', body: 'Gemini, OpenAI, Voyage AI, Jina AI or local models. In Retrieval.', Icon: ListOrdered },
+    { title: 'Pro on your own keys', body: 'Project Intel needs only a Pro licence, and Profile Intelligence runs on any AI provider.', Icon: KeyRound },
+    { title: 'Better Auto Answer model', body: 'A new on-device model decides more accurately which questions to answer. In Intelligence.', Icon: AutoAnswerIcon },
+    { title: 'Your projects in interviews', body: 'Add your GitHub repos and answers draw on your real work. In Profile Intelligence › Project Intel.', Icon: FolderGit2 },
+    { title: 'Hidden on shared screens', body: 'In Undetectable mode, Natively hides while your screen is mirrored to a projector or TV, and comes back after.', Icon: MonitorOff },
+    { title: 'Run results in page capture', body: "On HackerRank and LeetCode, the capture also includes your code's run result and errors.", Icon: SquareTerminal },
 ];
 
 // Compressed 2026-09-25 at the owner's request. Not numbered: they are not a
 // pipeline ("Modes" is not step three of anything).
 const HOW_IT_WORKS: AboutItem[] = [
     { title: 'Modes', body: 'Templates like Sales or Interview, plus your own.', Icon: LayoutGrid, go: 'modes' },
-    { title: 'Profile Intelligence', body: 'Resume, job description and company intel.', Icon: UserRound, go: 'profile' },
+    { title: 'Profile Intelligence', body: 'Resume, job description and company intel.', Icon: ProfileIntelligenceIcon, go: 'profile' },
     { title: 'Searches files and meetings', body: 'Indexed locally, on-device or cloud.', Icon: Search, go: 'search' },
     { title: 'Notes after every meeting', body: 'Structured notes and open questions.', Icon: FileText, go: { meeting: DEMO_MEETING_ID, label: 'Demo meeting' } },
 ];
@@ -104,6 +130,9 @@ const PRIVACY: AboutItem[] = [
 
 const REPO_URL = 'https://github.com/Natively-AI-assistant/natively-cluely-ai-assistant';
 const DONATE_URL = 'https://buymeacoffee.com/evinjohnn';
+// The website's affiliate page (natively-website src/pages/programs/Affiliate.tsx).
+// Its join button goes to the affiliate portal (natively.affonso.io).
+const AFFILIATE_URL = 'https://heynatively.com/affiliate';
 
 const CREATOR_LINKS = [
     { label: 'GitHub', url: REPO_URL, Icon: Github },
@@ -113,7 +142,7 @@ const CREATOR_LINKS = [
 ];
 
 // About is built from `./settings/SettingsRow` — the module General, Audio,
-// Sync, Intelligence and Provider Performance are built from, whose own header
+// Companion, Intelligence and Provider Performance are built from, whose own header
 // says it exists "so a pane that adopts the Settings look takes the same
 // measurements rather than a copy of them". About previously used the `aip-*`
 // sheet from AI Providers, which is that panel's own dialect at its own scale
@@ -142,7 +171,7 @@ const CommunityActionRow: React.FC<{
     <div className="border-x border-transparent">
         <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div className="min-w-0 flex-1">
-                <h4 className="text-sm font-bold text-text-primary">{title}</h4>
+                <h4 className="settings-title text-text-primary">{title}</h4>
                 <div className="text-xs text-text-secondary mt-0.5">{body}</div>
             </div>
             <div className="shrink-0 flex items-center gap-2">{control}</div>
@@ -209,6 +238,51 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onNavigate, onOpenMo
 
         window.addEventListener('focus', handleFocus);
         return () => window.removeEventListener('focus', handleFocus);
+    }, []);
+
+    // Reviews. The card is the one the app's own review prompt opens, and it
+    // goes through the same two calls (review:submit, review:update-testimonial),
+    // so a review sent from here is the same row with the same consent step.
+    // What differs is who started it: the prompt waits for three sessions or
+    // thirty minutes and can be told "Never ask", and this row is always here.
+    //
+    // One review per install, as the prompt has it ("already reviewed: never"):
+    // the server adds a row per submission and the website's rating averages
+    // every row, so a second one from the same person would count twice.
+    const [reviewOpen, setReviewOpen] = useState(false);
+    const [hasReviewed, setHasReviewed] = useState(false);
+    const reviewButtonRef = useRef<HTMLButtonElement | null>(null);
+
+    useEffect(() => {
+        let live = true;
+        // Answers after a network round trip (up to 8s offline), so the row
+        // starts on "Write a review" and only then settles on "Sent".
+        window.electronAPI?.reviewGetPromptState?.()
+            .then((res) => {
+                if (live && res?.ok && (res.local?.has_reviewed || res.backend?.state?.has_reviewed)) setHasReviewed(true);
+            })
+            .catch(() => { /* the row stays on "Write a review" */ });
+        return () => { live = false; };
+    }, []);
+
+    const submitReview = useCallback(async (payload: { rating: number; review_text: string | null }) => {
+        const res = await window.electronAPI?.reviewSubmit?.(payload);
+        if (res?.ok) setHasReviewed(true);
+        return res || { ok: false, error: 'no_api' };
+    }, []);
+
+    const updateTestimonial = useCallback(async (reviewId: string, payload: {
+        name: string | null; role: string | null; company: string | null;
+        can_use_publicly: boolean; display_name_publicly: boolean;
+    }) => {
+        const res = await window.electronAPI?.reviewUpdateTestimonial?.({ review_id: reviewId, ...payload });
+        return res || { ok: false, error: 'no_api' };
+    }, []);
+
+    const closeReview = useCallback(() => {
+        setReviewOpen(false);
+        // Back to the button that opened it, when the row still has one.
+        reviewButtonRef.current?.focus();
     }, []);
 
     const openLink = (url: string) => {
@@ -280,7 +354,7 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onNavigate, onOpenMo
     // leftward down the list — a deliberate staircase instead of the ragged
     // column six arbitrary labels produce. Measured in the running app, not
     // guessed from label length (the icon and padding dominate at this size):
-    //   Star 76 · Join 76 · Follow 89 · Report 91 · Contact Me 118 · Support Project 143
+    //   Star 76 · Join 76 · Follow 89 · Report 91 · Affiliate (not measured) · Contact Me 118 · Support Project 143
     // It doubles as an escalating-commitment ladder — one free click, then
     // follow, then report, then write, then pay — so the order reads as
     // intentional rather than as a sort. Re-measure if a label changes.
@@ -289,7 +363,8 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onNavigate, onOpenMo
         { title: t('Telegram'), body: t('Early betas, direct help from the community, and usage tips.'), action: actionButton(t('Join'), 'https://t.me/nativelyaichat', Send, 'group-hover:text-sky-500') },
         { title: t('LinkedIn'), body: t('Follow the climb to the top of AI note-taking assistants.'), action: actionButton(t('Follow'), 'https://www.linkedin.com/company/nativley-ai', Linkedin, 'group-hover:text-sky-600') },
         { title: t('Report an Issue'), body: t('Found a bug? Let us know so we can fix it.'), action: actionButton(t('Report'), `${REPO_URL}/issues`, Bug, 'group-hover:text-red-500', false) },
-        { title: t('Get in Touch'), body: t('Open for professional collaborations and job offers.'), action: actionButton(t('Contact Me'), 'mailto:evinjohnignatious@gmail.com', Mail, 'group-hover:text-accent-primary', false) },
+        { title: t('Affiliate Program'), body: t('Recommend Natively and earn a commission on every sale.'), action: actionButton(t('Affiliate'), AFFILIATE_URL, HandCoins, 'group-hover:text-emerald-500', false) },
+        { title: t('Get in Touch'), body: t('Open for professional collaborations and job offers.'), action: actionButton(t('Contact Me'), 'mailto:evin@heynatively.com', Mail, 'group-hover:text-accent-primary', false) },
         { title: t('Support Development'), body: t('Natively is independent source-available software.'), action: actionButton(t('Support Project'), DONATE_URL, Heart, 'group-hover:text-pink-500') },
     ];
 
@@ -380,6 +455,41 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onNavigate, onOpenMo
                 </div>
             </section>
 
+            {/* Where a review is written. Its own section, above the closing one:
+                the rows below it all leave the app (GitHub, Telegram, mail), and
+                this one does not. */}
+            <section>
+                <SettingsSectionHeading
+                    title={t('Reviews')}
+                    subtitle={t('Tell us how Natively is working for you.')}
+                />
+                <div className={ROW_GROUP}>
+                    <SettingsRow
+                        icon={<Star size={20} />}
+                        title={t('Rate Natively')}
+                        description={hasReviewed
+                            ? t('This install has already sent a review. Thank you.')
+                            : t('A star rating and a few words, if you like.')}
+                        descriptionKey={hasReviewed ? 'sent' : 'open'}
+                        control={hasReviewed ? (
+                            <span className="flex items-center gap-1.5 text-xs font-medium text-text-secondary">
+                                <Check size={14} aria-hidden="true" />
+                                {t('Sent')}
+                            </span>
+                        ) : (
+                            <button
+                                ref={reviewButtonRef}
+                                type="button"
+                                onClick={() => setReviewOpen(true)}
+                                className={SETTINGS_BTN}
+                            >
+                                {t('Write a review')}
+                            </button>
+                        )}
+                    />
+                </div>
+            </section>
+
             {/* Community and the panel's own title are ONE closing section, at the
                 owner's request. They were two, which meant two headings and three row
                 groups for what is really a single block: who made it, how to reach
@@ -411,6 +521,21 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onNavigate, onOpenMo
                     ))}
                 </div>
             </section>
+
+            {/* On <body>, not in this column: Settings' card clips its content
+                and is cut into bands while its genie runs, and the review card
+                is a window-level card with its own colours (--rv-*), which is
+                how it is drawn everywhere else it appears. */}
+            {typeof document !== 'undefined' && createPortal(
+                <ReviewModal
+                    isOpen={reviewOpen}
+                    onClose={closeReview}
+                    prompted={false}
+                    submitReview={submitReview}
+                    updateTestimonial={updateTestimonial}
+                />,
+                document.body,
+            )}
         </div>
     );
 };

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, screen, systemPreferences } from 'electron';
+import { app, BrowserWindow, globalShortcut, Menu, screen, systemPreferences } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppState } from './main';
@@ -25,7 +25,10 @@ import { setVisibleOnAllWorkspacesKeepingDock } from './utils/macDockPolicy';
 import { clearStaleHover } from './utils/overlayAuxHover';
 import { resizeEnvelopeFor, OVERLAY_PANEL_INSET } from '../src/lib/overlayCustomSize.mjs';
 import { decideLauncherClose } from '../src/lib/launcherCloseDecision.mjs';
+import { SettingsManager } from './services/SettingsManager';
+import { probeAccelerator } from './services/acceleratorValidation';
 import { DEV_SERVER_URL } from './devServerUrl';
+import { shortcutRestoreBounds, shortcutRestoreDisplay } from './utils/shortcutRestore';
 
 const isEnvDev = process.env.NODE_ENV === 'development';
 const isPackaged = app.isPackaged;
@@ -60,6 +63,10 @@ export class WindowHelper {
   private launcherWindow: BrowserWindow | null = null;
   private overlayWindow: BrowserWindow | null = null;
   private isWindowVisible: boolean = false;
+  private visibilityListener: ((visible: boolean) => void) | null = null;
+  // Stop with the notepad open (2026-10-31): launcher mode is entered but its
+  // window waits until the notepad is closed (switchToLauncher's `hidden`).
+  private launcherShowOwed = false;
   // Position/Size tracking for Launcher
   private launcherPosition: { x: number; y: number } | null = null;
   private launcherSize: { width: number; height: number } | null = null;
@@ -998,7 +1005,7 @@ export class WindowHelper {
     // --- 3. Startup Sequence ---
     this.launcherWindow.once('ready-to-show', () => {
       this.switchToLauncher();
-      this.isWindowVisible = true;
+      this.setWindowVisible(true);
     });
 
     this.setupWindowListeners();
@@ -1028,6 +1035,8 @@ export class WindowHelper {
    *                            screen with no other trace).
    */
   private attachRendererDiagnostics(win: BrowserWindow, tag: string): void {
+    // A page that loaded without its preload bridge is dead until reloaded.
+    require('./preloadBridgeGuard').attachPreloadBridgeGuard(win, tag);
     try {
       const wc = win.webContents;
 
@@ -1133,6 +1142,7 @@ export class WindowHelper {
     this.launcherWindow.on('move', () => {
       if (this.launcherAnimating) return;
       if (this.launcherWindow) {
+        this.refreshLauncherMinimum(screen.getDisplayMatching(this.launcherWindow.getBounds()).workArea);
         const bounds = this.launcherWindow.getBounds();
         this.launcherPosition = { x: bounds.x, y: bounds.y };
         this.appState.settingsWindowHelper.reposition(bounds);
@@ -1208,9 +1218,10 @@ export class WindowHelper {
     //
     // NO-TRAY RULE (2026-09-12, three Windows reviews "closing the app doesn't
     // work / only in Task Manager"): undetectable mode destroys the tray and
-    // removes the taskbar button, so hide-to-tray left the user with no way
-    // to bring the window back or quit. Hide only while a tray exists;
-    // otherwise X quits. Decision table: src/lib/launcherCloseDecision.mjs.
+    // removes the taskbar button, so X quits there by default. A user who
+    // turns "Quit on close in Undetectable mode" off gets a hide instead, but
+    // only while Toggle Visibility is registered to bring the launcher back.
+    // Decision table: src/lib/launcherCloseDecision.mjs.
     if (process.platform !== 'darwin') {
       this.launcherWindow.on('close', (e) => {
         const decision = decideLauncherClose({
@@ -1218,6 +1229,7 @@ export class WindowHelper {
           isDev,
           quitting: this.appState.isQuitting(),
           hasTray: this.appState.hasTray(),
+          ...this.undetectableCloseInputs(),
         });
         if (decision === 'close') return;
         if (decision === 'quit') {
@@ -1231,7 +1243,7 @@ export class WindowHelper {
         }
         e.preventDefault();
         this.launcherWindow?.hide();
-        this.isWindowVisible = false;
+        this.setWindowVisible(false);
       });
 
       // Sync maximize state to renderer so WindowControls stays in sync (Windows/Linux only).
@@ -1262,6 +1274,8 @@ export class WindowHelper {
       });
     }
 
+    this.trackLauncherMinimize(this.launcherWindow);
+
     this.launcherWindow.on('closed', () => {
       this.cancelLauncherResizeAnimation();
       this.appState.recordNativeOomTrace('launcher-window-closed', { window: 'launcher' });
@@ -1281,7 +1295,7 @@ export class WindowHelper {
         this.overlayWindow.close();
       }
       this.overlayWindow = null;
-      this.isWindowVisible = false;
+      this.setWindowVisible(false);
     });
 
     // Listen for overlay close (e.g. Cmd+W). Never truly destroy it — either
@@ -1389,6 +1403,50 @@ export class WindowHelper {
     return this.isWindowVisible;
   }
 
+  /**
+   * Called when the main window (launcher or overlay) is shown or hidden, by
+   * any path: Toggle Visibility, the tray, a screenshot's brief hide, a mode
+   * switch; and when the overlay collapses or expands. The argument is the
+   * window's own visibility (isVisible()). The phone mirror's Show / Hide
+   * button reads it (#667).
+   */
+  public onVisibilityChange(listener: ((visible: boolean) => void) | null): void {
+    this.visibilityListener = listener;
+  }
+
+  private setWindowVisible(visible: boolean): void {
+    if (this.isWindowVisible === visible) return;
+    this.isWindowVisible = visible;
+    this.notifyVisibilityListener();
+  }
+
+  /**
+   * A minimized launcher is off screen: Toggle Visibility (Cmd/Ctrl+B), the
+   * dock click and the phone's Show / Hide (#667) read the visibility flag.
+   * Left at "shown", the first Cmd/Ctrl+B only hid a window already gone and
+   * the phone offered Hide. Both platforms: the in-app minimize button,
+   * Cmd+M, Win+Down and the taskbar all end in 'minimize', and the dock or
+   * taskbar restore comes back through 'restore'. Launcher mode only: in
+   * overlay mode the launcher is hidden anyway and the overlay owns the flag.
+   */
+  private trackLauncherMinimize(win: BrowserWindow): void {
+    win.on('minimize', () => {
+      if (this.currentWindowMode === 'launcher') this.setWindowVisible(false);
+    });
+    win.on('restore', () => {
+      if (this.currentWindowMode !== 'launcher' || win.isDestroyed()) return;
+      if (!win.isMinimized()) this.setWindowVisible(true);
+    });
+  }
+
+  private notifyVisibilityListener(): void {
+    try {
+      this.visibilityListener?.(this.isWindowVisible);
+    } catch (err) {
+      console.warn('[WindowHelper] visibility listener failed:', err);
+    }
+  }
+
   // "Maximized" for the launcher means EITHER our ratio-preserving zoom (the
   // WindowControls button path, which never calls native maximize) or a real
   // OS-initiated maximize (Win+Up / snap). Reporting only isMaximized() would
@@ -1430,7 +1488,7 @@ export class WindowHelper {
     this.applyOverlayAuxVisibility(false);
     this.overlayWindow?.hide();
     this.lastLauncherShowInactive = null;
-    this.isWindowVisible = false;
+    this.setWindowVisible(false);
   }
 
   // Apply the click-through (mouse passthrough) policy on the overlay window.
@@ -2335,12 +2393,16 @@ export class WindowHelper {
   // theme/opacity/hasContent). Cached for aux (re)loads; hasContent also
   // gates the toggle window's visibility.
   public setOverlayUiState(state: { hasContent?: boolean } & Record<string, unknown>): void {
+    const wasExpanded = this.isOverlayExpanded();
     this.lastOverlayUiState = state;
     this.toggleHasContent = !!state?.hasContent;
     for (const w of [this.pillWindow, this.toggleWindow]) {
       if (w && !w.isDestroyed()) w.webContents.send('overlay-ui-state', state);
     }
     this.syncOverlayAuxVisibility();
+    // Cmd/Ctrl+B in overlay mode collapses first and hides the window 400 ms
+    // later: to the user it is gone from the collapse, so listeners hear it then.
+    if (this.isOverlayExpanded() !== wasExpanded) this.notifyVisibilityListener();
   }
 
   // An aux window asking for the last broadcast, once it is subscribed.
@@ -2406,6 +2468,12 @@ export class WindowHelper {
     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
       this.overlayWindow.hide();
     }
+    // In overlay mode the overlay is the main window: it is gone now. Left at
+    // "shown", the first Cmd/Ctrl+B only collapsed the hidden overlay and the
+    // phone (#667) offered Hide. With it cleared, Cmd/Ctrl+B takes the
+    // "hidden but expanded" path in AppState.toggleMainWindow and shows it
+    // as it was, in one press.
+    if (this.currentWindowMode === 'overlay') this.setWindowVisible(false);
   }
 
   /**
@@ -2486,15 +2554,108 @@ export class WindowHelper {
     }
   }
 
-  public toggleMainWindow(): void {
+  /**
+   * Inputs for the launcher close decision in Undetectable mode (Windows/Linux):
+   * the user's "Quit on close" preference, and whether Toggle Visibility is
+   * registered right now, so a hide never strands an invisible app.
+   */
+  private undetectableCloseInputs(): { isUndetectable: boolean; quitOnCloseInUndetectableMode?: boolean; canRestoreWithShortcut: boolean } {
+    const toggle = KeybindManager.getInstance().getKeybind('general:toggle-visibility')?.trim() ?? '';
+    return {
+      isUndetectable: this.appState.getUndetectable(),
+      quitOnCloseInUndetectableMode: SettingsManager.getInstance().get('quitWhenClosingWithoutTray'),
+      canRestoreWithShortcut: probeAccelerator(toggle, (acc) => globalShortcut.isRegistered(acc)) === 'alive',
+    };
+  }
+
+  public toggleMainWindow(onCurrentDisplay = false): void {
     if (this.isWindowVisible) {
       this.hideMainWindow();
     } else {
       // Always show without stealing focus — Natively is a ghost overlay.
       // The user is in another app; show the window on top but leave OS focus alone.
       // They can click the window to focus it if they need to type.
+      if (onCurrentDisplay) this.prepareShortcutRestore();
       this.showMainWindow(true);
     }
+  }
+
+  /** Keep the minimum appropriate to the display, including ordinary window drags. */
+  private refreshLauncherMinimum(workArea: Electron.Rectangle): { width: number; height: number } {
+    const minimum = clampSizeToAspectRatio(
+      Math.min(LAUNCHER_MIN_WIDTH, workArea.width),
+      Math.min(LAUNCHER_MIN_HEIGHT, workArea.height),
+    );
+    const win = this.launcherWindow;
+    if (win && !win.isDestroyed()) {
+      const [width, height] = win.getMinimumSize();
+      if (width !== minimum.width || height !== minimum.height) {
+        win.setMinimumSize(minimum.width, minimum.height);
+      }
+    }
+    return minimum;
+  }
+
+  /** Position before show/expand, synchronously on Electron's main process. */
+  public prepareShortcutRestore(): void {
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) return;
+    const bounds = win.getBounds();
+    const display = shortcutRestoreDisplay(screen, BrowserWindow.getFocusedWindow(), bounds);
+    const launcher = this.currentWindowMode === 'launcher';
+    let restoreBounds = bounds;
+    if (launcher) {
+      const minimum = this.refreshLauncherMinimum(display.workArea);
+      // Account for native minimum-size enforcement before computing the center.
+      restoreBounds = {
+        ...bounds,
+        width: Math.max(bounds.width, minimum.width),
+        height: Math.max(bounds.height, minimum.height),
+      };
+    } else {
+      // Use the final dimensions switchToOverlay will apply when showing.
+      restoreBounds = {
+        ...bounds,
+        width: Math.min(bounds.width, Math.floor(display.workArea.width * 0.9)),
+        height: Math.min(
+          bounds.height > WindowHelper.OVERLAY_BIRTH_HEIGHT ? bounds.height : WindowHelper.OVERLAY_MIN_HEIGHT,
+          Math.floor(display.workArea.height * 0.9),
+        ),
+      };
+    }
+    const changingDisplay = screen.getDisplayMatching(bounds).id !== display.id;
+    let target = shortcutRestoreBounds(
+      restoreBounds,
+      display.workArea,
+      changingDisplay,
+      {
+        launcher: launcher && !this.launcherFilled,
+        // Keep the separate pill above the overlay clear of the menu bar too.
+        topInset: launcher ? 0 : Math.max(0, this.pillSize.height + WindowHelper.PILL_GAP - OVERLAY_PANEL_INSET),
+      },
+    );
+    if (launcher && changingDisplay && (this.launcherFilled || this.launcherZoomed)) {
+      // A filled or zoomed launcher fills the new display as well. Its restore
+      // box moves with it, so un-maximizing does not jump back to the old one.
+      target = this.launcherFilled ? { ...display.workArea } : zoomedLauncherBounds(display.workArea);
+      if (this.launcherNormalBounds) {
+        this.launcherNormalBounds = shortcutRestoreBounds(this.launcherNormalBounds, display.workArea, true, { launcher: true });
+      }
+    }
+    win.setBounds(target, false);
+    const actual = win.getBounds();
+    if (launcher) {
+      this.launcherPosition = { x: actual.x, y: actual.y };
+      this.launcherSize = { width: actual.width, height: actual.height };
+    } else {
+      this.overlayBounds = actual;
+      this.positionOverlayAuxWindows();
+      this.repositionOverlayPopovers();
+    }
+  }
+
+  public isOverlayExpanded(): boolean {
+    return (this.lastOverlayUiState as { expanded?: boolean } | null)?.expanded !== false;
   }
 
   public toggleOverlayWindow(): void {
@@ -2517,9 +2678,19 @@ export class WindowHelper {
 
   // --- Swapping Logic ---
 
-  public switchToOverlay(inactive?: boolean): void {
-    console.log(`[WindowHelper] Switching to OVERLAY (inactive: ${!!inactive})`);
+  /**
+   * `hidden` (2026-10-20, utils/meetingSurface.ts): a notepad meeting. Overlay
+   * mode and its placement exactly as a shown switch, but nothing is shown:
+   * the state Cmd/Ctrl+B's hide leaves (hideMainWindow), so the same shortcut
+   * shows it later through this path.
+   */
+  public switchToOverlay(inactive?: boolean, opts?: { hidden?: boolean }): void {
+    console.log(`[WindowHelper] Switching to OVERLAY (inactive: ${!!inactive}${opts?.hidden ? ', hidden' : ''})`);
     this.currentWindowMode = 'overlay';
+    // A hidden switch holds the overlay down against its own renderer's show
+    // requests (isOverlayHeldHidden); any real show releases it.
+    this.overlayHeldHidden = !!opts?.hidden;
+    this.launcherShowOwed = false;
     KeybindManager.getInstance().setMode('overlay'); // Adapted from public PR #123 — verify premium interaction
 
     // Show Overlay FIRST
@@ -2576,8 +2747,11 @@ export class WindowHelper {
 
       this.overlayWindow.setBounds(targetBounds);
       this.overlayBounds = this.overlayWindow.getBounds();
-      this.appState.recordNativeOomOutboundIpc(this.overlayWindow.webContents.id, 'ensure-expanded', []);
-      this.overlayWindow.webContents.send('ensure-expanded');
+      // Not for a hidden switch: the renderer's expansion asks main to show it.
+      if (!opts?.hidden) {
+        this.appState.recordNativeOomOutboundIpc(this.overlayWindow.webContents.id, 'ensure-expanded', []);
+        this.overlayWindow.webContents.send('ensure-expanded');
+      }
       // `ensure-expanded` guarantees the overlay renderer comes up expanded,
       // but the PILL only learns that after a renderer→main→pill round trip,
       // and its collapse gate is a 0.22s opacity fade (OverlayAuxWindows).
@@ -2592,6 +2766,11 @@ export class WindowHelper {
         expanded: true,
       });
 
+      if (opts?.hidden) {
+        this.applyOverlayAuxVisibility(false);
+        if (this.overlayWindow.isVisible()) this.overlayWindow.hide();
+        this.setWindowVisible(false);
+      } else
       // Restore opacity before showing (it may have been zeroed by hideMainWindow).
       // The opacity shield only matters when the overlay is actually going to be
       // capture-excluded, i.e. in undetectable mode — that is the only case where
@@ -2670,7 +2849,7 @@ export class WindowHelper {
         // Only grab focus for explicit user-initiated shows (not shortcut/ghost shows)
         if (!inactive) this.overlayWindow.focus();
       }
-      this.isWindowVisible = true;
+      this.setWindowVisible(true);
     }
 
     // Hide Launcher SECOND
@@ -2680,14 +2859,33 @@ export class WindowHelper {
     }
   }
 
-  public switchToLauncher(inactive?: boolean): void {
+  /**
+   * A notepad meeting (utils/meetingSurface.ts) keeps the overlay hidden. The
+   * overlay's renderer asks to be shown whenever it expands (an answer, a
+   * notice: NativelyInterface's isExpanded effect → 'show-window'), which would
+   * bring it back unasked; 'show-window' from the overlay is ignored while
+   * this holds. The user's own show (Cmd/Ctrl+B, a shortcut) goes through
+   * switchToOverlay and releases it; leaving the meeting does too.
+   */
+  private overlayHeldHidden = false;
+  public isOverlayHeldHidden(): boolean {
+    return this.overlayHeldHidden;
+  }
+
+  public switchToLauncher(inactive?: boolean, opts?: { hidden?: boolean }): void {
+    this.overlayHeldHidden = false;
     const requestedInactive = !!inactive;
-    console.log(`[WindowHelper] Switching to LAUNCHER (inactive: ${requestedInactive})`);
+    // `hidden`: enter launcher mode (keys, overlay down) but show no window yet;
+    // the launcher is owed until showOwedLauncher() or any later show here.
+    const hidden = !!opts?.hidden;
+    console.log(`[WindowHelper] Switching to LAUNCHER (inactive: ${requestedInactive}${hidden ? ', hidden' : ''})`);
     // Leaving the overlay (end meeting, etc.) must disengage stealth typing —
     // otherwise the hook keeps swallowing keystrokes with the overlay hidden.
     // No-op if not engaged, or at cold-start where this fires with no session.
     this.stopStealthTyping();
-    const wasLauncher = this.currentWindowMode === 'launcher';
+    // An owed show still counts as leaving the overlay, so it gets the app
+    // activation below exactly as the Stop it was deferred from would have.
+    const wasLauncher = this.currentWindowMode === 'launcher' && !this.launcherShowOwed;
     this.currentWindowMode = 'launcher';
     KeybindManager.getInstance().setMode('launcher'); // Adapted from public PR #123 — verify premium interaction
 
@@ -2726,8 +2924,20 @@ export class WindowHelper {
     // is still up until the "Hide Overlay SECOND" block below.
     this.applyOverlayAuxVisibility(false);
 
-    // Show Launcher FIRST
-    if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
+    // Show Launcher FIRST (a hidden switch shows nothing: another window, the
+    // notepad, is still up, so there is no no-window gap to guard against)
+    if (hidden) {
+      this.launcherShowOwed = true;
+      this.setWindowVisible(false);
+    } else if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
+      this.launcherShowOwed = false;
+      // Minimized (the in-app button, Cmd+M): show() and showInactive() do
+      // not reliably bring a miniaturized window back on macOS, so restore it
+      // first and one Cmd+B is enough. Not on Windows: there show() and
+      // showInactive() (SW_SHOWNOACTIVATE) already restore a minimized
+      // window, and restore() would activate it, taking focus from the
+      // user's app on a ghost show.
+      if (process.platform === 'darwin' && this.launcherWindow.isMinimized()) this.launcherWindow.restore();
       if (process.platform === 'win32' && this.contentProtection) {
         // Opacity Shield: Show at 0 opacity first
         this.launcherWindow.setOpacity(0);
@@ -2744,15 +2954,20 @@ export class WindowHelper {
           }
         }, 60);
       } else {
+        // Hold the window in a local and re-check before focus(): an uncaught
+        // TypeError on the focus() line (3.2.1 main.js 526640, 9 macOS installs,
+        // mid-run) means the launcher was gone by the time show() returned. Cause
+        // unproven; a missed focus is harmless, a throw here kills the app.
+        const launcher = this.launcherWindow;
         // Restore opacity (may have been zeroed pre-screenshot by hideMainWindow)
-        this.launcherWindow.setOpacity(1);
-        this.launcherWindow.setContentProtection(this.contentProtection);
-        if (inactive) this.launcherWindow.showInactive();
-        else this.launcherWindow.show();
-        if (!inactive) this.launcherWindow.focus();
+        launcher.setOpacity(1);
+        launcher.setContentProtection(this.contentProtection);
+        if (inactive) launcher.showInactive();
+        else launcher.show();
+        if (!inactive && !launcher.isDestroyed()) launcher.focus();
       }
       this.lastLauncherShowInactive = requestedInactive;
-      this.isWindowVisible = true;
+      this.setWindowVisible(true);
     }
 
     // Hide Overlay SECOND
@@ -2781,6 +2996,7 @@ export class WindowHelper {
     if (
       process.platform === 'darwin' &&
       !inactive &&
+      !hidden &&
       !wasLauncher &&
       !this.appState.getUndetectable()
     ) {
@@ -2810,12 +3026,19 @@ export class WindowHelper {
     }
   }
 
+  /** Show the launcher a hidden switchToLauncher held back; false when none is owed. */
+  public showOwedLauncher(inactive?: boolean): boolean {
+    if (!this.launcherShowOwed || this.currentWindowMode !== 'launcher') return false;
+    this.switchToLauncher(inactive);
+    return true;
+  }
+
   // Simplified setWindowMode that just calls switchers
-  public setWindowMode(mode: 'launcher' | 'overlay', inactive?: boolean): void {
+  public setWindowMode(mode: 'launcher' | 'overlay', inactive?: boolean, opts?: { hidden?: boolean }): void {
     if (mode === 'launcher') {
-      this.switchToLauncher(inactive);
+      this.switchToLauncher(inactive, opts);
     } else {
-      this.switchToOverlay(inactive);
+      this.switchToOverlay(inactive, opts);
     }
   }
 

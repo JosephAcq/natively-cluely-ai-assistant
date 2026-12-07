@@ -18,14 +18,14 @@ import type {
   RetrievalPlan, ClaimRequirement, SourceType, Answerability, ClaimType,
 } from '../contracts/types';
 import { freezeTurnDecision } from '../contracts/types';
-import { resolveModePolicy, generalKnowledgeAllowed, type ModePolicy } from '../policies/mode-policy-registry';
+import { resolveModePolicy, generalKnowledgeAllowed, applyModeSourceContract, type ModePolicy, type ModeSourceContractInput } from '../policies/mode-policy-registry';
 import { resolveAnswerPolicy, type AnswerPolicy } from '../policies/answer-policy';
 import { CLAIM_AUTHORITY, claimAuthority } from '../policies/source-authority-policy';
 import { isRetrievalFixEnabled } from '../contracts/retrieval-flags';
 import { classifyTurn, isBareFollowUp, stripSttFillers, isProspectiveJobQuestion } from '../question/turn-classifier';
 import type { AnswerTrace, RetrievalAttemptTrace } from '../observability/answer-trace';
 import { mergeRewrittenEvidence, type QueryRewriter, type QueryRewriteOutcome } from '../retrieval/llm-query-rewrite';
-import { SMALL_CORPUS_MAX_TOKENS, WHOLE_PACK_MAX_TOKENS } from '../retrieval/mode-retrieval-port';
+import { SMALL_CORPUS_MAX_TOKENS, WHOLE_PACK_MAX_TOKENS, LARGE_PACK_EVIDENCE_TOKENS, LARGE_PACK_ACCEPTED_EVIDENCE } from '../retrieval/mode-retrieval-port';
 import { PROFILE_WHOLE_MAX_TOKENS } from '../retrieval/profile-retrieval-port';
 
 export interface AnswerRequest {
@@ -77,7 +77,7 @@ export interface AnswerRequest {
   attachedCorpusTokens?: number | null;
   /** Size and count of the profile documents the profile port hands over whole this turn
    *  (profile-retrieval-port profileWholeInfo). Set by the engine bridge; absent/null = retrieval as before. */
-  profileWhole?: { tokens: number; docs: number } | null;
+  profileWhole?: { tokens: number; docs: number; answersTokens?: number; resumeOnly?: boolean } | null;
   /**
    * One bounded fast-model call that restates the question in the vocabulary a
    * document would use (see retrieval/llm-query-rewrite.ts). Injected by the engine
@@ -106,6 +106,28 @@ export interface AnswerRequest {
    * mode's files, so source isolation is unchanged.
    */
   extraAllowedSourceTypes?: SourceType[];
+
+  /**
+   * The mode's source contract (F-ACC-05): a DELIBERATE reference-files-first
+   * choice promotes the reference files above the mode's own first source. See
+   * applyModeSourceContract. Absent → the mode policy alone, as before.
+   */
+  modeSourceContract?: ModeSourceContractInput | null;
+
+  /**
+   * The caller wants this turn's evidence for a prompt of its own and is not a
+   * turn of the answer conversation (Brainstorm). orchestrate() then leaves the
+   * session's conversation state as it found it.
+   */
+  keepConversationState?: boolean;
+  /**
+   * The question is complete as it stands: it is not resolved against the
+   * session's previous exchange. Set for the app's own ask about a screenshot
+   * (llm/screenPressQuestion SCREEN_PRESS_ASK): the question before it is the one
+   * that gave way, and a "help me with…" ask was rewritten into "how to phrase the
+   * answer to <that question>", which put it back.
+   */
+  standaloneQuestion?: boolean;
 }
 
 export interface RetrievalPort {
@@ -256,6 +278,7 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
   if (extra.length) {
     policy = { ...policy, allowedSourceTypes: [...policy.allowedSourceTypes, ...extra] };
   }
+  policy = applyModeSourceContract(policy, req.modeSourceContract);
 
   const q = resolveQuestion(req);
 
@@ -320,7 +343,48 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
     && !cls.questionTypes.includes('META_REQUEST')
     && policy.retrievalPolicy.enabled
     && policy.allowedSourceTypes.includes('REFERENCE_FILE');
-  const retrieves = cls.shouldRetrieve || sourcePrimaryTurn;
+  // A PROFILE THAT FITS is read on such a turn too (2026-10-12). The rule above
+  // leaves out a turn whose only documents are the résumé and the job
+  // description, so in the two profile modes a question the classifier answers
+  // from general knowledge read nothing from them. Measured on the benchmark's
+  // development and challenge questions (Looking for work, 95 turns): 5 took
+  // this path with a profile loaded, 3 of them asked for something the profile
+  // states, and all 3 were answered without it: typed "fernlatch speed numbers,
+  // before and after" with the résumé loaded gave "I don't have Fernlatch
+  // performance numbers in front of me"; typed "whats the on call setup for
+  // this job" with the posting loaded gave "I'll confirm the rotation". On the
+  // turns that did retrieve, 11 % of such questions went wrong. Only the modes
+  // that hydrate the user's own profile, only when the profile is handed over
+  // whole (PROFILE_WHOLE_MAX_TOKENS), and never for a coding or design task,
+  // which keeps its prompt free of the résumé (deep-run 2, issue 5). No claim
+  // is added: the turn stays FAST and what the evidence may support is unchanged.
+  // A request for code the classifier did not type as a coding task ("implement two sum in python and explain the
+  // complexity" matches none of its patterns) is kept out as well: conservative, a miss here only leaves the turn as it was.
+  const CODE_ASK_RE = /\b(implement|write|code|coding|program|function|algorithm|complexity|big[- ]?o|leetcode|python|javascript|typescript|java|kotlin|golang|rust|sql|regex)\b/i;
+  const profileFits = !!req.profileWhole
+    && req.profileWhole.docs > 0 && req.profileWhole.tokens > 0 && req.profileWhole.tokens <= PROFILE_WHOLE_MAX_TOKENS;
+  // The user's own answers (profile-retrieval-port, THE USER'S OWN ANSWERS) are
+  // handed over whole on every turn that reads the profile, whatever the résumé's
+  // size: a few hundred tokens, capped per answer (services/knowledge/ownAnswers.ts).
+  // They used to ride only with a résumé that fits, and measured with a résumé too
+  // large for that, or with none, 6 of 15 interview phrasings never reached the
+  // answer the user saved ("Why are you looking for a new role?", "What are you
+  // looking for in base?", "Are you open to relocating?"): the classifier sent
+  // them to general knowledge, or planned the résumé alone.
+  const ownAnswersTokens = policy.allowedSourceTypes.includes('PROFILE_FACT') && policy.profileSources.includes('PROFILE_FACT')
+    ? Math.max(0, Number(req.profileWhole?.answersTokens) || 0) : 0;
+  const answersFit = ownAnswersTokens > 0 && ownAnswersTokens <= PROFILE_WHOLE_MAX_TOKENS;
+  const profilePrimaryTurn = cls.path === 'FAST' && !cls.shouldRetrieve
+    && (profileFits || answersFit) && policy.profileSources.length > 0
+    && !cls.questionTypes.includes('META_REQUEST')
+    && !cls.questionTypes.includes('CODING_TASK') && !cls.questionTypes.includes('SYSTEM_DESIGN')
+    && !CODE_ASK_RE.test(q.resolved)
+    && policy.retrievalPolicy.enabled;
+  const readWithWholeProfile = (t: SourceType): boolean =>
+    (profileFits && (t === 'RESUME' || (t === 'JOB_DESCRIPTION' && !req.profileWhole?.resumeOnly))) || (t === 'PROFILE_FACT' && answersFit);
+  const profilePrimaryTypes: SourceType[] = profilePrimaryTurn
+    ? policy.allowedSourceTypes.filter(readWithWholeProfile) : [];
+  const retrieves = cls.shouldRetrieve || sourcePrimaryTurn || profilePrimaryTypes.length > 0;
   const multiFile = (req.attachedSourceCount ?? 0) >= 2 && retrieves;
 
   // A GENERAL question in a LIVE MEETING still reads the meeting (2026-09-24).
@@ -350,20 +414,29 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
     && typeof req.attachedCorpusTokens === 'number'
     && req.attachedCorpusTokens > SMALL_CORPUS_MAX_TOKENS && req.attachedCorpusTokens <= WHOLE_PACK_MAX_TOKENS;
   const packFiles = wholePack ? Math.max(1, req.attachedSourceCount ?? 1) : 0;
+  // A pack LARGER than the whole-pack size is retrieved with the larger
+  // LARGE_PACK_EVIDENCE_TOKENS budget (F-LAT-09, measured 2026-11-14: more of
+  // the needed passages than the policy's 1,600-2,400 tokens); the accepted-item
+  // floor rises with it or the budget could not be filled.
+  const largePack = retrieves && req.hasAttachedDocuments === true && req.profileOnlyDocuments !== true
+    && typeof req.attachedCorpusTokens === 'number' && req.attachedCorpusTokens > WHOLE_PACK_MAX_TOKENS;
   // The résumé and the job description, each handed over whole by the profile
   // port (PROFILE_WHOLE_MAX_TOKENS), ride on top in the same way: one item per
   // document, the budget grown by their size, and the pack keeps its own room.
   const wholeProfile = retrieves && !!req.profileWhole
     && req.profileWhole.docs > 0 && req.profileWhole.tokens > 0 && req.profileWhole.tokens <= PROFILE_WHOLE_MAX_TOKENS;
-  const profileDocs = wholeProfile ? (req.profileWhole as { docs: number }).docs : 0;
-  const acceptedBase = (multiFile
+  const wholeAnswers = retrieves && answersFit;
+  const wholeAnswersTokens = wholeAnswers ? ownAnswersTokens : 0;
+  const profileDocs = (wholeProfile ? (req.profileWhole as { docs: number }).docs : 0) + (wholeAnswers ? 1 : 0);
+  const acceptedBase = Math.max(multiFile
     ? Math.max(policy.retrievalPolicy.maximumAcceptedEvidence, MULTI_FILE_EVIDENCE.accepted)
-    : policy.retrievalPolicy.maximumAcceptedEvidence) + packFiles + profileDocs;
+    : policy.retrievalPolicy.maximumAcceptedEvidence, largePack ? LARGE_PACK_ACCEPTED_EVIDENCE : 0) + packFiles + profileDocs;
 
   // A source-primary turn reads the reference files, plus the meeting when one
   // is live (the meeting rule above would otherwise have been the whole plan).
   const fastTurnSources: SourceType[] = [
     ...(sourcePrimaryTurn ? ['REFERENCE_FILE' as SourceType] : []),
+    ...profilePrimaryTypes,
     ...(meetingContextForGeneralTurn ? ['MEETING_TRANSCRIPT' as SourceType] : []),
   ];
 
@@ -379,7 +452,9 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
   // a profile loaded had no résumé in the prompt. No claim is added: what the
   // evidence may SUPPORT is unchanged, only what is in view.
   const fittingTypes: SourceType[] = retrieves ? [
-    ...(wholeProfile ? policy.allowedSourceTypes.filter((t) => t === 'RESUME' || t === 'JOB_DESCRIPTION') : []),
+    // Only the documents that go whole: with the résumé alone (`resumeOnly`), the job description is planned only
+    // when the question plans it, and read in passages.
+    ...policy.allowedSourceTypes.filter((t) => (wholeProfile && (t === 'RESUME' || (t === 'JOB_DESCRIPTION' && !req.profileWhole?.resumeOnly))) || (wholeAnswers && t === 'PROFILE_FACT')),
     ...(packFits && req.hasAttachedDocuments === true && req.profileOnlyDocuments !== true
       && policy.allowedSourceTypes.includes('REFERENCE_FILE') ? ['REFERENCE_FILE' as SourceType] : []),
   ] : [];
@@ -435,17 +510,20 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
     maximumAcceptedEvidence: acceptedBase * (cls.exhaustive && cls.shouldRetrieve ? 3 : 1),
     // A whole small corpus must fit next to the meeting's evidence, or the
     // packer drops the file outright (it skips an item that does not fit).
-    ...(multiFile || (smallCorpus && retrieves) || wholePack || wholeProfile
+    ...(multiFile || (smallCorpus && retrieves) || wholePack || largePack || wholeProfile || wholeAnswers
       ? { evidenceTokens: Math.max(
         policy.contextBudget.evidenceTokens,
         multiFile ? MULTI_FILE_EVIDENCE.tokens : 0,
+        largePack ? LARGE_PACK_EVIDENCE_TOKENS : 0,
         smallCorpus && retrieves ? (req.attachedCorpusTokens as number) + SMALL_CORPUS_EVIDENCE_HEADROOM : 0,
       ) + (wholePack ? (req.attachedCorpusTokens as number) + WHOLE_PACK_ITEM_OVERHEAD * packFiles : 0)
-        + (wholeProfile ? (req.profileWhole as { tokens: number }).tokens + PROFILE_WHOLE_ITEM_OVERHEAD * profileDocs : 0) }
+        + (wholeProfile ? (req.profileWhole as { tokens: number }).tokens : 0)
+        + wholeAnswersTokens + PROFILE_WHOLE_ITEM_OVERHEAD * profileDocs }
       : {}),
     timeoutMs: cls.exhaustive && cls.shouldRetrieve ? 2400 : 1200,
     ...(cls.exhaustive && cls.shouldRetrieve ? { exhaustive: true } : {}),
     ...(wholeProfile ? { wholeProfile: true } : {}),
+    ...(wholeAnswers ? { wholeOwnAnswers: true } : {}),
   };
 
   return freezeTurnDecision({
@@ -878,9 +956,18 @@ export function evaluateAnswerability(
     (req.authoritativeSources ?? []).some((s) => plannedTypes.has(s));
   const family = (req: ClaimRequirement): string =>
     plannable(req) && String(req.claimType).startsWith('JOB_') ? 'job' : 'user';
+  // ONE clause, ONE key (F-ACC-03, 2026-11-13). The classifier records a
+  // claim's clause from its LOWER-CASED question, while a claim without a
+  // clause falls back to the resolved question as asked — so one clause was
+  // two subjects that differed only in case. In a live meeting the reference
+  // file satisfied the document claim and the meeting claim sat alone in the
+  // other group: a fact in the pack read PARTIAL (P2-s16b, "What is the
+  // retention window for raw spans in Orion?"). Case, spacing and the closing
+  // punctuation never make a different subject.
+  const subjectKey = (s: string): string => s.toLowerCase().replace(/\s+/g, ' ').replace(/[\s?!.]+$/, '').trim();
   const bySubject = new Map<string, typeof required>();
   for (const req of required) {
-    const subject = `${req.subject ?? decision.resolvedQuestion} ${family(req)}`;
+    const subject = `${subjectKey(req.subject ?? decision.resolvedQuestion)} ${family(req)}`;
     if (!bySubject.has(subject)) bySubject.set(subject, []);
     bySubject.get(subject)!.push(req);
   }
@@ -998,7 +1085,7 @@ export async function orchestrate(
   try {
     const { resolveAgainstSession, getConversationState } = require('../question/conversation-state-store');
     const rawQ = originalQuestion;
-    if (rawQ) {
+    if (rawQ && !req.standaloneQuestion) {
       const priorState = getConversationState(req.sessionId);
       priorDecision = priorState?.previousDecision;
       // T7: pass this turn's scope so a topic from the PREVIOUS meeting/mode
@@ -1428,7 +1515,11 @@ export async function orchestrate(
   // Advance conversation state so the NEXT turn's bare follow-up can resolve.
   // Question + evidence identity only; the transport appends the answer
   // summary after the stream completes (recordAnswerSummary).
-  try {
+  //
+  // Not for a caller that only borrows the retrieval (keepConversationState):
+  // it is not a turn of the answer conversation, and advancing would drop the
+  // last answer's summary, which is what "explain that" resolves against.
+  if (!req.keepConversationState) try {
     const { advanceConversationState } = require('../question/conversation-state-store');
 
     // Record this turn's source-precedence outcome (Pattern F). Derived from

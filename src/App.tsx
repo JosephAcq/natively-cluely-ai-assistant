@@ -11,11 +11,16 @@ import StartupSequence from "./components/StartupSequence"
 import { EXIT_MS, launcherLanding } from "./components/startup/splashTimeline"
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion"
 import UpdateBanner from "./components/UpdateBanner"
+import MeetingOfferToast from "./components/MeetingOfferToast"
 import { NativelyQuotaBanner } from "./components/NativelyQuotaBanner"
 import { useTrialExpiry }       from "./components/trial/useTrialExpiry"
+import { TrialMeterToaster }    from "./components/trial/TrialMeterToaster"
 import type { TrialUsage, TrialLimits } from './types/nativelyUsage';
 import { FreeTrialModal }       from "./components/trial/FreeTrialModal"
+import { usageForEndedCard }    from "./lib/trial/endedTrialUsage.mjs"
 import { OrchestratorProvider, OrchestratedToasterHost, setUserState as setOrchestratorUserState, emitOrchestratorEvent } from "./components/onboarding/OrchestratedToasterHost"
+import { LauncherGuide } from "./components/guide/LauncherGuide"
+import { dispatchGuide, useGuide } from "./components/guide/useGuide"
 // NOTE: explicit `.ts` extension is load-bearing. Vite's default resolver
 // tries `.mjs` before `.ts` (see DEFAULT_EXTENSIONS in vite/dist/node/constants.js),
 // and this directory also has an `orchestrator.mjs` companion (kept for
@@ -29,11 +34,11 @@ import { OrchestratorProvider, OrchestratedToasterHost, setUserState as setOrche
 // unmounting the whole tree — the black-screen root cause. Do not remove
 // the extension.
 import { getOrchestrator } from "./lib/onboarding/orchestrator.ts"
-import { isInternalCaptureDevice } from "../electron/audio/audioDeviceSelection.mjs"
+import { savedMeetingAudio } from "./lib/startMeetingRequest"
 import { ProviderChangeNotice, type EmbeddingDegradedNotice } from "./components/ProviderChangeNotice"
 import { clampOverlayOpacity, OVERLAY_OPACITY_DEFAULT, getDefaultOverlayOpacity } from "./lib/overlayAppearance"
-import { getMeetingInterfaceTheme, type MeetingInterfaceTheme } from './lib/meetingInterfaceTheme'
-import { permissionsNeedAttention } from './lib/permissionAttentionPolicy.mjs'
+import { getMeetingInterfaceTheme, resolveMeetingInterfaceTheme, type MeetingInterfaceTheme } from './lib/meetingInterfaceTheme'
+import { requiredPermissionsGranted, startupPermissionsAttention } from './lib/permissionsCardPolicy.mjs'
 import { collectRendererLegacy } from './lib/cards/rendererLegacy.mjs'
 import { resetRendererTrialClaim } from './lib/trialCampaign.mjs'
 import { cardInputsFromSources } from './lib/cards/cardInputs.mjs'
@@ -154,16 +159,25 @@ const App: React.FC = () => {
     // Let's protect initialization to ensure single run per window.
     // The service handles single-init, but let's be thoughtful about WHICH window tracks "App Open".
     // Launcher is the main entry. Overlay is the "Assistant".
-
-    analytics.initAnalytics();
-
-    if (isLauncherWindow || isDefault) {
-      analytics.trackAppOpen();
-    }
-
-    if (isOverlayWindow) {
-      analytics.trackAssistantStart();
-    }
+    //
+    // Undetectable mode first (audit 2026-12-02): every window reads it before
+    // gtag.js is loaded, and follows later switches, so no window talks to
+    // Google while the app is undetectable. Only the launcher used to set it,
+    // after analytics had already started everywhere.
+    let cancelled = false;
+    void analytics.startAnalytics(window.electronAPI?.getUndetectable).then((running) => {
+      if (cancelled || !running) return;
+      if (isLauncherWindow || isDefault) {
+        analytics.trackAppOpen();
+      }
+      if (isOverlayWindow) {
+        analytics.trackAssistantStart();
+      }
+    });
+    const removeUndetectableListener = window.electronAPI?.onUndetectableChanged?.((undetectable) => {
+      analytics.setUndetectable(undetectable);
+      if (!undetectable) analytics.initAnalytics();
+    });
 
     // Cleanup / Session End
     const handleUnload = () => {
@@ -177,6 +191,8 @@ const App: React.FC = () => {
 
     window.addEventListener('beforeunload', handleUnload);
     return () => {
+      cancelled = true;
+      removeUndetectableListener?.();
       window.removeEventListener('beforeunload', handleUnload);
     };
   }, [isLauncherWindow, isOverlayWindow, isDefault]);
@@ -298,6 +314,11 @@ const App: React.FC = () => {
   // motion, the launcher keeps its plain fade-up instead.
   const cameFromWelcome = useRef(false);
   if (showWelcome) cameFromWelcome.current = true;
+  // The first-run Welcome happened this launch: the permissions card may be
+  // followed by one more card (src/lib/onboarding/launchSession.mjs).
+  useEffect(() => {
+    if (showWelcome && (isLauncherWindow || isDefault)) setOrchestratorUserState({ welcomeThisLaunch: true });
+  }, [showWelcome, isLauncherWindow, isDefault]);
   const launcherLands = !cameFromWelcome.current && !reduceManagerMotion;
   const launcherLanded = useRef(false);
   const landLauncher = useCallback((el: HTMLDivElement | null) => {
@@ -347,6 +368,28 @@ const App: React.FC = () => {
   const openLauncherMeeting = useCallback((id: string) => {
     setIsSettingsOpen(false);
     setLauncherRequest({ kind: 'meeting', id, seq: Date.now() });
+  }, []);
+  // The first-run guide's step 8: Settings closed, the Launcher back on Home.
+  const openLauncherHome = useCallback(() => {
+    setIsSettingsOpen(false);
+    setLauncherRequest({ kind: 'home', seq: Date.now() });
+  }, []);
+  // The notes window's "Open meeting" after Stop (main sends it to the launcher only).
+  useEffect(() => {
+    const off = window.electronAPI?.onLauncherOpenMeeting?.((id) => { if (id) openLauncherMeeting(id); });
+    return () => { off?.(); };
+  }, [openLauncherMeeting]);
+  // The calendar reminder's "Running late" (main sends it to the launcher
+  // only): received here, where it is always mounted, so it lands even with a
+  // meeting's page or Settings open. The Launcher goes back to its list and
+  // opens the draft (assist/AssistToday.tsx).
+  useEffect(() => {
+    const off = window.electronAPI?.onAssistReminderDraft?.((req) => {
+      if (!req?.event?.id) return;
+      setIsSettingsOpen(false);
+      setLauncherRequest({ kind: 'reminder-draft', event: req.event, draftKind: req.kind ?? 'running_late', seq: Date.now() });
+    });
+    return () => { off?.(); };
   }, []);
 
   const openModesExclusive = useCallback(() => {
@@ -450,6 +493,11 @@ const App: React.FC = () => {
   const [showTrialExpiredModal, setShowTrialExpiredModal] = useState(() =>
     import.meta.env.DEV && new URLSearchParams(window.location.search).has('forceTrialEnded')
   );
+  // The last live trial the launcher saw, kept past its end for the ended
+  // card's usage sentence, and what ended it.
+  const lastSeenTrialRef = useRef<typeof activeTrial>(null);
+  useEffect(() => { if (activeTrial) lastSeenTrialRef.current = activeTrial; }, [activeTrial]);
+  const [trialEndedReason, setTrialEndedReason] = useState<'clock' | 'allowance'>('clock');
   // The card is due (expired at launch) but still inside its 10 s delay: it
   // already owns the card slot, so no other card can open under it.
   const [trialEndedDue, setTrialEndedDue] = useState(false);
@@ -462,7 +510,8 @@ const App: React.FC = () => {
     }).catch(() => {});
   }, []);
   // Launcher only, like the trial poll (toaster policy §7.5). Nothing is drawn
-  // here: the time left is on the trial card in Settings › Plans.
+  // here: the time left is on Home's small trial card (TrialMeterToaster) and
+  // on the trial card in Settings › Plans.
   useTrialExpiry(
     !isolateGlobalSurfaces && (isLauncherWindow || isDefault) && activeTrial ? activeTrial.expiresAt : null,
     handleTrialClockExpired,
@@ -493,6 +542,33 @@ const App: React.FC = () => {
     [orch],
   );
   const orchState = useSyncExternalStore(orchSubscribe, orchSnapshot);
+  // The update card is a full-window card too (2026-11-09): it opens only when
+  // nothing else holds the screen, and while open it holds the card
+  // scheduler's one slot, so no onboarding card opens over it.
+  const updateCardMayOpen = !showStartup && showWelcome === false && !isSettingsOpen && !isManagerOpen
+    && !showTrialExpiredModal && !trialEndedDue && !orchState?.activeToasterId;
+  const claimUpdateSlot = useCallback((force?: boolean) => (orch ? orch.claimExternalCard('update', { force }) : true), [orch]);
+  const releaseUpdateSlot = useCallback(() => { orch?.releaseExternalCard('update'); }, [orch]);
+  // First-run guide (components/guide/LauncherGuide.tsx). While it runs it holds
+  // the card slot, so no other card opens over it, and the trial-ended card
+  // waits: the guide jumps to its plans step, which says the same thing in
+  // place. The card is only deferred, so it still opens if the guide ends
+  // with the trial still over.
+  const guide = useGuide();
+  const guideHoldsScreen = (isLauncherWindow || isDefault) && guide.state?.status === 'active';
+  useEffect(() => {
+    if (!orch || !guideHoldsScreen) return;
+    // The slot may be taken (an update card, or the trial-ended flag not yet
+    // cleared): keep asking each time the orchestrator changes until it is ours.
+    let held = orch.claimExternalCard('first_run_guide', { force: true });
+    const off = held ? undefined : orch.subscribe(() => {
+      if (!held) held = orch.claimExternalCard('first_run_guide', { force: true });
+    });
+    return () => { off?.(); orch.releaseExternalCard('first_run_guide'); };
+  }, [orch, guideHoldsScreen]);
+  useEffect(() => {
+    if (guideHoldsScreen && (showTrialExpiredModal || trialEndedDue)) dispatchGuide({ type: 'trial_out' });
+  }, [guideHoldsScreen, showTrialExpiredModal, trialEndedDue]);
   // ── Card scheduler inputs (toaster policy) ──────────────────────────────
   // What decides which card is relevant (keys, plan, profile, JD, trial,
   // extension, quota) is read live and re-read whenever it can have changed;
@@ -507,17 +583,20 @@ const App: React.FC = () => {
     let refreshSeq = 0;
     const refresh = async () => {
       const mine = ++refreshSeq;
-      const [creds, licence, profile, trialLocal, extension] = await Promise.all([
+      const [creds, licence, profile, trialLocal, extension, lastCheckout, funnelEnabled] = await Promise.all([
         api?.getStoredCredentials?.().catch(() => undefined),
         api?.licenseGetDetails?.().catch(() => undefined),
         api?.profileGetStatus?.().catch(() => undefined),
         api?.getLocalTrial?.().catch(() => undefined),
         api?.phoneMirrorGetInfo?.().catch(() => undefined),
+        // An older preload has no such call, and a failed read proves nothing: either way left out.
+        api?.funnelLastCheckout?.().catch(() => undefined),
+        api?.funnelEnabled?.().catch(() => undefined),
       ]);
       const usage = creds?.hasNativelyKey ? await api?.getNativelyUsage?.().catch(() => undefined) : undefined;
       if (disposed || mine !== refreshSeq) return;
       setOrchestratorUserState({
-        ...cardInputsFromSources({ creds, licence, profile, trialLocal, extension, usage }),
+        ...cardInputsFromSources({ creds, licence, profile, trialLocal, extension, usage, lastCheckout, funnelEnabled }),
         adsAvailable: PREMIUM_ADS_AVAILABLE,
       });
     };
@@ -572,8 +651,8 @@ const App: React.FC = () => {
   // The Trial ended card owns the screen while it is open.
   useEffect(() => {
     if (!isLauncherWindow && !isDefault) return;
-    setOrchestratorUserState({ trialEndedOpen: showTrialExpiredModal || trialEndedDue });
-  }, [showTrialExpiredModal, trialEndedDue, isLauncherWindow, isDefault]);
+    setOrchestratorUserState({ trialEndedOpen: (showTrialExpiredModal || trialEndedDue) && !guideHoldsScreen });
+  }, [showTrialExpiredModal, trialEndedDue, guideHoldsScreen, isLauncherWindow, isDefault]);
 
   // Start the onboarding orchestrator (launcher window only). Stages are
   // registered lazily; the drain loop only runs while foreground + homepage
@@ -828,6 +907,16 @@ const App: React.FC = () => {
     // Listen for trial-ended event (emitted by trial:end-byok IPC)
     const removeTrialListener = window.electronAPI?.onTrialEnded?.((data) => {
       setActiveTrial(null);
+      // The trial's AI allowance ran out before its clock (main:
+      // endTrialForUsedAllowance): the same end as at 30 minutes, card included,
+      // now rather than at the next poll.
+      if (data?.choice === 'allowance') {
+        setTrialEndedReason('allowance');
+        if (data.showEndedCard && ownsTrialClock) setShowTrialExpiredModal(true);
+        if (trialEndedTimer) { clearTimeout(trialEndedTimer); trialEndedTimer = null; }
+        if (trialPollId) { clearInterval(trialPollId); trialPollId = null; }
+        return;
+      }
       // The BYOK exit is announced while its card is still Cleaning up; that
       // card closes itself once the user leaves "All set". Every other ending
       // (a licence or key superseded the trial) takes the card away.
@@ -880,10 +969,20 @@ const App: React.FC = () => {
 
       const maybeCheck = window.electronAPI?.checkPermissions;
       if (maybeCheck) {
+        // How often the card was closed while a permission was still missing
+        // (permissionsCardPolicy.mjs): it waits 7 days after a close and stops
+        // coming back at launch after the third. Read alongside the check; an
+        // unreadable record counts as never closed.
+        const cardRecord = Promise.resolve(window.electronAPI?.permissionsCardGet?.()).catch(() => null);
         maybeCheck()
-          .then((p) => {
+          .then(async (p) => {
+            const record = await cardRecord;
+            // Everything granted: a permission that breaks later starts afresh.
+            if (requiredPermissionsGranted(p) && record && record.dismissals > 0) {
+              window.electronAPI?.permissionsCardRecord?.('granted')?.catch?.(() => {});
+            }
             setOrchestratorUserState({
-              permissionsNeedAttention: permissionsNeedAttention(p),
+              permissionsNeedAttention: startupPermissionsAttention(p, record, Date.now()),
               extensionSupported: true, // updated by phoneMirrorGetInfo below
             });
           })
@@ -1067,7 +1166,7 @@ const App: React.FC = () => {
     const handleStorage = () => setMeetingInterfaceThemeState(getMeetingInterfaceTheme());
     window.addEventListener('storage', handleStorage);
     const unsubscribeIpc = window.electronAPI?.onMeetingInterfaceThemeChanged?.((theme) => {
-      const valid: MeetingInterfaceTheme[] = ['default', 'liquid-glass', 'modern'];
+      const valid: MeetingInterfaceTheme[] = ['default', 'liquid-glass', 'modern', 'lavender'];
       if (valid.includes(theme as MeetingInterfaceTheme)) {
         setMeetingInterfaceThemeState(theme as MeetingInterfaceTheme);
       }
@@ -1101,38 +1200,10 @@ const App: React.FC = () => {
   const handleStartMeeting = async (calendar?: { title: string; calendarEventId: string }) => {
     const linked = calendar && typeof calendar === 'object' && typeof calendar.calendarEventId === 'string' ? calendar : undefined;
     try {
-      // Self-heal a poisoned preference. Until the picker started filtering
-      // them, Natively's own system-audio tap aggregate could be enumerated as
-      // an input device (private CoreAudio aggregates are hidden from other
-      // processes, not from ours) and saved here. It is not a microphone and
-      // never exists at mic-start time, so every meeting failed with
-      // "Input device 'NativelySystemAudioTap' not found". Main falls back to
-      // the default either way; dropping the key stops the stale value from
-      // being shown as the user's choice in Settings forever.
-      let inputDeviceId = localStorage.getItem('preferredInputDeviceId');
-      if (isInternalCaptureDevice(inputDeviceId)) {
-        console.warn(`[App] Discarding saved input device "${inputDeviceId}" — it is one of Natively's own capture devices, not a microphone.`);
-        localStorage.removeItem('preferredInputDeviceId');
-        inputDeviceId = null;
-      }
-      let outputDeviceId = localStorage.getItem('preferredOutputDeviceId');
-      // SCK is a macOS-only backend (ScreenCaptureKit + CoreAudio Process Tap
-      // live in the Rust speaker module under #[cfg(target_os = "macos")]).
-      // F-003 hid the toggle UI on Windows, but the localStorage key can be
-      // present on a Windows machine via cross-OS sync or restored backup —
-      // routing "sck" as an outputDeviceId then hands the Windows speaker
-      // module an unknown WASAPI device id and silently breaks system audio.
-      // Defense-in-depth: also require isMac at the consumer.
-      const useExperimentalSck = isMac && localStorage.getItem('useExperimentalSckBackend') === 'true';
-
-      // Override output device ID to force SCK if experimental mode is enabled
-      // Default to CoreAudio unless experimental is enabled
-      if (useExperimentalSck) {
-        console.log("[App] Using ScreenCaptureKit backend (Experimental).");
-        outputDeviceId = "sck";
-      } else if (isMac) {
-        console.log("[App] Using CoreAudio backend (Default).");
-      }
+      // The saved microphone and speaker, as Resume asks for them too
+      // (lib/startMeetingRequest.ts: drops Natively's own tap aggregate saved
+      // as a microphone, and 'sck' only on macOS with the experimental switch).
+      const { inputDeviceId, outputDeviceId } = savedMeetingAudio();
 
       const meetingRetention = await window.electronAPI.getMeetingRetention?.().catch(() => 'forever');
       const result = await window.electronAPI.startMeeting({
@@ -1155,8 +1226,10 @@ const App: React.FC = () => {
         // the "I press Start Natively and nothing happens" report.
         if (result.code === 'mic-permission-denied') {
           // Route through the orchestrator: mark permissions as needing
-          // attention so the permissions stage becomes re-eligible.
-          setOrchestratorUserState({ permissionsNeedAttention: true });
+          // attention so the permissions stage becomes re-eligible. The user
+          // asked for a meeting, so neither a put-off card nor this launch's
+          // one-card limit holds it back.
+          setOrchestratorUserState({ permissionsNeedAttention: true, permissionsRecoveryRequested: true });
         }
       }
     } catch (err) {
@@ -1167,7 +1240,7 @@ const App: React.FC = () => {
       // serialized error .code across ipcRenderer.invoke — keep the recovery
       // working so the denial never regresses to a silent failure.
       if ((err as { code?: string })?.code === 'mic-permission-denied') {
-        setOrchestratorUserState({ permissionsNeedAttention: true });
+        setOrchestratorUserState({ permissionsNeedAttention: true, permissionsRecoveryRequested: true });
       }
     }
   };
@@ -1214,7 +1287,9 @@ const App: React.FC = () => {
     setIsProcessingMeeting(true);
   };
 
-  const interfaceThemeAttribute = meetingInterfaceTheme === 'default' ? undefined : meetingInterfaceTheme;
+  // What the overlay paints for the pick: Default is Lavender.
+  const paintedInterfaceTheme = resolveMeetingInterfaceTheme(meetingInterfaceTheme, isLight ? 'light' : 'dark');
+  const interfaceThemeAttribute = paintedInterfaceTheme === 'default' ? undefined : paintedInterfaceTheme;
 
   // Render Logic
   if (isCropperWindow) {
@@ -1297,7 +1372,7 @@ const App: React.FC = () => {
                   <NativelyInterface
                     onMeetingEnded={handleMeetingEnded}
                     overlayOpacity={overlayOpacity}
-                    interfaceTheme={meetingInterfaceTheme}
+                    interfaceTheme={paintedInterfaceTheme}
                   />
                 </React.Suspense>
               </div>
@@ -1314,6 +1389,41 @@ const App: React.FC = () => {
   return (
     <ErrorBoundary context="Launcher">
     <div className="h-full min-h-0 w-full relative bg-transparent">
+      {/* BOOT BACKDROP (Windows/Linux only) — the one thing that paints the
+          window while nothing else does. The launcher is created transparent
+          with a TRANSPARENT native backgroundColor off-mac (WindowHelper's
+          createWindow) so the 16px CSS corner radius isn't painted over by a
+          square opaque rect. That left the splash→launcher handoff with
+          nothing behind it: AnimatePresence renders both children at once, so
+          for ~0.6s the exiting splash (opacity→0) and the entering launcher
+          (opacity 0→1, scale .99→1, y 8→0) are BOTH part-transparent and the
+          window showed the desktop straight through — "everything goes
+          transparent, then the launcher appears". The entering launcher's
+          scale/translate also leave the window's edges bare for that whole
+          animation, so fixing the opacity alone would not cover it.
+
+          This restores exactly what the opaque native backgroundColor used to
+          cover, but INSIDE body's rounded clip, so the corners survive.
+
+          macOS is excluded deliberately: there the window keeps its opaque
+          black backgroundColor (the OS rounds the frame itself) and
+          'under-window' vibrancy paints the material behind the UI — a black
+          layer here would sit on top of that material and kill it.
+
+          data-opacity-preview-surface so the Interface Opacity live preview
+          hides this along with every other opaque surface; without it the
+          preview would show black instead of the real desktop on Windows.
+          -z-10 keeps it beneath every sibling no matter what framer-motion
+          leaves on their transform (a transformed element paints with the
+          positioned group, an untransformed one does not — DOM order alone is
+          not a stable answer here). */}
+      {!isMac && (
+        <div
+          data-opacity-preview-surface=""
+          aria-hidden="true"
+          className="absolute inset-0 -z-10 bg-[#000000] pointer-events-none"
+        />
+      )}
       {/* data-opacity-preview-surface: queried (via querySelectorAll, not by
           id — there are two separate blocks below) by SettingsOverlay's
           startPreviewingOpacity/stopPreviewingOpacity so the Interface
@@ -1484,8 +1594,12 @@ const App: React.FC = () => {
       />
 
       <div data-opacity-preview-surface="">
-        {!isolateGlobalSurfaces && <UpdateBanner />}
+        {!isolateGlobalSurfaces && <UpdateBanner canOpen={updateCardMayOpen} claimSlot={claimUpdateSlot} releaseSlot={releaseUpdateSlot} />}
         {!isolateGlobalSurfaces && <NativelyQuotaBanner />}
+        {/* A call was detected: Start / Not now, and the countdown when Start automatically is on. */}
+        {!isolateGlobalSurfaces && (isLauncherWindow || isDefault) && <MeetingOfferToast />}
+        {/* The running trial's clock and its two allowances, on Home only. */}
+        {!isolateGlobalSurfaces && (isLauncherWindow || isDefault) && <TrialMeterToaster trial={activeTrial} ready={isAppReady && !showTrialExpiredModal} onSeePlans={() => openSettingsExclusive('plans')} />}
 
         {/* Orchestrated onboarding toasters (single-slot, controlled by OnboardingOrchestrator) */}
         {/* Not under the first-launch welcome: its cards follow Get started. */}
@@ -1494,12 +1608,18 @@ const App: React.FC = () => {
             <OrchestratedToasterHost onOpenSettings={openSettingsExclusive} onOpenProfile={openProfileExclusive} />
           </OrchestratorProvider>
         )}
+        {/* The first-run guide's launcher steps (1 and 5), after the Plans card. */}
+        {!isolateOnboarding && showWelcome === false && (isLauncherWindow || isDefault) && (
+          <LauncherGuide onOpenSettings={openSettingsExclusive} onOpenMeeting={openLauncherMeeting} onShowHome={openLauncherHome} />
+        )}
 
 
         {/* Post-trial upgrade modal — shown when trial expires */}
-        {!isolateModals && (isLauncherWindow || isDefault) && showTrialExpiredModal && (
+        {!isolateModals && (isLauncherWindow || isDefault) && showTrialExpiredModal && !guideHoldsScreen && (
           <FreeTrialModal
-            usage={activeTrial?.usage ?? { ai: 0, ai_tokens: 0, stt_seconds: 0, search: 0 }}
+            // activeTrial is already cleared when the card opens: the last
+            // figures seen, never zeros (src/lib/trial/endedTrialUsage.mjs).
+            usage={activeTrial?.usage ?? usageForEndedCard(lastSeenTrialRef.current, trialEndedReason)}
             onByok={async (opts) => {
               // A wipe that did not finish must not read as "All set": the card
               // shows the error with Try again (toaster policy §5 row 5). After

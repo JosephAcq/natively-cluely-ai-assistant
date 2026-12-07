@@ -44,7 +44,8 @@ const promptWithFactAt = (chars, at) => `${'a'.repeat(at)}${FACT}${'b'.repeat(ch
 
 describe('the claim pass sees the pack the answer saw', () => {
   test('the cap covers a whole pack and is far above the old cut', () => {
-    assert.equal(cv.CLAIM_VERIFIER_MATERIAL_MAX_CHARS, 96000);
+    // 96,000 until 2026-10-09; raised with the whole-pack threshold (24,000 tokens) so the pass still sees the pack.
+    assert.equal(cv.CLAIM_VERIFIER_MATERIAL_MAX_CHARS, 136000);
   });
 
   test('typed: a fact 36,000 characters into the material reaches the pass', () => {
@@ -55,7 +56,7 @@ describe('the claim pass sees the pack the answer saw', () => {
 
   test('typed: the material is still bounded', () => {
     const msg = cv.claimVerifierStandaloneMessage('x'.repeat(200000), 'draft');
-    assert.ok(msg.length < 96000 + 200);
+    assert.ok(msg.length < cv.CLAIM_VERIFIER_MATERIAL_MAX_CHARS + 200);
   });
 
   test('heard: the replay inherits the whole answer prompt when the claim pass asks for its cap', () => {
@@ -74,7 +75,7 @@ describe('the claim pass sees the pack the answer saw', () => {
     const turn = new AbortController();
     h.rememberAnswerCall(turn.signal, ['x'.repeat(200000), undefined, undefined, undefined, true, true, [], turn.signal]);
     const r = h.replayAnswerCall(turn.signal, 'DRAFT REPLY:\nx', new AbortController().signal, { maxInheritedChars: cv.CLAIM_VERIFIER_MATERIAL_MAX_CHARS });
-    assert.ok(r[0].length < 96000 + 200);
+    assert.ok(r[0].length < cv.CLAIM_VERIFIER_MATERIAL_MAX_CHARS + 200);
     assert.ok(/truncated for the repair pass/.test(r[0]));
     assert.ok(r[0].endsWith('DRAFT REPLY:\nx'));
   });
@@ -102,9 +103,10 @@ describe('the claim pass sees the pack the answer saw', () => {
     // 24,000 on every run since E1 (evidence-rich/docs/ITERATIONS-ER.md § E10). Every other repair keeps 24,000.
     const src = fs.readFileSync(path.join(root, 'electron/IntelligenceEngine.ts'), 'utf8');
     const uses = [...src.matchAll(/CLAIM_VERIFIER_MATERIAL_MAX_CHARS/g)].map((m) => m.index);
-    assert.equal(uses.length, 2, 'two call sites: verifyAnswerClaims and the doc-grounded repair');
+    assert.equal(uses.length, 3, 'three call sites: verifyAnswerClaims (shared-prefix and own-system shapes) and the doc-grounded repair');
     assert.ok(uses.some((at) => src.lastIndexOf('private async verifyAnswerClaims', at) > src.lastIndexOf('private repairCallArgs', at)), 'the cap is passed inside verifyAnswerClaims');
     assert.ok(/claimVerifierDraftMessage\(body\), signal, system, \[\], cv\.CLAIM_VERIFIER_MATERIAL_MAX_CHARS\)/.test(src));
+    assert.ok(/claimVerifierInlineMessage\(system, body\), signal, undefined, \[\], cv\.CLAIM_VERIFIER_MATERIAL_MAX_CHARS\)/.test(src), 'the shared-prefix shape asks for the cap too');
     assert.ok(/wtaRepairSystemPrompt,\s*\['reference_files'\],[\s\S]{0,900}?CLAIM_VERIFIER_MATERIAL_MAX_CHARS/.test(src), 'the doc-grounded repair passes the cap');
   });
 });

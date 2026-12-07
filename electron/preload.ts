@@ -1,7 +1,13 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SkillUploadPayload } from './services/skills/SkillValidator';
-import type { NativelyUsageResponse, NativelyPlansResponse } from '../src/types/nativelyUsage';
+import type { NativelyUsageResponse, NativelyPlansResponse, NativelyPackKeyState } from '../src/types/nativelyUsage';
+import type { LastCheckout } from '../src/types/lastCheckout';
+import type { MeetingOutputsApi } from '../src/types/meetingOutputs';
+import type { ConnectorsApi } from '../src/types/connectors';
+import type { AutoAnswerModelInstall, AutoAnswerModelSavings } from './premium/autoAnswer';
+type AutoAnswerModelState = { install: AutoAnswerModelInstall; savings: AutoAnswerModelSavings; judgeViaNatively?: boolean };
 import { PAGE_CAPTURE_FALLBACK_CHANNEL, PAGE_CAPTURE_STARTED_CHANNEL, type PageCaptureFallbackNotice } from './services/pageCaptureFallback';
+import type { CalendarSourceId as CalendarSourceIdInfo, CalendarSourceStatus as CalendarSourceStatusInfo } from './services/calendar/providers/types';
 
 /**
  * Metadata the companion extension sends with a captured page (drives the
@@ -84,6 +90,39 @@ type DirectAssistEvent =
   | { type: 'cancel'; requestId: string; sequence: number };
 
 // Types for the exposed Electron API
+/** A resumed meeting's earlier answer, for the overlay's chat (services/meeting/meetingResume.ts ResumedChatEntry). */
+interface SessionResumedChatEntry {
+  type: string;
+  timestamp: number;
+  question: string;
+  answer: string;
+  source?: string;
+  synthetic?: boolean;
+  hasImages?: boolean;
+}
+
+/** A blind notes comparison after the pick: which version was A, which was B. */
+interface NotesComparePickResult {
+  choice: 'A' | 'B' | 'same';
+  saved: boolean;
+  a: { version: 'current' | number; label: string; provider: string | null; model: string | null };
+  b: { version: 'current' | number; label: string; provider: string | null; model: string | null };
+  /** The version the pick deleted ('current': an earlier winner became the notes), or null. */
+  removed?: 'current' | number | null;
+  promoted?: number | null;
+}
+
+/** services/meetingDetection/meetingOffer.ts MeetingOfferView. */
+interface MeetingOfferPayload {
+  id: string;
+  title: string | null;
+  app: string;
+  body: string;
+  autoStartAt: number | null;
+}
+
+type RepoBriefsState = { repos: import('./services/repoBrief/RepoBriefManager').RepoBriefView[]; suggestions: import('./services/repoBrief/githubRepoLinks').RepoSuggestion[]; max: number };
+
 interface ElectronAPI {
   updateContentDimensions: (dimensions: { width: number; height: number }) => Promise<void>;
   updateContentDimensionsCentered: (dimensions: {
@@ -115,7 +154,7 @@ interface ElectronAPI {
   getScreenshots: () => Promise<Array<{ path: string; preview: string }>>;
   deleteScreenshot: (path: string) => Promise<{ success: boolean; error?: string }>;
   onScreenshotTaken: (callback: (data: { path: string; preview: string }) => void) => () => void;
-  onScreenshotAttached: (callback: (data: { path: string; preview: string }) => void) => () => void;
+  onScreenshotAttached: (callback: (data: { path: string; preview: string; formulaCapture?: string; quiet?: boolean }) => void) => () => void;
   onCaptureAndProcess: (callback: (data: { path: string; preview: string }) => void) => () => void;
   onSolutionsReady: (callback: (solutions: string) => void) => () => void;
   onResetView: (callback: () => void) => () => void;
@@ -131,6 +170,10 @@ interface ElectronAPI {
   onDebugError: (callback: (error: string) => void) => () => void;
   takeScreenshot: () => Promise<void>;
   takeSelectiveScreenshot: () => Promise<{ path: string; preview: string; cancelled?: boolean }>;
+  /** Paste a clipboard image into the overlay tray (issue #351). */
+  attachClipboardImage: () => Promise<{ empty?: true; success?: true; path?: string; error?: string }>;
+  /** Drag-drop a local image file into the overlay tray (issue #351). */
+  attachLocalImage: (file: File) => Promise<{ success?: boolean; path?: string; error?: string }>;
   moveWindowLeft: () => Promise<void>;
   moveWindowRight: () => Promise<void>;
   moveWindowUp: () => Promise<void>;
@@ -138,6 +181,8 @@ interface ElectronAPI {
   windowMinimize: () => Promise<void>;
   windowMaximize: () => Promise<void>;
   windowClose: () => Promise<void>;
+  getQuitWhenClosingWithoutTray: () => Promise<boolean>;
+  setQuitWhenClosingWithoutTray: (enabled: boolean) => Promise<boolean>;
   windowIsMaximized: () => Promise<boolean>;
 
   analyzeImageFile: (path: string) => Promise<void>;
@@ -209,7 +254,7 @@ interface ElectronAPI {
   getDisabledProviders: () => Promise<string[]>;
   setDisabledProviders: (providers: string[]) => Promise<{ success: boolean; error?: string }>;
   setCloudEnabledModels: (provider: string, models: string[]) => Promise<{ success: boolean; error?: string }>;
-  setNativelyApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string; proPending?: boolean; proError?: string }>;
+  setNativelyApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string; proPending?: boolean; proError?: string; storedAs?: 'pack' }>;
   // ── In-app review / testimonial prompt ─────────────────────────────────
   reviewGetPromptState: () => Promise<{
     ok: boolean;
@@ -243,10 +288,16 @@ interface ElectronAPI {
   // Shape imported, not restated. This used to be written out here AND in
   // src/types/electron.d.ts, so the resource model would have had to be
   // remembered in three places.
-  getNativelyUsage: (force?: boolean) => Promise<NativelyUsageResponse>;
+  getNativelyUsage: (force?: boolean, which?: 'active' | 'main' | 'pack') => Promise<NativelyUsageResponse>;
+  getNativelyUpgradeLink: (family?: 'pack' | 'plan') => Promise<{ ok: boolean; token?: string | null; email?: string | null; error?: string }>;
+  nativelyYearlyUpgrade: (plan: string, expectedAmount?: number) => Promise<{ ok: boolean; changed?: boolean; error?: string; preview?: { plan: string; amount: number; currency: string } | null }>;
+  getNativelyPackKey: () => Promise<NativelyPackKeyState>;
+  removeNativelyPackKey: () => Promise<{ ok: boolean; error?: string }>;
+  onNativelyPackFallbackChanged: (cb: (state: { held: boolean; inUse: boolean; until: string | null; reason: string }) => void) => () => void;
   /** The plan catalog — allowances and prices, straight from the server, so the
    *  plan table never carries its own copy of numbers the server enforces. */
   getNativelyPlans: () => Promise<NativelyPlansResponse>;
+  resendNativelyKey: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
   getStoredCredentials: () => Promise<{
     /** Any AI route of the user's own (trialPolicy.hasOwnAiKey: custom and cURL providers count). */
     hasOwnAiKey?: boolean;
@@ -275,6 +326,7 @@ interface ElectronAPI {
     hasIbmWatsonKey: boolean;
     ibmWatsonRegion: string;
     hasSonioxKey: boolean;
+    hasQwenAsrKey: boolean;
   }>;
   // Free Trial
   startTrial: (surface?: string) => Promise<{
@@ -320,12 +372,22 @@ interface ElectronAPI {
   }>;
   convertTrial: (choice: string) => Promise<{ ok: boolean }>;
   endTrialByok: (opts?: { force?: boolean }) => Promise<{ success: boolean; wipeIncomplete?: boolean; error?: string }>;
-  onTrialEnded: (cb: (data: { choice: string }) => void) => () => void;
+  onTrialEnded: (cb: (data: { choice: string; expiresAt?: string; showEndedCard?: boolean }) => void) => () => void;
+  /** A Pro pack ran out during a meeting (main: PackMeetingClock). `reason` is 'hours_used', 'window_closed' or null. */
+  onPackEnded: (cb: (data: { reason: string | null }) => void) => () => void;
+  /** Hours were added to a pack that ended mid-meeting; it is metered again. */
+  onPackRenewed: (cb: () => void) => () => void;
+  /** The trial's AI allowance is in its last quarter (main: trial:status poll). */
+  onTrialAllowanceLow: (cb: (data: { expiresAt?: string | null }) => void) => () => void;
   // Card ledger (toaster policy): shows, strikes and retirements per card.
   cardsGet: () => Promise<{ ok: boolean; ledger?: any; error?: string }>;
   cardsRecord: (id: string, outcome: string, meta?: { until?: number }) => Promise<{ ok: boolean; ledger?: any; error?: string }>;
   /** Report a funnel event only the renderer can see (a card on screen, a locked feature opened). */
   funnelTrack: (eventType: string, props?: Record<string, string | number | boolean>) => Promise<{ ok: boolean; result?: string; error?: string }>;
+  /** The last checkout link this install opened (null when none, or while Usage statistics is off). */
+  funnelLastCheckout: () => Promise<LastCheckout | null>;
+  /** Whether funnel events are being sent now (Usage statistics on, a packaged build). */
+  funnelEnabled: () => Promise<boolean>;
   cardsImportLegacy: (legacy: Record<string, unknown>) => Promise<{ ok: boolean; ledger?: any; error?: string }>;
   onCardsChanged: (cb: (ledger: any) => void) => () => void;
   /** Emitted by `trial:start` so a trial claimed mid-session unlocks without a relaunch. */
@@ -335,6 +397,8 @@ interface ElectronAPI {
     usage?: { ai: number; ai_tokens?: number; stt_seconds: number; search: number };
     limits?: object;
   }) => void) => () => void;
+  /** A meeting with no AI is starting the free trial by itself: on its way, could not, or done. */
+  onTrialAutoStart: (cb: (data: { state: 'pending' | 'settled' } | { state: 'failed'; reason: 'unreachable' | 'rate_limited' }) => void) => () => void;
   onModesActiveCleared: (cb: () => void) => () => void;
 
   // STT Provider Management
@@ -349,6 +413,7 @@ interface ElectronAPI {
       | 'azure'
       | 'ibmwatson'
       | 'soniox'
+      | 'qwen'
       | 'nvidia_nim'
       | 'natively'
       | 'local-whisper' | 'apple-speech',
@@ -420,11 +485,12 @@ interface ElectronAPI {
   setIbmWatsonApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setGroqSttModel: (model: string) => Promise<{ success: boolean; error?: string }>;
   setSonioxApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  setQwenAsrApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setNvidiaNimSttModel: (model: string) => Promise<{ success: boolean; error?: string }>;
   setSttModel: (provider: 'deepgram' | 'openai', model: string) => Promise<{ success: boolean; error?: string }>;
   setIbmWatsonRegion: (region: string) => Promise<{ success: boolean; error?: string }>;
   testSttConnection: (
-    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim',
+    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim',
     apiKey: string,
     region?: string,
   ) => Promise<{ success: boolean; error?: string }>;
@@ -451,11 +517,14 @@ interface ElectronAPI {
   onSuggestionError: (callback: (error: { error: string }) => void) => () => void;
   generateSuggestion: (context: string, lastQuestion: string) => Promise<{ suggestion: string }>;
   getInputDevices: () => Promise<Array<{ id: string; name: string }>>;
+  setMeetingInputDevice: (deviceId: string | null) => Promise<{ success: boolean }>;
   getOutputDevices: () => Promise<Array<{ id: string; name: string }>>;
   setRecognitionLanguage: (key: string) => Promise<{ success: boolean; error?: string }>;
   getAiResponseLanguages: () => Promise<Array<{ label: string; code: string }>>;
   setAiResponseLanguage: (language: string) => Promise<{ success: boolean; error?: string }>;
   getSttLanguage: () => Promise<string>;
+  getUserDictionary: () => Promise<string[]>;
+  setUserDictionary: (terms: string[]) => Promise<{ success: boolean; terms?: string[]; error?: string }>;
   getAiResponseLanguage: () => Promise<string>;
   onSttLanguageAutoDetected: (callback: (bcp47: string) => void) => () => void;
   onSystemAudioPermissionDenied: (callback: (message: string, titleKey?: string) => void) => () => void;
@@ -478,6 +547,14 @@ interface ElectronAPI {
       terminal?: boolean;
       stuck?: boolean;
       titleKey?: string;
+      /** Advice only (shown once per meeting). */
+      advisory?: boolean;
+      /** A blocked permission: shown even on a hidden overlay. */
+      permission?: boolean;
+      /** false: real audio on the channel does not clear it. */
+      clearsOnRecovery?: boolean;
+      /** The channel carries real audio again: its stuck/terminal warning no longer holds. */
+      recovered?: boolean;
     }) => void,
   ) => () => void;
 
@@ -489,6 +566,10 @@ interface ElectronAPI {
       error?: string;
       channel: 'user' | 'interviewer';
       reconnectAttempts?: number;
+      /** A stand-in carries the channel while `provider` is down (audio/sttFailover.ts). */
+      fallback?: { provider: string; notice: string };
+      /** A local model is slower than speech: not a state change. */
+      behind?: true;
     }) => void,
   ) => () => void;
 
@@ -506,6 +587,8 @@ interface ElectronAPI {
     ocrTextLength?: number;
     imageCount?: number;
     usedImageInput?: boolean;
+    /** #647 Problem A: the screenshot answer was an assessment refusal that was retried with the capture cropped to the browser's page area. */
+    refusalRetry?: { cropped: boolean; improved: boolean };
   }>;
   startDirectAssist: (
     request: DirectAssistRequest,
@@ -520,6 +603,11 @@ interface ElectronAPI {
     userRequest?: string,
   ) => Promise<{ refined: string | null; intent: string }>;
   generateRecap: () => Promise<{ summary: string | null }>;
+  generateLiveHelper: (action: 'catch_me_up' | 'define' | 'sound_smart' | 'follow_up_questions', opts?: { sinceMs?: number }) => Promise<{ text: string | null }>;
+  /** A notepad recipe (electron/llm/noteRecipes.ts) over the live or finished meeting. */
+  runNoteRecipe: (input: { recipeId: string; extra?: string; meetingId?: string | null; phase: 'live' | 'ended'; notes?: string }) => Promise<{ text: string | null; error?: string }>;
+  compileCustomButton: (input: { name: string; description: string }) => Promise<{ instruction: string; source: 'model' | 'fallback' }>;
+  generateCustomButton: (input: { name: string; instruction: string; imagePaths?: string[]; readMinutes?: number }) => Promise<{ text: string | null; error?: string }>;
   submitManualQuestion: (question: string) => Promise<{ answer: string | null; question: string }>;
   getIntelligenceContext: () => Promise<{
     context: string;
@@ -570,6 +658,9 @@ interface ElectronAPI {
   acceptDiagramRepair: (payload: { originalSource: string; repairedSource: string }) => Promise<boolean>;
   /** Save a diagram the renderer produced (svg text, base64 png, or Mermaid source). */
   exportDiagram: (payload: { format: 'svg' | 'png' | 'mmd' | 'json' | 'csv'; data: string; name?: string }) => Promise<{ saved: boolean; canceled?: boolean; fileName?: string; silent?: boolean; error?: string }>;
+  /** Meeting outputs: export, Slack, Notion, CRM notes, the local MCP server, follow-up style (services/outputs). */
+  meetingOutputs: MeetingOutputsApi;
+  connectors: ConnectorsApi;
   /** The main process asks this window to draw a diagram for the phone. */
   onDiagramRenderRequest: (callback: (request: { requestId: string; key: string; source: string }) => void) => () => void;
   sendDiagramRenderResult: (result: { requestId: string; key: string; ok: boolean; svg?: string }) => void;
@@ -645,7 +736,7 @@ interface ElectronAPI {
     callback: (data: { answer: string; question: string; confidence: number; sourceLabel?: string; generationId?: number; stopReason?: string }) => void,
   ) => () => void;
   onIntelligenceSuggestedAnswerDiscard: (
-    callback: (data: { reason: string }) => void,
+    callback: (data: { reason: string; generationId?: number }) => void,
   ) => () => void;
   onIntelligenceCodeVerified: (
     callback: (data: { question: string; passed: number; total: number; language: string }) => void,
@@ -793,6 +884,7 @@ interface ElectronAPI {
     subject: string;
     body: string;
   }) => Promise<{ success: boolean; error?: string }>;
+  getMailAppInfo: () => Promise<{ name: string; icon?: string } | null>;
 
   // Audio Test
   startAudioTest: (deviceId?: string) => Promise<{ success: boolean }>;
@@ -830,6 +922,7 @@ interface ElectronAPI {
   ) => Promise<void>;
   onGeminiStreamToken: (callback: (token: string, meta?: { streamId?: number }) => void) => () => void;
   onGeminiStreamDone: (callback: (data?: { finalText?: string; streamId?: number; incomplete?: boolean; incompleteReason?: string }) => void) => () => void;
+  onGeminiStreamStarted: (callback: (data: { streamId: number }) => void) => () => void;
   onGeminiStreamError: (callback: (error: string, meta?: { streamId?: number | null; source?: string }) => void) => () => void;
 
   onUndetectableChanged: (callback: (state: boolean) => void) => () => void;
@@ -865,8 +958,101 @@ interface ElectronAPI {
   calendarDisconnect: () => Promise<{ success: boolean; error?: string }>;
   getCalendarStatus: () => Promise<{ connected: boolean; email?: string; name?: string }>;
   getSyncedCalendars: () => Promise<Array<{ id: string; name: string; primary: boolean; color?: string }>>;
+  /** Every calendar source this platform offers, with where each stands (Settings › Calendar). */
+  getCalendarSources: () => Promise<CalendarSourceStatusInfo[]>;
+  /** Connects one source; `input` is the pasted link for 'ics'. `error` is a sentence for the row. */
+  calendarSourceConnect: (id: CalendarSourceIdInfo, input?: string) => Promise<{ success: boolean; error?: string }>;
+  calendarSourceDisconnect: (id: CalendarSourceIdInfo) => Promise<{ success: boolean }>;
   getMeetingDetectionEnabled: () => Promise<boolean>;
   setMeetingDetectionEnabled: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  getMeetingAutoStartEnabled: () => Promise<boolean>;
+  setMeetingAutoStartEnabled: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  getCalendarReminderMinutes: () => Promise<number>;
+  setCalendarReminderMinutes: (minutes: number) => Promise<{ success: boolean; error?: string }>;
+  /** The "meeting detected" offer for the launcher's panel (null clears it). */
+  onMeetingOffer: (callback: (offer: MeetingOfferPayload | null) => void) => () => void;
+  getMeetingOffer: () => Promise<MeetingOfferPayload | null>;
+  startMeetingOffer: (id: string) => Promise<{ success: boolean }>;
+  dismissMeetingOffer: (id: string) => Promise<{ success: boolean }>;
+  getMeetingAutoStopEnabled: () => Promise<boolean>;
+  setMeetingAutoStopEnabled: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  /** Follow the meeting app's mute (Settings › Audio). */
+  getFollowMeetingMute: () => Promise<boolean>;
+  getDictationEnabled: () => Promise<boolean>;
+  setDictationEnabled: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  setFollowMeetingMute: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  /** Whether the user is muted in the meeting app right now, and which app says so. */
+  getMeetingMuteState: () => Promise<{ muted: boolean; app: string | null }>;
+  onMeetingMuteChanged: (callback: (state: { muted: boolean; app: string | null }) => void) => () => void;
+  /** Snapshot shared screens (Settings › Calendar). */
+  getScreenShareSnapshots: () => Promise<boolean>;
+  setScreenShareSnapshots: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  /** The overlay's auto-stop notice: Keep going. */
+  meetingAutoStopKeepGoing: () => Promise<{ success: boolean }>;
+  /** Pause / resume transcription during a meeting (the notepad's pill). */
+  getTranscriptionPaused: () => Promise<boolean>;
+  setTranscriptionPaused: (paused: boolean) => Promise<{ success: boolean; paused: boolean }>;
+  onTranscriptionPaused: (callback: (data: { paused: boolean }) => void) => () => void;
+  /** 0..1, the louder of mic and call audio, sent to the notepad while it is open. */
+  onMeetingAudioLevel: (callback: (level: number) => void) => () => void;
+  /** The user is typing in the overlay (throttled by the caller). */
+  meetingAutoStopTyping: () => void;
+  /** Assist (electron/services/assist): the daily brief, You owe, Brief me, the catch-up, Last time. */
+  assistGetDailyBrief: (events: unknown[]) => Promise<any>;
+  assistGetMeetingBrief: (event: unknown, opts?: { refresh?: boolean }) => Promise<any>;
+  assistGetCatchUp: () => Promise<any>;
+  assistDismissCatchUp: (key: string) => Promise<{ ok: boolean }>;
+  assistGetLiveRecap: () => Promise<any>;
+  assistDismissLiveRecap: () => Promise<{ ok: boolean }>;
+  onAssistLastTimeRecap: (callback: (payload: any) => void) => () => void;
+  getCatchUpEnabled: () => Promise<boolean>;
+  setCatchUpEnabled: (on: boolean) => Promise<{ success: boolean; error?: string }>;
+  assistGetSender: () => Promise<{ name: string | null; email: string | null; google: boolean }>;
+  assistOpenMailDraft: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  onAssistReminderDraft: (callback: (req: { kind: string; event: any }) => void) => () => void;
+  /** Show (the time it stops at) or clear (null) the "stops in 1 minute" notice. */
+  onMeetingAutoStopNotice: (callback: (data: { stopsAt: number | null }) => void) => () => void;
+  /** The notes window (`?window=notes`): the overlay's Notes button, its own X. */
+  notesWindowToggle: () => Promise<{ open: boolean }>;
+  notesWindowClose: () => Promise<{ success: boolean }>;
+  notesWindowIsOpen: () => Promise<boolean>;
+  onNotesWindowVisibility: (callback: (open: boolean) => void) => () => void;
+  /** The notes window's text and the meeting it belongs to. */
+  liveNotesGetState: () => Promise<{ phase: 'idle' | 'live' | 'ended'; meetingId: string | null; text: string }>;
+  liveNotesMeetingInfo: () => Promise<{ live: boolean; title: string | null; people: number; event?: { id: string; title: string | null; startTime: string | null; endTime: string | null; link: string | null } | null; attendees?: Array<{ email: string; name: string | null }>; selfEmail?: string | null; speakers?: { me: string; them: string } }>;
+  /** The notepad's title, typed by the user (the meeting is saved under it). */
+  /** Copy text from the notepad (main's clipboard: the window is never focused). */
+  notesWindowCopyText: (text: string) => Promise<{ success: boolean }>;
+  /** Write the OS clipboard from main: the Windows overlay is never a focused
+   *  document, which navigator.clipboard needs (src/lib/copyText.ts). */
+  clipboardWriteText: (text: string) => Promise<{ success: boolean }>;
+  liveNotesSetTitle: (title: string) => Promise<{ success: boolean; title?: string | null }>;
+  /** The note template for the running (or next) meeting's notes; null clears. */
+  liveNotesSetTemplate: (id: string | null) => Promise<{ success: boolean; error?: 'pro_required' | 'unknown_template' }>;
+  liveNotesGetTemplate: () => Promise<string | null>;
+  /** The calendar's events around now, for "Link a different event". */
+  liveNotesCalendarCandidates: () => Promise<Array<{ id: string; title: string; startTime: string; endTime: string; people: number }>>;
+  liveNotesLinkEvent: (eventId: string | null) => Promise<{ success: boolean }>;
+  /** Add or remove a person on the linked event, for this meeting only. */
+  liveNotesSetAttendees: (change: { add?: string; remove?: string }) => Promise<{ success: boolean; error?: string }>;
+  /** Every change of the notes window's text (main keeps it with the meeting). */
+  liveNotesSetText: (text: string) => void;
+  onLiveNotesState: (callback: (state: { phase: 'idle' | 'live' | 'ended'; meetingId: string | null; text?: string }) => void) => () => void;
+  /** "Open meeting" in the notes window: the launcher opens that meeting. */
+  notesWindowOpenMeeting: (meetingId: string) => Promise<{ success: boolean }>;
+  /** The notepad on a saved meeting (the meeting page's notepad button). */
+  notesWindowOpenSavedMeeting: (meetingId: string) => Promise<{ success: boolean; code?: string }>;
+  /** Resume: recording again into a saved meeting (services/meeting/meetingResume.ts). */
+  resumeMeeting: (meetingId: string, request?: { audio?: { inputDeviceId: string | null; outputDeviceId: string | null }; doNotPersist?: boolean }) => Promise<{ success: boolean; error?: string; code?: string }>;
+  onLauncherOpenMeeting: (callback: (meetingId: string) => void) => () => void;
+  /** Earlier versions of a meeting's notes, oldest first. */
+  getMeetingNotesVersions: (meetingId: string) => Promise<Array<{ id: number; label: string; createdAt: number; templateType: string | null; detailedSummary: any }>>;
+  /** Thumbs up / down on the notes shown (current: versionId null). */
+  rateMeetingNotes: (input: { meetingId: string; rating: 'up' | 'down'; comment?: string; versionId?: number | null }) => Promise<{ success: boolean }>;
+  getMeetingNotesRating: (input: { meetingId: string; versionId?: number | null }) => Promise<{ rating: 'up' | 'down'; comment: string | null } | null>;
+  /** Compare two versions of the notes blind: A and B in a random order, named only after the pick. */
+  compareMeetingNotesStart: (input: { meetingId: string; versions: [number | 'current', number | 'current'] }) => Promise<{ id: string; a: any; b: any } | null>;
+  compareMeetingNotesPick: (input: { id: string; choice: 'A' | 'B' | 'same'; reason?: string }) => Promise<NotesComparePickResult | null>;
   /** A notification's Start (a detected call, the calendar reminder), relayed by main to the launcher. */
   onMeetingStartRequest: (callback: (req: { title?: string; calendarEventId?: string; via?: 'detected' | 'reminder' }) => void) => () => void;
   getUpcomingEvents: () => Promise<
@@ -876,7 +1062,7 @@ interface ElectronAPI {
       startTime: string;
       endTime: string;
       link?: string;
-      source: 'google';
+      source: CalendarSourceIdInfo;
     }>
   >;
   calendarRefresh: () => Promise<{ success: boolean; error?: string; fresh?: boolean }>;
@@ -904,7 +1090,10 @@ interface ElectronAPI {
   ) => Promise<{ success?: boolean; fallback?: boolean; error?: string }>;
   ragQueryGlobal: (
     query: string,
+    scope?: { folderId?: string },
   ) => Promise<{ success?: boolean; fallback?: boolean; error?: string }>;
+  /** Folders, tags, People and Companies (electron/services/organise/organiseIpc.ts). */
+  organise: Record<string, (...args: any[]) => any>;
   ragCancelQuery: (options: {
     meetingId?: string;
     global?: boolean;
@@ -970,6 +1159,10 @@ interface ElectronAPI {
   stealthTapAvailable: () => Promise<boolean>;
   stealthTapOpenSettings: () => Promise<void>;
   stealthTapStop: () => Promise<void>;
+  /** Clipboard text for the stealth-typed box's paste (overlay only). */
+  stealthReadClipboard: () => Promise<string>;
+  /** Copy/cut from the stealth-typed box (overlay only). */
+  stealthWriteClipboard: (text: string) => Promise<void>;
   stealthTapStart: () => Promise<boolean>;
   /** False on macOS when a composition IME (Pinyin/Hangul/Kanji/…) is
    *  enabled — the tap captures below the IME and breaks composition, so
@@ -983,7 +1176,7 @@ interface ElectronAPI {
   stealthTapRefreshIme: () => Promise<boolean>;
   /** Ollama runtime failure notifications (F-119). */
   onOllamaError: (cb: (data: { message: string }) => void) => () => void;
-  onStealthTapState: (cb: (state: { active: boolean; reason?: string }) => void) => () => void;
+  onStealthTapState: (cb: (state: { active: boolean; reason?: string; target?: 'overlay' | 'notes' }) => void) => () => void;
   onStealthKeyCaptured: (
     cb: (ev: { keyCode: number; chars: string; flags: number; isKeyDown: boolean }) => void,
   ) => () => void;
@@ -1008,7 +1201,24 @@ interface ElectronAPI {
   }>;
   profileSetMode: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
   profileDelete: () => Promise<{ success: boolean; error?: string }>;
+  // "Cue Cards": what the user says about themselves that no résumé states.
+  profileGetOwnAnswers: () => Promise<{
+    success: boolean;
+    error?: string;
+    questions: Array<{ key: string; label: string; hint: string; drafted: boolean; needsJob?: boolean; maxChars: number }>;
+    answers: Array<{ key: string; text: string; status: 'draft' | 'saved'; updatedAt?: string }>;
+    drafting: boolean;
+  }>;
+  profileSaveOwnAnswer: (key: string, text: string) => Promise<{ success: boolean; text?: string; error?: string }>;
+  profileUseOwnAnswerDrafts: (keys?: string[]) => Promise<{ success: boolean; changed?: number; error?: string }>;
+  profileDraftOwnAnswers: () => Promise<{ success: boolean; written?: string[]; error?: string }>;
+  onProfileOwnAnswersUpdated: (callback: (data: { written: string[] }) => void) => () => void;
   profileGetProfile: () => Promise<any>;
+  repoBriefsList: () => Promise<RepoBriefsState>;
+  repoBriefsAdd: (url: string, projectName?: string) => Promise<({ success: true } & RepoBriefsState) | { success: false; error?: string; proRequired?: boolean }>;
+  repoBriefsRemove: (key: string) => Promise<{ success: boolean } & Partial<RepoBriefsState>>;
+  repoBriefsRefresh: (key: string) => Promise<{ success: boolean; error?: string } & Partial<RepoBriefsState>>;
+  onRepoBriefsUpdated: (callback: (data: RepoBriefsState) => void) => () => void;
   profileGetCompanyDossier: () => Promise<any | null>;
   profileSelectFile: () => Promise<{
     success?: boolean;
@@ -1108,8 +1318,30 @@ interface ElectronAPI {
   // Ambient AI Chat — when enabled, meetings run without mic/system audio capture
   getAmbientChatEnabled: () => Promise<boolean>;
   setAmbientChatEnabled: (enabled: boolean) => Promise<{ success: boolean }>;
+  // The running meeting captures no audio (started with Ambient AI Chat on)
+  getMeetingAudioCapture: () => Promise<{ withoutAudio: boolean }>;
+  onMeetingAudioCapture: (callback: (data: { withoutAudio: boolean }) => void) => () => void;
   getAutoAnswerEnabled: () => Promise<boolean>;
-  setAutoAnswerEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
+  setAutoAnswerEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string; message?: string }>;
+  getAutoAnswerAccess: () => Promise<{ available: boolean; allowed: boolean; basis: 'pro' | 'sharing' | 'none'; uploads: boolean; consent: { version: number; grantedAt: string } | null; enabled: boolean }>;
+  setAutoAnswerTrainingConsent: (granted: boolean) => Promise<{ success: boolean; error?: string }>;
+  onAutoAnswerAccessRequired: (callback: (info: { reason: string }) => void) => () => void;
+  /** A Pro mode switched off, or trial data removed, without Pro (services/proStandDownNotice.ts); null when it is gone. */
+  onProStandDownNotice: (callback: (notice: { modeName: string | null; pack: 'ai' | 'stt' | 'both' | null; removedResume: boolean; removedJd: boolean; at: number } | null) => void) => () => void;
+  /** The overlay's banner for it was closed or acted on. */
+  proStandDownNoticeSeen: () => Promise<{ success: boolean }>;
+  /** One of the user's own AI keys was refused for good (LLMHelper.onOwnKeyRefused). */
+  onOwnKeyRefused: (callback: (info: { provider: 'gemini' | 'groq' | 'openai' | 'deepseek' | 'claude'; reason: 'no_credit' | 'invalid' }) => void) => () => void;
+  /**
+   * #630: 'shown-after-mirror', the screen stopped mirroring and Natively,
+   * hidden during it, is back; 'shown-while-mirrored', the user showed it on a
+   * mirrored screen.
+   */
+  onMirrorNotice: (callback: (kind: 'shown-after-mirror' | 'shown-while-mirrored') => void) => () => void;
+  getAutoAnswerModelStatus: () => Promise<AutoAnswerModelState>;
+  installAutoAnswerModel: () => Promise<AutoAnswerModelState>;
+  removeAutoAnswerModel: () => Promise<AutoAnswerModelState>;
+  onAutoAnswerModelProgress: (callback: (install: AutoAnswerModelInstall) => void) => () => void;
   getDirectAssistEnabled: () => Promise<boolean>;
   setDirectAssistEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
   onDirectAssistEnabledChanged: (callback: (enabled: boolean) => void) => () => void;
@@ -1148,6 +1380,16 @@ interface ElectronAPI {
       post_call_summary?: boolean;
     }) => void,
   ) => () => void;
+  getScreenshotDisplay: () => Promise<{
+    preference: string;
+    displays: Array<{ id: number; number: number; name: string; width: number; height: number; primary: boolean }>;
+  }>;
+  setScreenshotDisplay: (preference: string) => Promise<{ success: boolean; error?: string }>;
+  /** Settings › Overlay › Answer length. get: what answers use now (Smart without Pro). */
+  getAnswerLength: () => Promise<{ value: 'shorter' | 'smart' | 'longer'; setByRealtimePrompt?: boolean }>;
+  setAnswerLength: (value: 'shorter' | 'smart' | 'longer') => Promise<{ success: boolean; error?: string; message?: string }>;
+  cropperPickDisplay: () => void;
+  cropperDrag: (active: boolean) => void;
   getScreenUnderstandingMode: () => Promise<'vision_first' | 'vision_only' | 'private_vision'>;
   setScreenUnderstandingMode: (
     mode: 'vision_first' | 'vision_only' | 'private_vision',
@@ -1182,6 +1424,13 @@ interface ElectronAPI {
     key: 'seenStartup' | 'seenProfileOnboarding' | 'seenModesOnboarding' | 'permsShown',
     value: boolean,
   ) => Promise<{ success: boolean; error?: string }>;
+  /** The permissions card's closes while a permission is missing (src/lib/permissionsCardPolicy.mjs). */
+  permissionsCardGet: () => Promise<{ dismissals: number; lastDismissedAt: number | null }>;
+  permissionsCardRecord: (event: 'dismissed' | 'granted') => Promise<{ success: boolean; error?: string; record?: { dismissals: number; lastDismissedAt: number | null } }>;
+  /** First-run guide (src/lib/onboarding/firstRunGuide.mjs): state lives in main, every window follows it. */
+  guideGet: () => Promise<import('../src/lib/onboarding/firstRunGuide.mjs').GuideState>;
+  guideDispatch: (event: import('../src/lib/onboarding/firstRunGuide.mjs').GuideEvent) => Promise<import('../src/lib/onboarding/firstRunGuide.mjs').GuideState>;
+  onGuideChanged: (cb: (state: import('../src/lib/onboarding/firstRunGuide.mjs').GuideState) => void) => () => void;
   /** First-launch shortcut tour: taught shortcuts become practice presses. */
   onboardingSetShortcutTour: (active: boolean) => Promise<{ success: boolean }>;
   onOnboardingTourShortcut: (callback: (actionId: string) => void) => () => void;
@@ -1318,6 +1567,8 @@ interface ElectronAPI {
   ) => Promise<{ success: boolean; error?: string }>;
   modesDeleteNoteSection: (id: string) => Promise<{ success: boolean; error?: string }>;
   modesRemoveAllNoteSections: (modeId: string) => Promise<{ success: boolean; error?: string }>;
+  modesApplyNoteTemplate: (modeId: string, templateId: string) => Promise<{ success: boolean; sections?: any[]; error?: string }>;
+  modesGetDefaultNoteSections: (modeId: string) => Promise<Array<{ title: string; description: string }>>;
 
   // Meeting interface theme — cross-window propagation. The settings window
   // writes the new theme to localStorage and calls `setMeetingInterfaceTheme`,
@@ -1329,6 +1580,14 @@ interface ElectronAPI {
   // Settings → Advanced → "Genie animation", passed to every window the same way.
   setGenieAnimationEnabled: (enabled: boolean) => void;
   onGenieAnimationChanged: (callback: (enabled: boolean) => void) => () => void;
+  // Settings → Advanced → "Keep overlay size", passed to every window the same way.
+  setKeepOverlaySizeEnabled: (enabled: boolean) => void;
+  onKeepOverlaySizeChanged: (callback: (enabled: boolean) => void) => () => void;
+  // Settings › Overlay: the meeting overlay's button order, passed to every window the same way.
+  setOverlayButtonOrder: (order: string[]) => void;
+  onOverlayButtonOrderChanged: (callback: (order: string[]) => void) => () => void;
+  setOverlayCustomButtons: (buttons: { id: string; name: string; prompt: string; instruction: string; screenshot: boolean }[]) => void;
+  onOverlayCustomButtonsChanged: (callback: (buttons: unknown) => void) => () => void;
 
   // Cancel the in-flight gemini-chat-stream. Renderer wires this to "drop
   // the current answer" user actions (Escape, navigation, chat-overlay unmount).
@@ -1346,6 +1605,7 @@ interface ElectronAPI {
   // (structurally compatible) in src/types/electron.d.ts.
   skillsRefresh: () => Promise<unknown[]>;
   skillsOpenFolder: () => Promise<{ success: boolean; path: string; error?: string }>;
+  skillsSetAlwaysOn: (id: string, alwaysOn: boolean) => Promise<{ success: boolean; error?: string }>;
   /** Picks a SKILL.md through main's (capture-guarded) dialog; returns skills:upload's payload. */
   skillsPickFile: () => Promise<{ canceled: boolean; error?: string; payload?: { kind: 'file'; filename: string; contentBase64: string } }>;
   skillsDelete: (id: string) => Promise<{ success: boolean; error?: string }>;
@@ -1451,6 +1711,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getRecognitionLanguages: () => ipcRenderer.invoke('get-recognition-languages'),
   takeScreenshot: () => ipcRenderer.invoke('take-screenshot'),
   takeSelectiveScreenshot: () => ipcRenderer.invoke('take-selective-screenshot'),
+  attachClipboardImage: () => ipcRenderer.invoke('attach-clipboard-image'),
+  // The path stays out of the renderer: Electron 32 removed File.path, and
+  // only a File the user dropped has one (getPathForFile gives '' otherwise).
+  attachLocalImage: (file: File) => ipcRenderer.invoke('attach-local-image', webUtils.getPathForFile(file)),
   getScreenshots: () => ipcRenderer.invoke('get-screenshots'),
   deleteScreenshot: (path: string) => ipcRenderer.invoke('delete-screenshot', path),
 
@@ -1462,8 +1726,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('screenshot-taken', subscription);
     };
   },
-  onScreenshotAttached: (callback: (data: { path: string; preview: string }) => void) => {
-    const subscription = (_: any, data: { path: string; preview: string }) => callback(data);
+  onScreenshotAttached: (callback: (data: { path: string; preview: string; formulaCapture?: string; quiet?: boolean }) => void) => {
+    const subscription = (_: any, data: { path: string; preview: string; formulaCapture?: string; quiet?: boolean }) => callback(data);
     ipcRenderer.on('screenshot-attached', subscription);
     return () => {
       ipcRenderer.removeListener('screenshot-attached', subscription);
@@ -1562,6 +1826,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   windowMinimize: () => ipcRenderer.invoke('window-minimize'),
   windowMaximize: () => ipcRenderer.invoke('window-maximize'),
   windowClose: () => ipcRenderer.invoke('window-close'),
+  getQuitWhenClosingWithoutTray: () => ipcRenderer.invoke('get-quit-when-closing-without-tray'),
+  setQuitWhenClosingWithoutTray: (enabled: boolean) => ipcRenderer.invoke('set-quit-when-closing-without-tray', enabled),
   windowIsMaximized: () => ipcRenderer.invoke('window-is-maximized'),
 
   analyzeImageFile: (path: string) => ipcRenderer.invoke('analyze-image-file', path),
@@ -1640,6 +1906,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   skillsRefresh: () => ipcRenderer.invoke('skills:list'),
   skillsOpenFolder: () => ipcRenderer.invoke('skills:open-folder'),
   skillsPickFile: () => ipcRenderer.invoke('skills:pick-file'),
+  skillsSetAlwaysOn: (id: string, alwaysOn: boolean) => ipcRenderer.invoke('skills:set-always-on', id, alwaysOn),
   // Per-skill management: hard-delete. Built-ins are refused inside the
   // manager. Enable/disable is intentionally NOT exposed — users who don't
   // want a skill delete it instead (see SkillsSettings.tsx).
@@ -1673,6 +1940,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.send('phone-mirror:attachments', items),
   phoneMirrorImagesSent: (id: string, paths: string[]) =>
     ipcRenderer.send('phone-mirror:images-sent', id, paths),
+  // The Answer button is recording the mic (reads Stop); the phone's chip follows.
+  phoneMirrorSetRecording: (active: boolean) =>
+    ipcRenderer.send('phone-mirror:recording', active),
   // The phone took a screenshot or photo off the tray; the overlay removes it.
   onPhoneMirrorDetach: (callback: (data: { path: string }) => void) => {
     const subscription = (_: any, data: any) => callback(data);
@@ -1733,7 +2003,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('switch-to-ollama', model, url),
   switchToGemini: (apiKey?: string, modelId?: string) =>
     ipcRenderer.invoke('switch-to-gemini', apiKey, modelId),
-  testLlmConnection: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter', apiKey: string) =>
+  testLlmConnection: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode', apiKey: string) =>
     ipcRenderer.invoke('test-llm-connection', provider, apiKey),
   selectServiceAccount: () => ipcRenderer.invoke('select-service-account'),
 
@@ -1754,6 +2024,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getAvailableNinerouterModels: () => ipcRenderer.invoke('get-available-ninerouter-models'),
   refreshNinerouterModels: () => ipcRenderer.invoke('refresh-ninerouter-models'),
   testNinerouterConnection: (config?: { apiKey?: string; baseURL?: string }) => ipcRenderer.invoke('test-ninerouter-connection', config),
+  // OpenCode — one key, four wire protocols. Models are stored prefixed
+  // (`opencode/<id>`); the metadata that decides the protocol is persisted main-side.
+  setOpencodeApiKey: (apiKey: string) => ipcRenderer.invoke('set-opencode-api-key', apiKey),
+  getAvailableOpencodeModels: () => ipcRenderer.invoke('get-available-opencode-models'),
   getCloudFetchedModels: () => ipcRenderer.invoke('get-cloud-fetched-models'),
   getDisabledProviders: () => ipcRenderer.invoke('get-disabled-providers'),
   setDisabledProviders: (providers: string[]) => ipcRenderer.invoke('set-disabled-providers', providers),
@@ -1775,8 +2049,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     can_use_publicly: boolean;
     display_name_publicly: boolean;
   }) => ipcRenderer.invoke('review:update-testimonial', payload),
-  getNativelyUsage: (force?: boolean) => ipcRenderer.invoke('get-natively-usage', force ? { force: true } : undefined),
+  getNativelyUsage: (force?: boolean, which?: 'active' | 'main' | 'pack') =>
+    ipcRenderer.invoke('get-natively-usage', force || which ? { ...(force ? { force: true } : {}), ...(which ? { which } : {}) } : undefined),
+  getNativelyUpgradeLink: (family?: 'pack' | 'plan') => ipcRenderer.invoke('get-natively-upgrade-link', family),
+  nativelyYearlyUpgrade: (plan: string, expectedAmount?: number) => ipcRenderer.invoke('natively-yearly-upgrade', plan, expectedAmount),
+  getNativelyPackKey: () => ipcRenderer.invoke('get-natively-pack-key'),
+  removeNativelyPackKey: () => ipcRenderer.invoke('remove-natively-pack-key'),
+  onNativelyPackFallbackChanged: (cb: (state: { held: boolean; inUse: boolean; until: string | null; reason: string }) => void) => {
+    const handler = (_: unknown, state: { held: boolean; inUse: boolean; until: string | null; reason: string }) => cb(state);
+    ipcRenderer.on('natively-pack-fallback-changed', handler);
+    return () => { ipcRenderer.removeListener('natively-pack-fallback-changed', handler); };
+  },
   getNativelyPlans: () => ipcRenderer.invoke('get-natively-plans'),
+  resendNativelyKey: (email: string) => ipcRenderer.invoke('resend-natively-key', email),
   getStoredCredentials: () => ipcRenderer.invoke('get-stored-credentials'),
   // R-10 resolution flow: ambiguous credential stores (names + last-4 only).
   getAmbiguousCredentialStores: () => ipcRenderer.invoke('credentials:get-ambiguous-stores'),
@@ -1794,14 +2079,31 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getLocalTrial: () => ipcRenderer.invoke('trial:get-local'),
   convertTrial: (choice: string) => ipcRenderer.invoke('trial:convert', choice),
   endTrialByok: (opts?: { force?: boolean }) => ipcRenderer.invoke('trial:end-byok', opts),
-  onTrialEnded: (cb: (data: { choice: string }) => void) => {
+  onTrialEnded: (cb: (data: { choice: string; expiresAt?: string; showEndedCard?: boolean }) => void) => {
     const sub = (_: any, data: any) => cb(data);
     ipcRenderer.on('trial-ended', sub);
     return () => ipcRenderer.removeListener('trial-ended', sub);
   },
+  onPackEnded: (cb: (data: { reason: string | null }) => void) => {
+    const sub = (_: any, data: any) => cb({ reason: typeof data?.reason === 'string' ? data.reason : null });
+    ipcRenderer.on('pack-ended', sub);
+    return () => ipcRenderer.removeListener('pack-ended', sub);
+  },
+  onPackRenewed: (cb: () => void) => {
+    const sub = () => cb();
+    ipcRenderer.on('pack-renewed', sub);
+    return () => ipcRenderer.removeListener('pack-renewed', sub);
+  },
+  onTrialAllowanceLow: (cb: (data: { expiresAt?: string | null }) => void) => {
+    const sub = (_: any, data: any) => cb(data);
+    ipcRenderer.on('trial-allowance-low', sub);
+    return () => ipcRenderer.removeListener('trial-allowance-low', sub);
+  },
   cardsGet: () => ipcRenderer.invoke('cards:get'),
   cardsRecord: (id: string, outcome: string, meta?: { until?: number }) => ipcRenderer.invoke('cards:record', id, outcome, meta),
   funnelTrack: (eventType: string, props?: Record<string, string | number | boolean>) => ipcRenderer.invoke('funnel:track', eventType, props),
+  funnelLastCheckout: () => ipcRenderer.invoke('funnel:last-checkout'),
+  funnelEnabled: () => ipcRenderer.invoke('funnel:enabled'),
   cardsImportLegacy: (legacy: Record<string, unknown>) => ipcRenderer.invoke('cards:import-legacy', legacy),
   onCardsChanged: (cb: (ledger: any) => void) => {
     const sub = (_: any, ledger: any) => cb(ledger);
@@ -1812,6 +2114,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const sub = (_: any, data: any) => cb(data);
     ipcRenderer.on('trial-started', sub);
     return () => ipcRenderer.removeListener('trial-started', sub);
+  },
+  onTrialAutoStart: (cb: (data: any) => void) => {
+    const sub = (_: any, data: any) => cb(data);
+    ipcRenderer.on('trial-auto-start', sub);
+    return () => ipcRenderer.removeListener('trial-auto-start', sub);
   },
 
   // STT Provider Management
@@ -1826,6 +2133,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       | 'azure'
       | 'ibmwatson'
       | 'soniox'
+      | 'qwen'
       | 'nvidia_nim'
       | 'natively'
       | 'local-whisper' | 'apple-speech',
@@ -1849,11 +2157,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setIbmWatsonApiKey: (apiKey: string) => ipcRenderer.invoke('set-ibmwatson-api-key', apiKey),
   setGroqSttModel: (model: string) => ipcRenderer.invoke('set-groq-stt-model', model),
   setSonioxApiKey: (apiKey: string) => ipcRenderer.invoke('set-soniox-api-key', apiKey),
+  setQwenAsrApiKey: (apiKey: string) => ipcRenderer.invoke('set-qwen-asr-api-key', apiKey),
   setNvidiaNimSttModel: (model: string) => ipcRenderer.invoke('set-nvidia-nim-stt-model', model),
   setSttModel: (provider: 'deepgram' | 'openai', model: string) => ipcRenderer.invoke('set-stt-model', provider, model),
   setIbmWatsonRegion: (region: string) => ipcRenderer.invoke('set-ibmwatson-region', region),
   testSttConnection: (
-    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'nvidia_nim',
+    provider: 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'qwen' | 'nvidia_nim',
     apiKey: string,
     region?: string,
   ) => ipcRenderer.invoke('test-stt-connection', provider, apiKey, region),
@@ -1865,6 +2174,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // In-app recovery: resets the active local-Whisper model + per-channel
   // overrides back to the safe fallback. See electron/ipcHandlers.ts handler.
   localWhisperResetToDefault: () => ipcRenderer.invoke('local-whisper-reset-to-default'),
+  userBioGet: () => ipcRenderer.invoke('user-bio-get'),
+  userBioSet: (bio: string) => ipcRenderer.invoke('user-bio-set', bio),
+  liveNotesShortenLine: (line: string) => ipcRenderer.invoke('live-notes:shorten-line', line),
+  liveNotesAttachImage: () => ipcRenderer.invoke('live-notes:attach-image'),
+  followMicDeviceGet: () => ipcRenderer.invoke('follow-mic-device-get'),
+  followMicDeviceSet: (enabled: boolean) => ipcRenderer.invoke('follow-mic-device-set', enabled),
+  roomSpeakersGet: () => ipcRenderer.invoke('room-speakers-get'),
+  roomSpeakersSet: (enabled: boolean) => ipcRenderer.invoke('room-speakers-set', enabled),
   localWhisperGetChannelConfig: () => ipcRenderer.invoke('local-whisper-get-channel-config'),
   localWhisperSetChannelConfig: (cfg: {
     enabled?: boolean;
@@ -1934,6 +2251,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('hindsight-status', subscription);
     };
   },
+  // Hindsight: the last lifecycle status broadcast (null before the first), for a
+  // window that subscribes after it went out.
+  getHindsightStatus: () => ipcRenderer.invoke('hindsight:get-status'),
   // Hindsight: open the server's log file in the OS default viewer. Restricted to the
   // Hindsight log path (under app userData); renderer cannot pass arbitrary paths.
   openHindsightLog: () => ipcRenderer.invoke('open-hindsight-log'),
@@ -2002,12 +2322,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   getNativeAudioStatus: () => ipcRenderer.invoke('native-audio-status'),
   getInputDevices: () => ipcRenderer.invoke('get-input-devices'),
+  setMeetingInputDevice: (deviceId: string | null) => ipcRenderer.invoke('meeting:set-input-device', deviceId),
   getOutputDevices: () => ipcRenderer.invoke('get-output-devices'),
   setRecognitionLanguage: (key: string) => ipcRenderer.invoke('set-recognition-language', key),
   getAiResponseLanguages: () => ipcRenderer.invoke('get-ai-response-languages'),
   setAiResponseLanguage: (language: string) =>
     ipcRenderer.invoke('set-ai-response-language', language),
   getSttLanguage: () => ipcRenderer.invoke('get-stt-language'),
+  getUserDictionary: () => ipcRenderer.invoke('user-dictionary-get'),
+  setUserDictionary: (terms: string[]) => ipcRenderer.invoke('user-dictionary-set', terms),
   getAiResponseLanguage: () => ipcRenderer.invoke('get-ai-response-language'),
   onSttLanguageAutoDetected: (callback: (bcp47: string) => void) => {
     const subscription = (_: any, bcp47: string) => callback(bcp47);
@@ -2052,6 +2375,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       terminal?: boolean;
       stuck?: boolean;
       titleKey?: string;
+      advisory?: boolean;
+      permission?: boolean;
+      clearsOnRecovery?: boolean;
+      recovered?: boolean;
     }) => void,
   ) => {
     const subscription = (_: any, payload: any) => callback(payload);
@@ -2069,6 +2396,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       error?: string;
       channel: 'user' | 'interviewer';
       reconnectAttempts?: number;
+      /** A stand-in carries the channel while `provider` is down (audio/sttFailover.ts). */
+      fallback?: { provider: string; notice: string };
+      /** A local model is slower than speech: not a state change. */
+      behind?: true;
     }) => void,
   ) => {
     const subscription = (_: any, data: any) => callback(data);
@@ -2105,6 +2436,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('generate-follow-up', intent, userRequest),
   generateFollowUpQuestions: () => ipcRenderer.invoke('generate-follow-up-questions'),
   generateRecap: () => ipcRenderer.invoke('generate-recap'),
+  generateLiveHelper: (action: 'catch_me_up' | 'define' | 'sound_smart' | 'follow_up_questions', opts?: { sinceMs?: number }) =>
+    ipcRenderer.invoke('generate-live-helper', action, opts),
+  runNoteRecipe: (input: { recipeId: string; extra?: string; meetingId?: string | null; phase: 'live' | 'ended'; notes?: string }) =>
+    ipcRenderer.invoke('note-recipe:run', input),
+  compileCustomButton: (input: { name: string; description: string }) =>
+    ipcRenderer.invoke('custom-button:compile', input),
+  generateCustomButton: (input: { name: string; instruction: string; imagePaths?: string[]; readMinutes?: number }) =>
+    ipcRenderer.invoke('generate-custom-button', input),
   submitManualQuestion: (question: string) =>
     ipcRenderer.invoke('submit-manual-question', question),
   getIntelligenceContext: () => ipcRenderer.invoke('get-intelligence-context'),
@@ -2116,18 +2455,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   }) => ipcRenderer.invoke('test-inject-transcript', segment),
   testGetModeContext: () => ipcRenderer.invoke('test-get-mode-context'),
   resetIntelligence: () => ipcRenderer.invoke('reset-intelligence'),
-
-  // Action Button Mode (Dynamic Recap / Brainstorm toggle)
-  getActionButtonMode: () => ipcRenderer.invoke('get-action-button-mode'),
-  setActionButtonMode: (mode: 'recap' | 'brainstorm') =>
-    ipcRenderer.invoke('set-action-button-mode', mode),
-  onActionButtonModeChanged: (callback: (mode: 'recap' | 'brainstorm') => void) => {
-    const subscription = (_: any, mode: 'recap' | 'brainstorm') => callback(mode);
-    ipcRenderer.on('action-button-mode-changed', subscription);
-    return () => {
-      ipcRenderer.removeListener('action-button-mode-changed', subscription);
-    };
-  },
 
   onModeChanged: (callback: (data: { id: string | null; name: string | null; fileCount?: number; indexedCount?: number }) => void) => {
     const subscription = (_: any, data: { id: string | null; name: string | null }) =>
@@ -2161,6 +2488,65 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelDiagramRepair: (requestId: string) => ipcRenderer.invoke('diagram:repair-cancel', requestId),
   acceptDiagramRepair: (payload: { originalSource: string; repairedSource: string }) => ipcRenderer.invoke('diagram:repair-accepted', payload),
   exportDiagram: (payload: { format: 'svg' | 'png' | 'mmd' | 'json' | 'csv'; data: string; name?: string }) => ipcRenderer.invoke('diagram:export', payload),
+  meetingOutputs: {
+    exportPdf: (meetingId) => ipcRenderer.invoke('outputs:export-pdf', meetingId),
+    getShareLink: (meetingId) => ipcRenderer.invoke('outputs:share-link-get', meetingId),
+    createShareLink: (meetingId, opts) => ipcRenderer.invoke('outputs:share-link-create', meetingId, opts),
+    revokeShareLink: (meetingId) => ipcRenderer.invoke('outputs:share-link-revoke', meetingId),
+    getConnections: () => ipcRenderer.invoke('outputs:get-connections'),
+    addSlackWebhook: (label, url) => ipcRenderer.invoke('outputs:slack-add', label, url),
+    removeSlackWebhook: (id) => ipcRenderer.invoke('outputs:slack-remove', id),
+    testSlackWebhook: (id) => ipcRenderer.invoke('outputs:slack-test', id),
+    saveToken: (service, token, instanceUrl) => ipcRenderer.invoke('outputs:save-token', service, token, instanceUrl),
+    testConnection: (service) => ipcRenderer.invoke('outputs:test', service),
+    disconnect: (service) => ipcRenderer.invoke('outputs:disconnect', service),
+    oauthServices: () => ipcRenderer.invoke('outputs:oauth-services'),
+    connectWithBrowser: (service) => ipcRenderer.invoke('outputs:oauth-connect', service),
+    cancelBrowserConnect: () => ipcRenderer.invoke('outputs:oauth-cancel'),
+    searchNotion: (query) => ipcRenderer.invoke('outputs:notion-search', query),
+    setNotionParent: (parent) => ipcRenderer.invoke('outputs:notion-set-parent', parent),
+    composeSlack: (meetingId, opts) => ipcRenderer.invoke('outputs:slack-compose', meetingId, opts),
+    sendSlack: (payload) => ipcRenderer.invoke('outputs:slack-send', payload),
+    sendNotion: (meetingId, opts) => ipcRenderer.invoke('outputs:notion-send', meetingId, opts),
+    resumeNotion: (meetingId) => ipcRenderer.invoke('outputs:notion-resume', meetingId),
+    previewCrm: (meetingId, service) => ipcRenderer.invoke('outputs:crm-preview', meetingId, service),
+    sendCrm: (meetingId, service, emails) => ipcRenderer.invoke('outputs:crm-send', meetingId, service, emails),
+    enrichAttendees: (meetingId) => ipcRenderer.invoke('outputs:enrich-attendees', meetingId),
+    setMcpEnabled: (enabled) => ipcRenderer.invoke('outputs:mcp-set-enabled', enabled),
+    resetMcpToken: () => ipcRenderer.invoke('outputs:mcp-reset-token'),
+    getWritingStyle: (modeId) => ipcRenderer.invoke('outputs:style-get', modeId),
+    getWritingStyleForMeeting: (meetingId) => ipcRenderer.invoke('outputs:style-get-for-meeting', meetingId),
+    listWritingSamples: (modeId) => ipcRenderer.invoke('outputs:style-list', modeId),
+    addWritingSample: (modeId, text) => ipcRenderer.invoke('outputs:style-add', modeId, text),
+    removeWritingSample: (modeId, id) => ipcRenderer.invoke('outputs:style-remove', modeId, id),
+    recordFollowUpSent: (payload) => ipcRenderer.invoke('outputs:style-record-followup', payload),
+    refreshWritingStyle: (modeId) => ipcRenderer.invoke('outputs:style-refresh', modeId),
+    saveFollowUpEdit: (payload) => ipcRenderer.invoke('outputs:followup-save', payload),
+    openNotionPage: (url) => ipcRenderer.invoke('outputs:open-notion-page', url),
+  } satisfies MeetingOutputsApi,
+  // Settings › Connectors: webhooks and Zapier, automatic sending, personal API keys, Gmail.
+  connectors: {
+    listFolders: () => ipcRenderer.invoke('connectors:list-folders'),
+    listWebhooks: () => ipcRenderer.invoke('connectors:webhooks-list'),
+    createWebhook: (input) => ipcRenderer.invoke('connectors:webhook-create', input),
+    updateWebhook: (id, patch) => ipcRenderer.invoke('connectors:webhook-update', id, patch),
+    deleteWebhook: (id) => ipcRenderer.invoke('connectors:webhook-delete', id),
+    testWebhook: (id) => ipcRenderer.invoke('connectors:webhook-test', id),
+    rotateWebhookSecret: (id) => ipcRenderer.invoke('connectors:webhook-rotate', id),
+    listAutoSendRules: () => ipcRenderer.invoke('connectors:autosend-list'),
+    createAutoSendRule: (input) => ipcRenderer.invoke('connectors:autosend-create', input),
+    updateAutoSendRule: (id, patch) => ipcRenderer.invoke('connectors:autosend-update', id, patch),
+    deleteAutoSendRule: (id) => ipcRenderer.invoke('connectors:autosend-delete', id),
+    listApiKeys: () => ipcRenderer.invoke('connectors:apikeys-list'),
+    createApiKey: (input) => ipcRenderer.invoke('connectors:apikey-create', input),
+    revokeApiKey: (id) => ipcRenderer.invoke('connectors:apikey-revoke', id),
+    getGmailStatus: () => ipcRenderer.invoke('connectors:gmail-status'),
+    connectGmail: () => ipcRenderer.invoke('connectors:gmail-connect'),
+    cancelGmailConnect: () => ipcRenderer.invoke('connectors:gmail-cancel'),
+    disconnectGmail: () => ipcRenderer.invoke('connectors:gmail-disconnect'),
+    setGmailBriefsEnabled: (enabled) => ipcRenderer.invoke('connectors:gmail-set-briefs', enabled),
+    sendGmailFollowUp: (input) => ipcRenderer.invoke('connectors:gmail-send-followup', input),
+  } satisfies ConnectorsApi,
   onDiagramRenderRequest: (callback: (request: { requestId: string; key: string; source: string }) => void) => {
     const subscription = (_e: any, request: any) => callback(request);
     ipcRenderer.on('diagram:render-request', subscription);
@@ -2261,9 +2647,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('update-meeting-title', { id, title }),
   updateMeetingSummary: (id: string, updates: any) =>
     ipcRenderer.invoke('update-meeting-summary', { id, updates }),
-  regenerateMeetingSummary: (id: string, opts?: { templateType?: string; modeId?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) =>
-    ipcRenderer.invoke('regenerate-meeting-summary', { id, templateType: opts?.templateType, modeId: opts?.modeId, tone: opts?.tone }),
-  regenerateMeetingFollowUp: (id: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly') =>
+  regenerateMeetingSummary: (id: string, opts?: { templateType?: string; modeId?: string; noteTemplateId?: string | null; tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style' }) =>
+    ipcRenderer.invoke('regenerate-meeting-summary', { id, templateType: opts?.templateType, modeId: opts?.modeId, noteTemplateId: opts?.noteTemplateId, tone: opts?.tone }),
+  regenerateMeetingFollowUp: (id: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly' | 'your_style') =>
     ipcRenderer.invoke('regenerate-meeting-followup', { id, tone }),
   updateMeetingSpeakerLabels: (id: string, labels: Record<string, string>) =>
     ipcRenderer.invoke('update-meeting-speaker-labels', { id, labels }),
@@ -2337,7 +2723,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Orphaned-scaffold fix: drop the open what-to-answer scaffold row when a
   // stream ends with no final answer (superseded / declined / errored).
   onIntelligenceSuggestedAnswerDiscard: (
-    callback: (data: { reason: string }) => void,
+    callback: (data: { reason: string; generationId?: number }) => void,
   ) => {
     const subscription = (_: any, data: any) => callback(data);
     ipcRenderer.on('intelligence-suggested-answer-discard', subscription);
@@ -2463,8 +2849,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('intelligence-error', subscription);
     };
   },
-  onSessionReset: (callback: () => void) => {
-    const subscription = () => callback();
+  onSessionReset: (callback: (payload?: { resumedChat?: SessionResumedChatEntry[] }) => void) => {
+    const subscription = (_event: unknown, payload?: { resumedChat?: SessionResumedChatEntry[] }) => callback(payload && typeof payload === 'object' ? payload : undefined);
     ipcRenderer.on('session-reset', subscription);
     return () => {
       ipcRenderer.removeListener('session-reset', subscription);
@@ -2489,6 +2875,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     };
   },
 
+  onGeminiStreamStarted: (callback: (data: { streamId: number }) => void) => {
+    const subscription = (_: any, data: { streamId: number }) => callback(data);
+    ipcRenderer.on('gemini-stream-started', subscription);
+    return () => {
+      ipcRenderer.removeListener('gemini-stream-started', subscription);
+    };
+  },
   onGeminiStreamDone: (callback: (data?: { finalText?: string; streamId?: number; incomplete?: boolean; incompleteReason?: string }) => void) => {
     const subscription = (_: any, data?: { finalText?: string; streamId?: number; incomplete?: boolean; incompleteReason?: string }) => callback(data);
     ipcRenderer.on('gemini-stream-done', subscription);
@@ -2623,6 +3016,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMeetingCalendarEvent: (meetingId: string, eventId: string | null) => ipcRenderer.invoke('meeting-set-calendar-event', { meetingId, eventId }),
   openMailto: (params: { to: string; subject: string; body: string }) =>
     ipcRenderer.invoke('open-mailto', params),
+  getMailAppInfo: () => ipcRenderer.invoke('mail-app-info'),
 
   // Audio Test
   startAudioTest: (deviceId?: string) => ipcRenderer.invoke('start-audio-test', deviceId),
@@ -2749,8 +3143,135 @@ contextBridge.exposeInMainWorld('electronAPI', {
   calendarDisconnect: () => ipcRenderer.invoke('calendar-disconnect'),
   getCalendarStatus: () => ipcRenderer.invoke('get-calendar-status'),
   getSyncedCalendars: () => ipcRenderer.invoke('calendar-get-synced-calendars'),
+  getCalendarSources: () => ipcRenderer.invoke('calendar-get-sources'),
+  calendarSourceConnect: (id: CalendarSourceIdInfo, input?: string) => ipcRenderer.invoke('calendar-source-connect', id, input),
+  calendarSourceDisconnect: (id: CalendarSourceIdInfo) => ipcRenderer.invoke('calendar-source-disconnect', id),
   getMeetingDetectionEnabled: () => ipcRenderer.invoke('get-meeting-detection-enabled'),
   setMeetingDetectionEnabled: (on: boolean) => ipcRenderer.invoke('set-meeting-detection-enabled', on),
+  getMeetingAutoStartEnabled: () => ipcRenderer.invoke('get-meeting-auto-start-enabled'),
+  setMeetingAutoStartEnabled: (on: boolean) => ipcRenderer.invoke('set-meeting-auto-start-enabled', on),
+  getCalendarReminderMinutes: () => ipcRenderer.invoke('get-calendar-reminder-minutes'),
+  setCalendarReminderMinutes: (minutes: number) => ipcRenderer.invoke('set-calendar-reminder-minutes', minutes),
+  onMeetingOffer: (callback: (offer: MeetingOfferPayload | null) => void) => {
+    const subscription = (_: any, offer: MeetingOfferPayload | null) => callback(offer);
+    ipcRenderer.on('meeting:offer', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting:offer', subscription);
+    };
+  },
+  getMeetingOffer: () => ipcRenderer.invoke('meeting-offer:current'),
+  startMeetingOffer: (id: string) => ipcRenderer.invoke('meeting-offer:start', id),
+  dismissMeetingOffer: (id: string) => ipcRenderer.invoke('meeting-offer:dismiss', id),
+  getMeetingAutoStopEnabled: () => ipcRenderer.invoke('get-meeting-auto-stop-enabled'),
+  setMeetingAutoStopEnabled: (on: boolean) => ipcRenderer.invoke('set-meeting-auto-stop-enabled', on),
+  meetingAutoStopKeepGoing: () => ipcRenderer.invoke('meeting-auto-stop-keep-going'),
+  getTranscriptionPaused: () => ipcRenderer.invoke('meeting:get-transcription-paused'),
+  setTranscriptionPaused: (paused: boolean) => ipcRenderer.invoke('meeting:set-transcription-paused', paused),
+  onTranscriptionPaused: (callback: (data: { paused: boolean }) => void) => {
+    const subscription = (_: any, data: any) => callback({ paused: data?.paused === true });
+    ipcRenderer.on('meeting-transcription-paused', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting-transcription-paused', subscription);
+    };
+  },
+  onMeetingAudioLevel: (callback: (level: number) => void) => {
+    const subscription = (_: any, level: any) => callback(typeof level === 'number' ? level : 0);
+    ipcRenderer.on('meeting-audio-level', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting-audio-level', subscription);
+    };
+  },
+  meetingAutoStopTyping: () => ipcRenderer.send('meeting-auto-stop-typing'),
+  assistGetDailyBrief: (events: unknown[]) => ipcRenderer.invoke('assist:get-daily-brief', events),
+  assistGetMeetingBrief: (event: unknown, opts?: { refresh?: boolean }) => ipcRenderer.invoke('assist:get-meeting-brief', event, opts),
+  assistGetCatchUp: () => ipcRenderer.invoke('assist:get-catch-up'),
+  assistDismissCatchUp: (key: string) => ipcRenderer.invoke('assist:dismiss-catch-up', key),
+  assistGetLiveRecap: () => ipcRenderer.invoke('assist:get-live-recap'),
+  assistDismissLiveRecap: () => ipcRenderer.invoke('assist:dismiss-live-recap'),
+  onAssistLastTimeRecap: (callback: (payload: any) => void) => {
+    const subscription = (_: any, payload: any) => callback(payload && typeof payload === 'object' ? payload : null);
+    ipcRenderer.on('assist:last-time-recap', subscription);
+    return () => {
+      ipcRenderer.removeListener('assist:last-time-recap', subscription);
+    };
+  },
+  getCatchUpEnabled: () => ipcRenderer.invoke('assist:get-catch-up-enabled'),
+  setCatchUpEnabled: (on: boolean) => ipcRenderer.invoke('assist:set-catch-up-enabled', on),
+  assistGetSender: () => ipcRenderer.invoke('assist:get-sender'),
+  assistOpenMailDraft: (url: string) => ipcRenderer.invoke('assist:open-mail-draft', url),
+  onAssistReminderDraft: (callback: (req: { kind: string; event: any }) => void) => {
+    const subscription = (_: any, req: any) => { if (req && typeof req === 'object') callback(req); };
+    ipcRenderer.on('assist:reminder-draft', subscription);
+    return () => {
+      ipcRenderer.removeListener('assist:reminder-draft', subscription);
+    };
+  },
+  getFollowMeetingMute: () => ipcRenderer.invoke('get-follow-meeting-mute'),
+  getDictationEnabled: () => ipcRenderer.invoke('get-dictation-enabled'),
+  setDictationEnabled: (on: boolean) => ipcRenderer.invoke('set-dictation-enabled', on),
+  setFollowMeetingMute: (on: boolean) => ipcRenderer.invoke('set-follow-meeting-mute', on),
+  getMeetingMuteState: () => ipcRenderer.invoke('get-meeting-mute-state'),
+  onMeetingMuteChanged: (callback: (state: { muted: boolean; app: string | null }) => void) => {
+    const subscription = (_: any, state: any) => callback({ muted: state?.muted === true, app: typeof state?.app === 'string' ? state.app : null });
+    ipcRenderer.on('meeting-mute-changed', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting-mute-changed', subscription);
+    };
+  },
+  getScreenShareSnapshots: () => ipcRenderer.invoke('get-screen-share-snapshots'),
+  setScreenShareSnapshots: (on: boolean) => ipcRenderer.invoke('set-screen-share-snapshots', on),
+  notesWindowToggle: () => ipcRenderer.invoke('notes-window:toggle'),
+  notesWindowClose: () => ipcRenderer.invoke('notes-window:close'),
+  notesWindowIsOpen: () => ipcRenderer.invoke('notes-window:is-open'),
+  getMeetingSurface: () => ipcRenderer.invoke('meeting-surface:get'),
+  setMeetingSurface: (surface: 'overlay' | 'notepad') => ipcRenderer.invoke('meeting-surface:set', surface),
+  onNotesWindowVisibility: (callback: (open: boolean) => void) => {
+    const subscription = (_: any, value: any) => callback(value === true);
+    ipcRenderer.on('notes-window-visibility', subscription);
+    return () => {
+      ipcRenderer.removeListener('notes-window-visibility', subscription);
+    };
+  },
+  liveNotesGetState: () => ipcRenderer.invoke('live-notes:get-state'),
+  liveNotesMeetingInfo: () => ipcRenderer.invoke('live-notes:meeting-info'),
+  notesWindowCopyText: (text: string) => ipcRenderer.invoke('notes-window:copy-text', text),
+  clipboardWriteText: (text: string) => ipcRenderer.invoke('clipboard:write-text', text),
+  liveNotesSetTitle: (title: string) => ipcRenderer.invoke('live-notes:set-title', title),
+  liveNotesSetTemplate: (id: string | null) => ipcRenderer.invoke('live-notes:set-template', id),
+  liveNotesGetTemplate: () => ipcRenderer.invoke('live-notes:get-template'),
+  liveNotesCalendarCandidates: () => ipcRenderer.invoke('live-notes:calendar-candidates'),
+  liveNotesLinkEvent: (eventId: string | null) => ipcRenderer.invoke('live-notes:link-event', { eventId }),
+  liveNotesSetAttendees: (change: { add?: string; remove?: string }) => ipcRenderer.invoke('live-notes:set-attendees', change),
+  liveNotesSetText: (text: string) => ipcRenderer.send('live-notes:set-text', text),
+  onLiveNotesState: (callback: (state: { phase: 'idle' | 'live' | 'ended'; meetingId: string | null; text?: string }) => void) => {
+    const subscription = (_: any, value: any) => callback(value);
+    ipcRenderer.on('live-notes-state', subscription);
+    return () => {
+      ipcRenderer.removeListener('live-notes-state', subscription);
+    };
+  },
+  notesWindowOpenMeeting: (meetingId: string) => ipcRenderer.invoke('notes-window:open-meeting', meetingId),
+  notesWindowOpenSavedMeeting: (meetingId: string) => ipcRenderer.invoke('notes-window:open-saved-meeting', meetingId),
+  resumeMeeting: (meetingId: string, request?: { audio?: { inputDeviceId: string | null; outputDeviceId: string | null }; doNotPersist?: boolean }) => ipcRenderer.invoke('meeting:resume', meetingId, request),
+  onLauncherOpenMeeting: (callback: (meetingId: string) => void) => {
+    const subscription = (_: any, value: any) => callback(String(value));
+    ipcRenderer.on('launcher:open-meeting', subscription);
+    return () => {
+      ipcRenderer.removeListener('launcher:open-meeting', subscription);
+    };
+  },
+  getMeetingNotesVersions: (meetingId: string) => ipcRenderer.invoke('meeting-notes:versions', meetingId),
+  rateMeetingNotes: (input: { meetingId: string; rating: 'up' | 'down'; comment?: string; versionId?: number | null }) => ipcRenderer.invoke('meeting-notes:rate', input),
+  getMeetingNotesRating: (input: { meetingId: string; versionId?: number | null }) => ipcRenderer.invoke('meeting-notes:get-rating', input),
+  compareMeetingNotesStart: (input: { meetingId: string; versions: [number | 'current', number | 'current'] }) => ipcRenderer.invoke('meeting-notes:compare-start', input),
+  compareMeetingNotesPick: (input: { id: string; choice: 'A' | 'B' | 'same'; reason?: string }) => ipcRenderer.invoke('meeting-notes:compare-pick', input),
+  onMeetingAutoStopNotice: (callback: (data: { stopsAt: number | null }) => void) => {
+    const subscription = (_: any, data: { stopsAt: number | null }) => callback(data);
+    ipcRenderer.on('meeting-auto-stop-notice', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting-auto-stop-notice', subscription);
+    };
+  },
   onMeetingStartRequest: (callback: (req: { title?: string; calendarEventId?: string; via?: 'detected' | 'reminder' }) => void) => {
     const subscription = (_: any, req: any) => callback(req && typeof req === 'object' ? req : {})
     ipcRenderer.on('meeting:start-request', subscription)
@@ -2814,7 +3335,35 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ragQueryMeeting: (meetingId: string, query: string) =>
     ipcRenderer.invoke('rag:query-meeting', { meetingId, query }),
   ragQueryLive: (query: string) => ipcRenderer.invoke('rag:query-live', { query }),
-  ragQueryGlobal: (query: string) => ipcRenderer.invoke('rag:query-global', { query }),
+  ragQueryGlobal: (query: string, scope?: { folderId?: string }) => ipcRenderer.invoke('rag:query-global', { query, ...(scope?.folderId ? { folderId: scope.folderId } : {}) }),
+  organise: {
+    listFolders: () => ipcRenderer.invoke('organise:folders:list'),
+    createFolder: (name: string) => ipcRenderer.invoke('organise:folders:create', { name }),
+    renameFolder: (id: string, name: string) => ipcRenderer.invoke('organise:folders:rename', { id, name }),
+    deleteFolder: (id: string) => ipcRenderer.invoke('organise:folders:delete', { id }),
+    setFolderRules: (id: string, rules: Array<{ kind: string; value: string }>) => ipcRenderer.invoke('organise:folders:set-rules', { id, rules }),
+    applyFolderRulesToPast: (id: string) => ipcRenderer.invoke('organise:folders:apply-past', { id }),
+    dismissPastOffer: (id: string) => ipcRenderer.invoke('organise:folders:dismiss-past', { id }),
+    getMeeting: (meetingId: string) => ipcRenderer.invoke('organise:meeting:get', { meetingId }),
+    setMeetingFolder: (meetingId: string, folderId: string, inFolder: boolean) => ipcRenderer.invoke('organise:meeting:set-folder', { meetingId, folderId, inFolder }),
+    setMeetingTags: (meetingId: string, tags: string[]) => ipcRenderer.invoke('organise:meeting:set-tags', { meetingId, tags }),
+    listMeetings: (filter: { folderId?: string; tag?: string }) => ipcRenderer.invoke('organise:meetings:list', filter || {}),
+    listTags: () => ipcRenderer.invoke('organise:tags:list'),
+    listPeople: (query?: string) => ipcRenderer.invoke('organise:people:list', { query }),
+    getPerson: (id: string) => ipcRenderer.invoke('organise:people:get', { id }),
+    updatePerson: (id: string, patch: Record<string, string>) => ipcRenderer.invoke('organise:people:update', { id, patch }),
+    resolveFact: (factId: number, accept: boolean) => ipcRenderer.invoke('organise:people:resolve-fact', { factId, accept }),
+    listCompanies: (query?: string) => ipcRenderer.invoke('organise:companies:list', { query }),
+    getCompany: (domain: string) => ipcRenderer.invoke('organise:companies:get', { domain }),
+    updateCompany: (domain: string, patch: Record<string, string>) => ipcRenderer.invoke('organise:companies:update', { domain, patch }),
+    draftCompanyDescription: (domain: string) => ipcRenderer.invoke('organise:companies:draft-description', { domain }),
+    /** Older meetings were indexed in the background: People and Companies refresh. */
+    onPeopleIndexed: (callback: () => void) => {
+      const subscription = () => callback();
+      ipcRenderer.on('organise:people-indexed', subscription);
+      return () => { ipcRenderer.removeListener('organise:people-indexed', subscription); };
+    },
+  },
   ragCancelQuery: (options: { meetingId?: string; global?: boolean }) =>
     ipcRenderer.invoke('rag:cancel-query', options),
   ragIsMeetingProcessed: (meetingId: string) =>
@@ -2942,6 +3491,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   stealthTapAvailable: () => ipcRenderer.invoke('stealth-tap:available'),
   stealthTapOpenSettings: () => ipcRenderer.invoke('stealth-tap:open-settings'),
   stealthTapStop: () => ipcRenderer.invoke('stealth-tap:stop'),
+  stealthReadClipboard: () => ipcRenderer.invoke('stealth-edit:read-clipboard'),
+  stealthWriteClipboard: (text: string) => ipcRenderer.invoke('stealth-edit:write-clipboard', text),
   stealthTapStart: () => ipcRenderer.invoke('stealth-tap:start'),
   stealthTapShouldAutoEngage: () => ipcRenderer.invoke('stealth-tap:should-auto-engage'),
   stealthTapRefreshIme: () => ipcRenderer.invoke('stealth-tap:refresh-ime'),
@@ -2955,8 +3506,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('ollama-error', sub);
     };
   },
-  onStealthTapState: (cb: (state: { active: boolean; reason?: string }) => void) => {
-    const sub = (_: any, state: { active: boolean; reason?: string }) => cb(state);
+  onStealthTapState: (cb: (state: { active: boolean; reason?: string; target?: 'overlay' | 'notes' }) => void) => {
+    const sub = (_: any, state: { active: boolean; reason?: string; target?: 'overlay' | 'notes' }) => cb(state);
     ipcRenderer.on('stealth-tap-state', sub);
     return () => {
       ipcRenderer.removeListener('stealth-tap-state', sub);
@@ -2985,7 +3536,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
   profileGetStatus: () => ipcRenderer.invoke('profile:get-status'),
   profileSetMode: (enabled: boolean) => ipcRenderer.invoke('profile:set-mode', enabled),
   profileDelete: () => ipcRenderer.invoke('profile:delete'),
+  profileGetOwnAnswers: () => ipcRenderer.invoke('profile:get-own-answers'),
+  profileSaveOwnAnswer: (key: string, text: string) => ipcRenderer.invoke('profile:save-own-answer', key, text),
+  profileUseOwnAnswerDrafts: (keys?: string[]) => ipcRenderer.invoke('profile:use-own-answer-drafts', keys),
+  profileDraftOwnAnswers: () => ipcRenderer.invoke('profile:draft-own-answers'),
+  onProfileOwnAnswersUpdated: (callback: (data: { written: string[] }) => void) => {
+    const subscription = (_: any, data: { written: string[] }) => callback(data);
+    ipcRenderer.on('profile:own-answers-updated', subscription);
+    return () => { ipcRenderer.removeListener('profile:own-answers-updated', subscription); };
+  },
   profileGetProfile: () => ipcRenderer.invoke('profile:get-profile'),
+  repoBriefsList: () => ipcRenderer.invoke('repo-briefs:list'),
+  repoBriefsAdd: (url: string, projectName?: string) => ipcRenderer.invoke('repo-briefs:add', url, projectName),
+  repoBriefsRemove: (key: string) => ipcRenderer.invoke('repo-briefs:remove', key),
+  repoBriefsRefresh: (key: string) => ipcRenderer.invoke('repo-briefs:refresh', key),
+  onRepoBriefsUpdated: (callback: (data: any) => void) => {
+    const subscription = (_: any, data: any) => callback(data);
+    ipcRenderer.on('repo-briefs:updated', subscription);
+    return () => { ipcRenderer.removeListener('repo-briefs:updated', subscription); };
+  },
   profileGetCompanyDossier: () => ipcRenderer.invoke('profile:get-company-dossier'),
   profileSelectFile: () => ipcRenderer.invoke('profile:select-file'),
 
@@ -3028,10 +3597,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Tavily Search API
   setTavilyApiKey: (apiKey: string) => ipcRenderer.invoke('set-tavily-api-key', apiKey),
 
-  // Dynamic Model Discovery
-  fetchProviderModels: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter', apiKey: string) =>
+  // Dynamic Model Discovery & Live Catalog
+  fetchProviderModels: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode', apiKey: string) =>
     ipcRenderer.invoke('fetch-provider-models', provider, apiKey),
-  setProviderPreferredModel: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter', modelId: string) =>
+  onLiveCatalogUpdated: (callback: (data: { provider?: string; models?: any[] }) => void) => {
+    const subscription = (_: any, data: { provider?: string; models?: any[] }) => callback(data);
+    ipcRenderer.on('models-catalog-updated', subscription);
+    return () => {
+      ipcRenderer.removeListener('models-catalog-updated', subscription);
+    };
+  },
+  setProviderPreferredModel: (provider: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'litellm' | 'ninerouter' | 'opencode', modelId: string) =>
     ipcRenderer.invoke('set-provider-preferred-model', provider, modelId),
 
   // License Management
@@ -3041,6 +3617,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   licenseCheckPremiumAsync: () => ipcRenderer.invoke('license:check-premium-async'),
   licenseDeactivate: () => ipcRenderer.invoke('license:deactivate'),
   licenseGetHardwareId: () => ipcRenderer.invoke('license:get-hardware-id'),
+  // The opt-in diagnostic report: what would be sent, and sending it (only on a click).
+  getDiagnosticReportPreview: () => ipcRenderer.invoke('diagnostic-report:preview'),
+  sendDiagnosticReport: () => ipcRenderer.invoke('diagnostic-report:send'),
+  getLastConnectionNotice: () => ipcRenderer.invoke('connect-diagnosis:last'),
+  // The connection check found why Natively cannot be reached (connectivityWatcher).
+  onConnectDiagnosis: (callback: (data: { verdict: string; message: string; healed: boolean }) => void) => {
+    const subscription = (_: unknown, data: { verdict: string; message: string; healed: boolean }) => callback(data)
+    ipcRenderer.on('connect-diagnosis', subscription)
+    return () => {
+      ipcRenderer.removeListener('connect-diagnosis', subscription)
+    }
+  },
   onLicenseStatusChanged: (callback: (data: { isPremium: boolean; plan?: string }) => void) => {
     const subscription = (_: any, data: { isPremium: boolean; plan?: string }) => callback(data);
     ipcRenderer.on('license-status-changed', subscription);
@@ -3081,8 +3669,48 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Ambient AI Chat — when enabled, meetings run without mic/system audio capture
   getAmbientChatEnabled: () => ipcRenderer.invoke('get-ambient-chat-enabled'),
   setAmbientChatEnabled: (enabled: boolean) => ipcRenderer.invoke('set-ambient-chat-enabled', enabled),
+  // The running meeting captures no audio (started with Ambient AI Chat on)
+  getMeetingAudioCapture: () => ipcRenderer.invoke('meeting:get-audio-capture'),
+  onMeetingAudioCapture: (callback: (data: { withoutAudio: boolean }) => void) => {
+    const subscription = (_: any, data: { withoutAudio: boolean }) => callback(data);
+    ipcRenderer.on('meeting-audio-capture', subscription);
+    return () => {
+      ipcRenderer.removeListener('meeting-audio-capture', subscription);
+    };
+  },
   getAutoAnswerEnabled: () => ipcRenderer.invoke('get-auto-answer-enabled'),
   setAutoAnswerEnabled: (enabled: boolean) => ipcRenderer.invoke('set-auto-answer-enabled', enabled),
+  getAutoAnswerAccess: () => ipcRenderer.invoke('auto-answer:get-access'),
+  setAutoAnswerTrainingConsent: (granted: boolean) => ipcRenderer.invoke('auto-answer:set-training-consent', granted),
+  onMirrorNotice: (callback: (kind: 'shown-after-mirror' | 'shown-while-mirrored') => void) => {
+    const subscription = (_: unknown, kind: 'shown-after-mirror' | 'shown-while-mirrored') => callback(kind);
+    ipcRenderer.on('stealth:mirror-notice', subscription);
+    return () => { ipcRenderer.removeListener('stealth:mirror-notice', subscription); };
+  },
+  onProStandDownNotice: (callback: (notice: { modeName: string | null; pack: 'ai' | 'stt' | 'both' | null; removedResume: boolean; removedJd: boolean; at: number } | null) => void) => {
+    const subscription = (_: unknown, notice: { modeName: string | null; pack: 'ai' | 'stt' | 'both' | null; removedResume: boolean; removedJd: boolean; at: number } | null) => callback(notice);
+    ipcRenderer.on('pro:stand-down-notice', subscription);
+    return () => { ipcRenderer.removeListener('pro:stand-down-notice', subscription); };
+  },
+  proStandDownNoticeSeen: () => ipcRenderer.invoke('pro:stand-down-notice-seen'),
+  onOwnKeyRefused: (callback: (info: { provider: 'gemini' | 'groq' | 'openai' | 'deepseek' | 'claude'; reason: 'no_credit' | 'invalid' }) => void) => {
+    const subscription = (_: unknown, info: { provider: 'gemini' | 'groq' | 'openai' | 'deepseek' | 'claude'; reason: 'no_credit' | 'invalid' }) => callback(info);
+    ipcRenderer.on('own-key-refused', subscription);
+    return () => { ipcRenderer.removeListener('own-key-refused', subscription); };
+  },
+  onAutoAnswerAccessRequired: (callback: (info: { reason: string }) => void) => {
+    const subscription = (_: any, info: { reason: string }) => callback(info);
+    ipcRenderer.on('auto-answer:access-required', subscription);
+    return () => { ipcRenderer.removeListener('auto-answer:access-required', subscription); };
+  },
+  getAutoAnswerModelStatus: () => ipcRenderer.invoke('auto-answer-model:get-status'),
+  installAutoAnswerModel: () => ipcRenderer.invoke('auto-answer-model:install'),
+  removeAutoAnswerModel: () => ipcRenderer.invoke('auto-answer-model:remove'),
+  onAutoAnswerModelProgress: (callback: (install: AutoAnswerModelInstall) => void) => {
+    const subscription = (_: Electron.IpcRendererEvent, install: AutoAnswerModelInstall) => callback(install);
+    ipcRenderer.on('auto-answer-model:progress', subscription);
+    return () => { ipcRenderer.removeListener('auto-answer-model:progress', subscription); };
+  },
   getDirectAssistEnabled: () => ipcRenderer.invoke('get-direct-assist-enabled'),
   setDirectAssistEnabled: (enabled: boolean) => ipcRenderer.invoke('set-direct-assist-enabled', enabled),
   onDirectAssistEnabledChanged: (callback: (enabled: boolean) => void) => {
@@ -3116,6 +3744,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('provider-data-scopes-changed', subscription);
     };
   },
+  getScreenshotDisplay: () => ipcRenderer.invoke('get-screenshot-display'),
+  setScreenshotDisplay: (preference: string) => ipcRenderer.invoke('set-screenshot-display', preference),
+  getAnswerLength: () => ipcRenderer.invoke('answer-length:get'),
+  setAnswerLength: (value: 'shorter' | 'smart' | 'longer') => ipcRenderer.invoke('answer-length:set', value),
   getScreenUnderstandingMode: () => ipcRenderer.invoke('get-screen-understanding-mode'),
   setScreenUnderstandingMode: (mode: 'vision_first' | 'vision_only' | 'private_vision') =>
     ipcRenderer.invoke('set-screen-understanding-mode', mode),
@@ -3161,6 +3793,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     key: 'seenStartup' | 'seenProfileOnboarding' | 'seenModesOnboarding' | 'permsShown',
     value: boolean
   ) => ipcRenderer.invoke('onboarding:set-flag', key, value),
+  permissionsCardGet: () => ipcRenderer.invoke('permissions-card:get'),
+  permissionsCardRecord: (event: 'dismissed' | 'granted') => ipcRenderer.invoke('permissions-card:record', event),
+  guideGet: () => ipcRenderer.invoke('guide:get'),
+  guideDispatch: (event: import('../src/lib/onboarding/firstRunGuide.mjs').GuideEvent) => ipcRenderer.invoke('guide:dispatch', event),
+  onGuideChanged: (cb: (state: import('../src/lib/onboarding/firstRunGuide.mjs').GuideState) => void) => {
+    const sub = (_: unknown, state: import('../src/lib/onboarding/firstRunGuide.mjs').GuideState) => cb(state);
+    ipcRenderer.on('guide:changed', sub);
+    return () => ipcRenderer.removeListener('guide:changed', sub);
+  },
   onboardingSetShortcutTour: (active: boolean) => ipcRenderer.invoke('onboarding:set-shortcut-tour', active),
   onOnboardingTourShortcut: (callback: (actionId: string) => void) => {
     const subscription = (_: any, actionId: string) => callback(actionId);
@@ -3177,6 +3818,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Cropper API
   cropperConfirmed: (bounds: Electron.Rectangle) => ipcRenderer.send('cropper-confirmed', bounds),
   cropperCancelled: () => ipcRenderer.send('cropper-cancelled'),
+  cropperPickDisplay: () => ipcRenderer.send('cropper-display-picked'),
+  cropperDrag: (active: boolean) => ipcRenderer.send('cropper-drag', active === true),
   /** Launcher only: the boot reveal animation has fully landed. */
   notifyLauncherRevealComplete: () => ipcRenderer.send('launcher:reveal-complete'),
   onResetCropper: (callback: (data: { hudPosition: { x: number; y: number } }) => void) => {
@@ -3309,6 +3952,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   modesDeleteNoteSection: (id: string) => ipcRenderer.invoke('modes:delete-note-section', id),
   modesRemoveAllNoteSections: (modeId: string) =>
     ipcRenderer.invoke('modes:remove-all-note-sections', modeId),
+  modesApplyNoteTemplate: (modeId: string, templateId: string) =>
+    ipcRenderer.invoke('modes:apply-note-template', modeId, templateId),
+  modesGetDefaultNoteSections: (modeId: string) => ipcRenderer.invoke('modes:get-default-note-sections', modeId),
 
   // Meeting interface theme — see ElectronAPI interface for rationale.
   setMeetingInterfaceTheme: (theme: string) => {
@@ -3329,6 +3975,36 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('genie-animation:changed', handler);
     return () => {
       ipcRenderer.removeListener('genie-animation:changed', handler);
+    };
+  },
+  setKeepOverlaySizeEnabled: (enabled: boolean) => {
+    ipcRenderer.send('keep-overlay-size:set', enabled);
+  },
+  onKeepOverlaySizeChanged: (callback: (enabled: boolean) => void) => {
+    const handler = (_evt: unknown, enabled: boolean) => callback(enabled);
+    ipcRenderer.on('keep-overlay-size:changed', handler);
+    return () => {
+      ipcRenderer.removeListener('keep-overlay-size:changed', handler);
+    };
+  },
+  setOverlayButtonOrder: (order: string[]) => {
+    ipcRenderer.send('overlay-buttons:set', order);
+  },
+  onOverlayButtonOrderChanged: (callback: (order: string[]) => void) => {
+    const handler = (_evt: unknown, order: string[]) => callback(order);
+    ipcRenderer.on('overlay-buttons:changed', handler);
+    return () => {
+      ipcRenderer.removeListener('overlay-buttons:changed', handler);
+    };
+  },
+  setOverlayCustomButtons: (buttons: { id: string; name: string; prompt: string; instruction: string; screenshot: boolean }[]) => {
+    ipcRenderer.send('overlay-custom-buttons:set', buttons);
+  },
+  onOverlayCustomButtonsChanged: (callback: (buttons: unknown) => void) => {
+    const handler = (_evt: unknown, buttons: unknown) => callback(buttons);
+    ipcRenderer.on('overlay-custom-buttons:changed', handler);
+    return () => {
+      ipcRenderer.removeListener('overlay-custom-buttons:changed', handler);
     };
   },
 
@@ -3370,6 +4046,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     };
   },
 } as ElectronAPI);
+
+// Tell the main process this page has its bridge (preloadBridgeGuard.ts): a
+// page that loads without it gets reloaded, which it cannot ask for itself.
+try { ipcRenderer.send('natively:preload-ready'); } catch { /* the guard reloads us */ }
 
 // Renderer-side console forwarding to main-process log file.
 // When verbose logging is on, patch console.log/warn/error so that renderer

@@ -138,6 +138,13 @@ jobs:
           echo "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_PATH"
           echo "APPLE_API_KEY=$API_KEY_PATH" >> "$GITHUB_ENV"
 
+      # Source of the Parakeet Neural Engine helper's one dependency (FluidAudio,
+      # pinned by commit in scripts/build-parakeet-ane.js), fetched here so a
+      # network failure retries and stops the run before the long packaging step
+      # instead of inside electron-builder's afterPack. afterPack reuses it.
+      - name: Fetch FluidAudio source (Parakeet Neural Engine helper)
+        run: node scripts/build-parakeet-ane.js --fetch-source
+
       - name: Build, sign, notarize, staple
         env:
           # App Store Connect API-key strategy (consumed by notarize.js + afterAllArtifactBuild.cjs):
@@ -149,6 +156,11 @@ jobs:
           # (scripts/lib/calendar-client-secret.cjs). The signed config's beforePack
           # fails the release if it is missing.
           GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.GOOGLE_CALENDAR_CLIENT_SECRET }}
+          # Outlook calendar's Microsoft app registration (public client, not a
+          # secret: a repository variable). Unset leaves the Outlook row disabled.
+          # docs/microsoft-calendar-setup.md.
+          MICROSOFT_CALENDAR_CLIENT_ID: ${{ vars.MICROSOFT_CALENDAR_CLIENT_ID }}
+          MICROSOFT_CALENDAR_TENANT: ${{ vars.MICROSOFT_CALENDAR_TENANT }}
         # Explicit stages (NOT `npm run dist:signed`): the dist:signed chain re-runs
         # `npm run build` (rimraf dist dist-electron) which can race electron-builder's
         # native rebuild and ENOENT on dist-electron at package time. Building the stages

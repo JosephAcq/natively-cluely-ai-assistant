@@ -17,6 +17,7 @@ export const DIRECT_ASSIST_PROVIDERS = [
   'agentrouter',
   'litellm',
   'ninerouter',
+  'opencode',
   'ollama',
   'codex-cli',
   'antigravity',
@@ -149,8 +150,12 @@ export interface DirectAssistRequestInput {
   readonly requestedLanguage?: string;
   /** Explicit value is a fallback; a format stated in currentRequest wins. */
   readonly requestedFormat?: string;
-  /** Test/operator bound. Current request and skill are never truncated. */
+  /** Test/operator bound. Current request and skill are never truncated.
+   *  Absent: the prompt is sized to the model's input window. */
   readonly maxContextChars?: number;
+  /** A context window the selected route reported (a LiteLLM or 9Router
+   *  ceiling), in tokens. It can only lower the capability table's window. */
+  readonly contextWindowTokens?: number;
 }
 
 /** Deep-frozen, normalized request used for one provider dispatch. */
@@ -249,6 +254,10 @@ export const DIRECT_ASSIST_ERROR_CODES = [
   'AUTH_FAILED',
   'RATE_LIMITED',
   'QUOTA_EXHAUSTED',
+  // Natively's own trial or plan ran out (2026-11-03): not the provider's
+  // credits and not a rate limit, which is how a 429 used to read.
+  'TRIAL_ENDED',
+  'PLAN_LIMIT',
   'CONNECT_TIMEOUT',
   'STREAM_IDLE_TIMEOUT',
   'INCOMPLETE_STREAM',

@@ -16,7 +16,7 @@ interface FetchedModel {
 }
 
 interface ProviderCardProps {
-    providerId: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter';
+    providerId: 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode';
     /** Provider switched off in Settings — keeps the key, hides the models. */
     isDisabled?: boolean;
     onToggleDisabled?: (enabled: boolean) => void;
@@ -37,6 +37,8 @@ interface ProviderCardProps {
     onSetDefaultModel?: (modelId: string) => void;
     /** True once a catalog has been fetched for this provider; gates auto-discovery. */
     hasCatalog?: boolean;
+    /** Timestamp when this provider's catalog was last fetched. */
+    fetchedAt?: number;
     providerName: string;
     apiKey: string;
     preferredModel?: string;
@@ -80,6 +82,7 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
     modelSaveError,
     onSetDefaultModel,
     hasCatalog,
+    fetchedAt,
     providerName,
     apiKey,
     preferredModel,
@@ -367,6 +370,7 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
                             onFirstOpen={() => {
                                 if (hasStoredKey && !hasCatalog) handleFetchModels();
                             }}
+                            lastFetchedAt={fetchedAt}
                         />
                     )}
                 </div>

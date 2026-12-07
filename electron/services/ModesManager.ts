@@ -7,7 +7,7 @@ import { ModeContextRetriever, RETRY_ELIGIBLE_INDEX_STATUSES, type ModeRetrieval
 import type { ModeRetrievedContext as HybridContext } from './modes/ModeHybridRetriever';
 import type { AnswerType } from '../llm/AnswerPlanner';
 import type { ActiveModeInfo } from '../llm/modeProfiles';
-import { classifyCustomContext, selectCustomContextForAnswer } from '../llm/customContextClassifier';
+import { classifyCustomContext, selectCustomContextFactsForAnswer, selectCustomContextForAnswer } from '../llm/customContextClassifier';
 import { registerUserInstructionProvider, USER_INSTRUCTIONS_MAX_CHARS } from '../llm/userInstructionContract';
 import { diagLog } from '../llm/documentGroundedPrompt';
 import { planBuiltinAdoption, BUILTIN_MODE_LABELS } from './builtinModes';
@@ -67,6 +67,36 @@ export const PROFILE_OKF_RESERVED_MODE_ID = '__profile_okf__';
  * exists — a per-instance regression would still pass any single-bundle test.
  */
 export const ACTIVE_MODE_CACHE_KEY = '__nativelyActiveModeInfoCacheV1__';
+
+/**
+ * Pro modes are checked when an answer READS the active mode, not only when it
+ * is switched on (modes:set-active). Before 2026-11-07 a Pro mode set while
+ * licensed, or written straight into natively.db, kept shaping every answer
+ * after the licence or trial ended. Only the 'general' template (General and
+ * the user's own modes built from it) is free, the same line modes:set-active
+ * draws. The check is injected (ipcHandlers wires proAccess.isProOrTrialActive)
+ * so this module stays free of licence code; until it is wired nothing is
+ * withheld. On globalThis because esbuild inlines this module into several
+ * bundles (see _cache below). The stored choice is kept: Pro back, mode back.
+ */
+const PRO_ACCESS_KEY = '__nativelyModesProAccessV1__';
+export function setModesProAccessCheck(check: (() => boolean) | null): void {
+    (globalThis as unknown as Record<string, unknown>)[PRO_ACCESS_KEY] = check;
+}
+export function modeNeedsPro(mode: Pick<Mode, 'templateType'> | null | undefined): boolean {
+    return !!mode && mode.templateType !== 'general';
+}
+/** True when this mode needs Pro and the user has neither Pro nor a trial. */
+export function modeLockedWithoutPro(mode: Pick<Mode, 'templateType'> | null | undefined): boolean {
+    if (!modeNeedsPro(mode)) return false;
+    const check = (globalThis as unknown as Record<string, unknown>)[PRO_ACCESS_KEY] as (() => boolean) | null | undefined;
+    if (typeof check !== 'function') return false;
+    try {
+        return check() !== true;
+    } catch {
+        return true;
+    }
+}
 
 export type ModeTemplateType =
     | 'general'
@@ -394,6 +424,13 @@ function rowToSection(row: any): ModeNoteSection {
     };
 }
 
+/** One background re-index step, in the shape of the 'mode-file-index-status' push. */
+export interface ReferenceIndexStatusEvent {
+    modeId: string;
+    fileId: string;
+    phase: 'indexing' | 'done';
+}
+
 export class ModesManager {
     private static instance: ModesManager;
     private readonly modeContextRetriever = new ModeContextRetriever();
@@ -486,6 +523,15 @@ export class ModesManager {
 
     public getActiveMode(): Mode | null {
         const row = DatabaseManager.getInstance().getActiveMode();
+        if (!row) return null;
+        const mode = rowToMode(row);
+        // Without Pro or a trial a Pro mode answers as General (no mode).
+        return modeLockedWithoutPro(mode) ? null : mode;
+    }
+
+    /** The stored active mode with no Pro check. Only for standing it down. */
+    public getStoredActiveMode(): Mode | null {
+        const row = DatabaseManager.getInstance().getActiveMode();
         return row ? rowToMode(row) : null;
     }
 
@@ -501,7 +547,7 @@ export class ModesManager {
             const pinned = this.getModes().find(m => m.id === pinnedModeId);
             // Fall back to the active mode only if the pinned mode was deleted
             // mid-request (rare); otherwise the pinned mode wins.
-            if (pinned) return pinned;
+            if (pinned) return modeLockedWithoutPro(pinned) ? null : pinned;
         }
         return this.getActiveMode();
     }
@@ -535,9 +581,9 @@ export class ModesManager {
     // rejection, plus a raw db.setActiveMode bypass in the license-loss path;
     // both fixed the same day. This slot keeps the harness runtimes truthful
     // and makes the class impossible if multi-bundle loading ever arrives.)
-    private static get _cache(): { info: ActiveModeInfo | null; valid: boolean } {
+    private static get _cache(): { info: ActiveModeInfo | null; valid: boolean; filledLocked?: boolean } {
         const g = globalThis as unknown as Record<string, unknown>;
-        let store = g[ACTIVE_MODE_CACHE_KEY] as { info: ActiveModeInfo | null; valid: boolean } | undefined;
+        let store = g[ACTIVE_MODE_CACHE_KEY] as { info: ActiveModeInfo | null; valid: boolean; filledLocked?: boolean } | undefined;
         if (!store) {
             store = { info: null, valid: false };
             g[ACTIVE_MODE_CACHE_KEY] = store;
@@ -559,8 +605,12 @@ export class ModesManager {
      */
     public getActiveModeInfo(): ActiveModeInfo | null {
         const store = ModesManager._cache;
-        if (store.valid) return store.info;
-        const mode = this.getActiveMode();
+        // The cache holds the stored mode; Pro is asked on every read. Filled while
+        // locked, its grounding was read without the mode: refilled once Pro is back.
+        if (store.valid && store.filledLocked && !modeLockedWithoutPro(store.info)) store.valid = false;
+        if (store.valid) return modeLockedWithoutPro(store.info) ? null : store.info;
+        const mode = this.getStoredActiveMode();
+        store.filledLocked = modeLockedWithoutPro(mode);
         if (mode) {
             const grounding = this.getActiveModeDocumentGroundingInfo(mode.id);
             store.info = {
@@ -579,7 +629,7 @@ export class ModesManager {
             store.info = null;
         }
         store.valid = true;
-        return store.info;
+        return modeLockedWithoutPro(store.info) ? null : store.info;
     }
 
     // Modes where the premium knowledge intercept (negotiation coaching, intro
@@ -752,9 +802,9 @@ export class ModesManager {
                 sortOrder: i,
             });
         });
-        // Compile extraction instructions for all seeded sections in parallel (fire-and-forget,
-        // bounded concurrency). Never blocks mode creation / UI.
-        this.compileAllSectionsAsync(id);
+        // No AI compile for seeded sections (2026-11-16): they are built-in text, and their
+        // instructions ship with the app (meeting/sectionInstructions.ts). Compiling them here
+        // was 56 calls at first launch, before the user had started anything.
         return {
             id,
             name: params.name,
@@ -1050,6 +1100,10 @@ export class ModesManager {
             }
         } catch { /* non-fatal — orphans are disk bloat, not correctness */ }
         DatabaseManager.getInstance().deleteMode(id);
+        // Its follow-up writing samples go with it (styles are per mode).
+        try {
+            require('./outputs/outputsIpc').forgetWritingStyleForMode(id);
+        } catch { /* non-fatal: an orphan file is never read */ }
         this.invalidateActiveModeCache();
     }
 
@@ -1250,16 +1304,37 @@ export class ModesManager {
             const files = this.getReferenceFiles(mode.id);
             if (files.length === 0) continue;
             // Cheap status read (no embedding work) gates the expensive retry.
-            const hasEligible = files.some(f => {
+            const eligible = files.filter(f => {
                 try {
                     return RETRY_ELIGIBLE_INDEX_STATUSES.has(this.modeContextRetriever.getReferenceFileIndexStatus(f.id).status);
                 } catch {
                     return true; // status lookup failed → let the retry decide
                 }
             });
-            if (!hasEligible) continue;
-            await this.modeContextRetriever.retryLexicalOnlyFiles(files).catch(() => { /* logged inside */ });
+            // One file at a time, so each badge changes when its own file does.
+            for (const f of eligible) {
+                this.reportReferenceIndexStatus({ modeId: mode.id, fileId: f.id, phase: 'indexing' });
+                await this.modeContextRetriever.retryLexicalOnlyFiles([f]).catch(() => { /* logged inside */ });
+                this.reportReferenceIndexStatus({ modeId: mode.id, fileId: f.id, phase: 'done' });
+            }
         }
+    }
+
+    private referenceIndexStatusListener: ((event: ReferenceIndexStatusEvent) => void) | null = null;
+
+    /**
+     * Where background re-indexing (boot retry, mode-activation prewarm) reports
+     * progress. main broadcasts it as 'mode-file-index-status', the push an
+     * upload already sends and the Modes Manager badges already follow. Without
+     * it a file re-indexed in the background changed badge only when the user
+     * happened to re-open the mode, which read as statuses flipping on their own.
+     */
+    public setReferenceIndexStatusListener(listener: ((event: ReferenceIndexStatusEvent) => void) | null): void {
+        this.referenceIndexStatusListener = listener;
+    }
+
+    private reportReferenceIndexStatus(event: ReferenceIndexStatusEvent): void {
+        try { this.referenceIndexStatusListener?.(event); } catch { /* a status push never breaks indexing */ }
     }
 
     /** Modes that have at least one retry-eligible reference file. Used by the
@@ -1290,7 +1365,9 @@ export class ModesManager {
             // `status` cannot see the content; the hash check can (chunker bump →
             // lazy per-mode re-index, see referenceFileNeedsReindex).
             if (status !== 'ready' || this.modeContextRetriever.referenceFileNeedsReindex(file)) {
+                this.reportReferenceIndexStatus({ modeId, fileId: file.id, phase: 'indexing' });
                 await this.modeContextRetriever.indexReferenceFile(file).catch(() => { /* logged inside */ });
+                this.reportReferenceIndexStatus({ modeId, fileId: file.id, phase: 'done' });
             }
         }
         // Phase 3: warm the local cross-encoder reranker at activation so the
@@ -1382,6 +1459,9 @@ export class ModesManager {
         // If the section's meaning changed (title/description), recompile its instruction.
         // Skip when we are only writing the compiledPrompt itself (avoids a loop).
         if ((updates.title !== undefined || updates.description !== undefined) && updates.compiledPrompt === undefined) {
+            // The stored instruction was written for the old text: clear it, so a failed or
+            // skipped recompile falls back to the new description, not the old instruction.
+            DatabaseManager.getInstance().updateNoteSection(id, { compiledPrompt: '' });
             const owner = DatabaseManager.getInstance().getNoteSectionOwnerMode(id);
             if (owner) {
                 this.compileSectionPromptAsync(id, owner.modeId, updates.title ?? owner.title, updates.description ?? owner.description);
@@ -1401,6 +1481,10 @@ export class ModesManager {
     private compileSectionPromptAsync(sectionId: string, modeId: string, title: string, description: string): void {
         void (async () => {
             try {
+                // Built-in text (a default section re-added, an edit undone) has a shipped
+                // instruction that wins at read time: an AI compile would be wasted.
+                const { builtinSectionInstruction } = require('./meeting/sectionInstructions');
+                if (builtinSectionInstruction(title, description)) return;
                 const llmHelper = ModesManager.llmHelperForCompiler;
                 if (!llmHelper || !llmHelper.hasAnyConfiguredProvider?.()) return; // compiler not available or no provider configured
                 // Scope gate: never call a cloud LLM for prompt compilation when post_call_summary
@@ -1412,58 +1496,19 @@ export class ModesManager {
                 } catch { /* default allow */ }
                 const mode = this.getModes().find(m => m.id === modeId);
                 const { SectionPromptCompiler } = require('./meeting/SectionPromptCompiler');
-                const { instruction, compiled } = await new SectionPromptCompiler(llmHelper).compile({
+                // Background lane: a compile never makes the live judge or answer
+                // wait on the provider's rate limiter (F-LAT-06).
+                const { runAsBackgroundLlmWork } = require('./RateLimiter');
+                const { instruction, compiled } = await runAsBackgroundLlmWork(() => new SectionPromptCompiler(llmHelper).compile({
                     sectionTitle: title,
                     sectionDescription: description,
                     meetingMode: mode?.templateType,
-                });
+                }));
                 if (compiled && instruction) {
                     DatabaseManager.getInstance().updateNoteSection(sectionId, { compiledPrompt: instruction });
                 }
             } catch (e) {
                 console.warn('[ModesManager] section prompt compile skipped (non-fatal):', (e as any)?.message);
-            }
-        })();
-    }
-
-    /**
-     * Compile extraction instructions for EVERY section of a mode, in parallel with bounded
-     * concurrency. Used when a custom mode is created (many sections at once). Fire-and-forget.
-     */
-    public compileAllSectionsAsync(modeId: string): void {
-        void (async () => {
-            try {
-                // Yield one macrotask before reading provider state. Built-in seeding runs inside
-                // AppState.getInstance(), BEFORE loadStoredCredentials() in the same synchronous
-                // stretch of initializeApp, so a packaged build has no keys loaded yet. Checking
-                // now would permanently skip every seeded section for users who DO have keys
-                // (a release that adds a built-in template, an upgrade from before built-ins
-                // existed, or a rebuilt DB whose stored keys survived).
-                await new Promise<void>(resolve => setImmediate(resolve));
-                const llmHelper = ModesManager.llmHelperForCompiler;
-                if (!llmHelper || !llmHelper.hasAnyConfiguredProvider?.()) return;
-                try {
-                    const { SettingsManager } = require('./SettingsManager');
-                    if (SettingsManager.getInstance().get('providerDataScopes')?.post_call_summary === false) return;
-                } catch { /* default allow */ }
-                const mode = this.getModes().find(m => m.id === modeId);
-                const sections = this.getNoteSections(modeId).filter(s => !s.compiledPrompt || !s.compiledPrompt.trim());
-                if (sections.length === 0) return;
-                const { SectionPromptCompiler } = require('./meeting/SectionPromptCompiler');
-                const compiler = new SectionPromptCompiler(llmHelper);
-                const CONCURRENCY = 3;
-                let next = 0;
-                await Promise.all(Array.from({ length: Math.min(CONCURRENCY, sections.length) }, async () => {
-                    while (next < sections.length) {
-                        const s = sections[next++];
-                        try {
-                            const { instruction, compiled } = await compiler.compile({ sectionTitle: s.title, sectionDescription: s.description, meetingMode: mode?.templateType });
-                            if (compiled && instruction) DatabaseManager.getInstance().updateNoteSection(s.id, { compiledPrompt: instruction });
-                        } catch { /* per-section non-fatal */ }
-                    }
-                }));
-            } catch (e) {
-                console.warn('[ModesManager] compileAllSections skipped (non-fatal):', (e as any)?.message);
             }
         })();
     }
@@ -1477,6 +1522,25 @@ export class ModesManager {
 
     public removeAllNoteSections(modeId: string): void {
         DatabaseManager.getInstance().deleteAllNoteSections(modeId);
+    }
+
+    /** The sections the mode's type starts with (a new mode's seed); [] for an unknown mode. */
+    public defaultNoteSectionsFor(modeId: string): Array<{ title: string; description: string }> {
+        const mode = this.getModes().find(m => m.id === modeId);
+        return mode ? [...(TEMPLATE_NOTE_SECTIONS[mode.templateType] ?? [])] : [];
+    }
+
+    /**
+     * The mode's notes sections become a note template's (2026-10-21, "Use a
+     * template" in the Modes Manager): the mode's default notes layout, which
+     * a template picked in the notepad still overrides for one meeting. The
+     * sections are built-in text, so their instructions ship with the app
+     * (meeting/sectionInstructions.ts): no AI compile. Null when the write failed.
+     */
+    public replaceNoteSectionsWith(modeId: string, sections: ReadonlyArray<{ title: string; description: string }>): ModeNoteSection[] | null {
+        const rows = sections.map(s => ({ id: `ns_${crypto.randomUUID()}`, title: s.title, description: s.description }));
+        if (!DatabaseManager.getInstance().replaceNoteSections(modeId, rows)) return null;
+        return this.getNoteSections(modeId);
     }
 
     // ── LLM Context ───────────────────────────────────────────────
@@ -1564,6 +1628,74 @@ export class ModesManager {
             ? selectCustomContextForAnswer(classifyCustomContext(raw), answerType).included.map(c => c.text).join('\n')
             : raw;
         let text = scoped.trim();
+        if (text.length > ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS) {
+            text = text.slice(0, ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS) + ' …[truncated]';
+        }
+        return text;
+    }
+
+    /**
+     * The facts the user wrote in the active mode's Real-time prompt (who they
+     * are, their work, their product), for the prompt's "notes the user wrote"
+     * data section. getActiveModePinnedInstructions carries the same text on
+     * the instruction channel, which binds presentation only and tells the
+     * model a fact there is no instruction; this is where those facts are read
+     * as the user's own words. Answer-type gated like the rest of the text (see
+     * selectCustomContextFactsForAnswer); empty for a strictly
+     * document-grounded mode, whose answers come from its files.
+     */
+    /**
+     * The user's own answering rules from the mode's reference files: rule-headed sections only
+     * (services/modes/referenceAnsweringRules), capped, cached per file. '' when there are none.
+     *
+     * Technical Interview only (see below), and the composer carries it on heard turns only; never on a coding / system-design / concept answer (a "max three bullets, under 40
+     * seconds" rule must not cut a solution short: the same answer-type gate the mode's notes get), never when the
+     * mode is strictly document-grounded (as getActiveModeUserNotes). NATIVELY_REF_ANSWER_RULES=0 switches it off.
+     */
+    private answeringRulesCache = new Map<string, { key: string; rules: string }>();
+    public getActiveModeAnsweringRules(answerType?: AnswerType, pinnedModeId?: string): string {
+        if (process.env.NATIVELY_REF_ANSWER_RULES === '0') return '';
+        const mode = this.resolveMode(pinnedModeId);
+        if (!mode) return '';
+        // Technical Interview only (judged 2026-11-27): in Looking for Work the user's own negotiation rules ("never give
+        // a number before the recruiter has said what the role pays") turned a private typed "what's my secret cutoff?"
+        // into a recruiter line (9.5 -> 2.2) and pushed invented preferences; in Technical Interview it was score-neutral
+        // and removed every phrase on the user's avoid list.
+        if (mode.templateType !== 'technical-interview') return '';
+        const { isSelfFactsForbiddenType } = require('../llm/customContextClassifier') as typeof import('../llm/customContextClassifier');
+        if (isSelfFactsForbiddenType(answerType)) return '';
+        if (this.getActiveModeDocumentGroundingInfo(pinnedModeId).strictDocumentGroundedActive) return '';
+        const { extractAnsweringRules, ANSWERING_RULES_MAX_CHARS } = require('./modes/referenceAnsweringRules') as typeof import('./modes/referenceAnsweringRules');
+        const parts: string[] = [];
+        let used = 0;
+        for (const file of this.getReferenceFiles(mode.id)) {
+            const content = file.content || '';
+            if (!content.trim()) continue;
+            // A file's content does not change under its id (a re-upload is a new file); length guards the rest.
+            // Cheap on purpose: this runs on every answer and a prep file can be 2 MB.
+            const key = `${file.createdAt}|${content.length}`;
+            let hit = this.answeringRulesCache.get(file.id);
+            if (!hit || hit.key !== key) {
+                hit = { key, rules: extractAnsweringRules(content) };
+                this.answeringRulesCache.set(file.id, hit);
+            }
+            if (!hit.rules) continue;
+            const room = ANSWERING_RULES_MAX_CHARS - used;
+            if (room < 200) break;
+            const r = hit.rules.length <= room ? hit.rules : extractAnsweringRules(content, room);
+            if (r) { parts.push(r); used += r.length; }
+        }
+        return parts.join('\n\n');
+    }
+
+    public getActiveModeUserNotes(answerType?: AnswerType, pinnedModeId?: string): string {
+        const mode = this.resolveMode(pinnedModeId);
+        if (!mode) return '';
+        const raw = (mode.customContext || '').trim();
+        if (!raw) return '';
+        if (this.getActiveModeDocumentGroundingInfo(pinnedModeId).strictDocumentGroundedActive) return '';
+        let text = selectCustomContextFactsForAnswer(classifyCustomContext(raw), answerType)
+            .map(c => c.text).join('\n').trim();
         if (text.length > ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS) {
             text = text.slice(0, ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS) + ' …[truncated]';
         }
@@ -1775,7 +1907,10 @@ export class ModesManager {
                 if (hybridResult && !hybridResult.usedFallback && hybridResult.formattedContext) {
                     return hybridResult.formattedContext;
                 }
-                // Hybrid unavailable — fall back to lexical + identity block.
+                // Hybrid unavailable — fall back to the legacy lexical scorer
+                // (identity block included). Said plainly (F-ACC-06, 2026-11-13):
+                // this block is the legacy scorer's, not a hybrid one.
+                console.info(`[ModesManager] document-grounded retrieval is lexical-only this turn (${hybridResult?.degradedReason ?? 'no semantic arm'}); using the legacy lexical block`);
                 return this.buildRetrievedActiveModeContextBlock(
                     query, transcript, tokenBudget, answerType, excludeCustomContext, pinnedModeId, retrievalOptions,
                 );

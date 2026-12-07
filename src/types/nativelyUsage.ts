@@ -94,6 +94,8 @@ export interface NativelyQuota {
 /** One row of the plan catalog, exactly as the server enforces it. */
 export interface NativelyPlanLimits {
   price_usd: number;
+  /** The yearly price (10x monthly); null on plans not sold yearly. Absent from servers before 2026-11-06. */
+  price_usd_yearly?: number | null;
   ai_tokens: number;
   transcription_minutes: number;
   embedding_tokens: number;
@@ -120,10 +122,52 @@ export interface NativelyUsageResponse {
   limits?: NativelyPlanLimits;
   research_credit_usd?: number;
   member_since?: string;
+  /**
+   * How the key is billed. A yearly key still refills its allowance monthly; a
+   * pack never refills, it ends. Absent from servers before 2026-11-06 (= monthly).
+   */
+  billing_period?: 'monthly' | 'yearly' | 'pack';
+  /**
+   * A Pro pack's clock (natively-api lib/proPacks.js packView). null for every
+   * other plan. The seconds are null while the server cannot read the hours
+   * (migration 031 not applied); the pack is then judged on its date alone.
+   */
+  pack?: {
+    plan: string;
+    seconds_total: number | null;
+    seconds_used: number | null;
+    seconds_left: number | null;
+    /** The use-by date, ISO. */
+    ends_at: string | null;
+    ended: boolean;
+    ended_reason: 'hours_used' | 'window_closed' | null;
+  } | null;
+  /**
+   * What a plan change carried over (natively-api, 2026-11-17), ALREADY
+   * included in `limits`. null when nothing is carried or it has expired;
+   * absent from older servers.
+   */
+  carry?: {
+    ai_tokens: number;
+    transcription_minutes: number;
+    embedding_tokens: number;
+    reranker_tokens: number;
+    expires_at: string | null;
+    from_plan: string | null;
+  } | null;
+  /**
+   * A live yearly plan may move up a yearly tier now, on the same subscription
+   * (natively-api POST /v1/yearly-upgrade, 2026-11-17). Absent = no.
+   */
+  yearly_upgrade?: boolean;
   /** Set when a network failure was covered by serving the last good response. */
   stale?: boolean;
   error?: string;
   status?: number;
+  /** On a refusal: 'pack_ended' when the key is a Pro pack that has run out (servers from 2026-11-09). */
+  reason?: string;
+  /** On a 'pack_ended' refusal: why it ended. */
+  pack_ended_reason?: 'hours_used' | 'window_closed' | null;
 }
 
 export interface NativelyPlansResponse {
@@ -340,4 +384,20 @@ export function normalizeQuota(raw: unknown): NativelyQuota | null {
       : (q.knowledge as KnowledgeMeter),
     resets_at: (q.resets_at as string) ?? '',
   };
+}
+
+/**
+ * The pack key held beside the saved monthly/yearly key (2026-11-17). Only the
+ * last four characters leave the main process.
+ */
+export interface NativelyPackKeyState {
+  ok: boolean;
+  held: boolean;
+  last4: string | null;
+  /** The pack key is the one in use (a live pack is used first). */
+  inUse: boolean;
+  /** Until when it is in use (the pack's use-by date), ISO. */
+  until: string | null;
+  /** Live but not in use: it used up something the plan still has. */
+  stoppedEarly?: boolean;
 }

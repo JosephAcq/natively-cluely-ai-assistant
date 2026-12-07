@@ -102,7 +102,7 @@ export const PermissionsFigure: React.FC<{ platform: HelpPlatform }> = ({ platfo
 
 const FlowStage: React.FC<{ icon: React.ReactNode; title: string; detail: string }> = ({ icon, title, detail }) => (
   <div className="flex flex-col items-center text-center min-w-0">
-    <div className="w-10 h-10 bg-bg-item-surface rounded-lg border border-border-subtle text-text-primary flex items-center justify-center shrink-0">
+    <div className="w-10 h-10 bg-bg-settings-tile rounded-lg border border-border-subtle text-text-primary flex items-center justify-center shrink-0">
       {icon}
     </div>
     {/* One line each: a stage is a label, not a sentence (the column is ~115px). */}
@@ -144,7 +144,7 @@ export const AnswerFlowFigure: React.FC = () => (
 // the guide's legend repeats. Kept schematic on purpose — a pixel copy of the
 // overlay goes stale with every restyle, a diagram of its parts does not.
 
-const QUICK_ACTIONS = ['What to answer?', 'Clarify', 'Recap', 'Follow Up Question', 'Answer'];
+const QUICK_ACTIONS = ['What to answer?', 'Clarify', 'Recap', 'Follow Up Question', 'Speak'];
 
 const Chip: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
   <span className={`inline-flex items-center gap-1 rounded-full border border-border-subtle bg-bg-item-surface px-2 py-0.5 text-[9.5px] font-medium text-text-primary whitespace-nowrap ${className}`}>

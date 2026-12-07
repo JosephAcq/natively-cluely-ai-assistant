@@ -12,10 +12,14 @@ import { generateBuiltInRecipes } from './MeetingRecipes';
 import { FollowUpDraftGenerator } from './FollowUpDraftGenerator';
 import { SummaryPolisher } from './SummaryPolisher';
 import type { FollowUpTone } from './MeetingSummaryV3';
+import { cleanUserNotes, cleanVocabulary, userNoteHeadings, type NotesPromptContext } from './meetingNotesContext';
 
 export interface AssembleSummaryResult {
   summary: MeetingSummaryV3 | null;
   meta: MeetingSummaryTelemetryMeta;
+  /** The meeting's name as the overview call wrote it, unvetted (MeetingPersistence
+   *  vets it). Absent when that call did not run or wrote none. */
+  proposedTitle?: string;
 }
 
 export interface AssembleSummaryParams {
@@ -30,16 +34,62 @@ export interface AssembleSummaryParams {
   startedAtIso?: string;
   startedAtMs?: number;
   // When true, generate an LLM-based follow-up draft (Phase 8). Gated by the caller on the
-  // followUpDraftV2 flag + post_call_summary scope. Only a notes Regenerate on a meeting
-  // that already has a draft sets it — the draft is otherwise written on demand.
+  // followUpDraftV2 flag + post_call_summary scope. No caller sets it since 2026-10-18:
+  // a follow-up is written only when the user asks (MeetingPersistence.regenerateFollowUpDraft).
   generateFollowUpDraft?: boolean;
   followUpTone?: FollowUpTone;
+  // The user's own voice for the re-draft ('your_style'), when the mode has samples.
+  followUpStyleGuide?: string;
   // The user's own name for the draft's sign-off (Google account behind Calendar sync).
   followUpSenderName?: string;
   // When true, run the constrained LLM Summary polish (#1). Gated by the caller on the
   // meetingSummaryLlmPolish flag + post_call_summary scope. Always falls back to the
   // deterministic summary, so it can never make the summary worse or block completion.
   polishSummary?: boolean;
+  // ── What the notes know besides the transcript (2026-10-15). All optional; with
+  // none of them the prompts are what they were. ──
+  /** meetingNotesContext.formatMeetingPeopleBlock: invite, people, date, the user. */
+  meetingContextBlock?: string;
+  /** recurringMeetings.formatLastTimeBlock: the previous meeting of the series. */
+  lastTimeBlock?: string;
+  /** The user's own notes typed during the meeting. The notes are built around them. */
+  userNotes?: string;
+  /** The user's spelling list for names and terms. */
+  vocabulary?: string[];
+  /** screenShareNotes.formatSharedScreensBlock: what others shared on screen. */
+  sharedScreensBlock?: string;
+}
+
+/** The NotesPromptContext for these params, or null when they carry none. */
+export function notesContextFromParams(params: Pick<AssembleSummaryParams, 'meetingContextBlock' | 'lastTimeBlock' | 'userNotes' | 'vocabulary' | 'sharedScreensBlock'>): NotesPromptContext | null {
+  const ctx: NotesPromptContext = {
+    ...(params.meetingContextBlock?.trim() ? { meetingContextBlock: params.meetingContextBlock.trim() } : {}),
+    ...(params.lastTimeBlock?.trim() ? { lastTimeBlock: params.lastTimeBlock.trim() } : {}),
+    ...(params.sharedScreensBlock?.trim() ? { sharedScreensBlock: params.sharedScreensBlock.trim() } : {}),
+  };
+  const notes = cleanUserNotes(params.userNotes);
+  if (notes) ctx.userNotes = notes;
+  const vocabulary = cleanVocabulary(params.vocabulary);
+  if (vocabulary.length) ctx.vocabulary = vocabulary;
+  return Object.keys(ctx).length > 0 ? ctx : null;
+}
+
+/**
+ * The note sections with the user's own headings first. A heading the user typed
+ * ("# Pricing") becomes a section the notes fill, so their structure survives;
+ * one that matches a mode section by name is that section, not a second one.
+ */
+export function sectionsWithUserHeadings(modeSections: MeetingModeSectionInput[], userNotes?: string): MeetingModeSectionInput[] {
+  const headings = userNoteHeadings(userNotes);
+  if (headings.length === 0) return modeSections;
+  const existing = new Set(modeSections.map(s => s.title.trim().toLowerCase()));
+  const fromUser = headings
+    .filter(h => !existing.has(h.toLowerCase()))
+    .map(h => ({
+      title: h,
+      description: `The user's own heading from their notes. Expand the points they wrote under "${h}" with the detail the transcript gives, and add other findings that belong under it. Nothing the transcript does not support.`,
+    }));
+  return [...fromUser, ...modeSections];
 }
 
 export class MeetingContextAssembler {
@@ -75,6 +125,9 @@ export class MeetingContextAssembler {
       // (documented in meeting-notes-v3-design.md §4).
       this.strategySelector.select(normalized);
 
+      const notesContext = notesContextFromParams(params);
+      const noteSections = sectionsWithUserHeadings(params.modeNoteSections || [], notesContext?.userNotes);
+
       const chunks = this.chunker.chunk(normalized);
       chunkCount = chunks.length;
       strategy = chunks.length > 1 ? 'map_reduce' : 'direct';
@@ -84,8 +137,10 @@ export class MeetingContextAssembler {
         chunk,
         totalChunks: chunks.length,
         modeTemplateType: params.modeTemplateType,
-        modeNoteSections: params.modeNoteSections,
+        modeNoteSections: noteSections,
         modeContextBlock: params.modeContextBlock,
+        notesContext,
+        meetingTotalChars: normalized.totalChars,
       }));
       const validAtoms = atoms.filter((atom): atom is ChunkMeetingAtoms => atom !== null);
       const droppedChunks = chunks.length - validAtoms.length;
@@ -103,7 +158,7 @@ export class MeetingContextAssembler {
         atoms: validAtoms,
         normalizedTranscript: normalized,
         modeTemplateType: params.modeTemplateType,
-        modeNoteSections: params.modeNoteSections,
+        modeNoteSections: noteSections,
         transcriptCoverage: normalized.totalChars > 0 ? Math.min(1, chunks.reduce((sum, chunk) => sum + chunk.charCount, 0) / normalized.totalChars) : 0,
         mode: params.modeMeta,
         generation: {
@@ -124,7 +179,9 @@ export class MeetingContextAssembler {
 
       // #1 — Constrained LLM polish (note-content only, "no new tokens" gated). Polishes both
       // the bullet Summary (summary.tldr) and the whole-meeting Overview paragraph. On any
-      // rejection the deterministic versions are kept.
+      // rejection the deterministic versions are kept. The overview call also names the
+      // meeting, so there is no title call afterwards (unless the polish is off).
+      let proposedTitle: string | undefined;
       if (params.polishSummary && (summary.tldr.length > 0 || validAtoms.length > 0)) {
         try {
           const polisher = new SummaryPolisher(this.llmHelper);
@@ -141,12 +198,32 @@ export class MeetingContextAssembler {
           const topics = summary.topics || [];
           const [polished, polishedOverview] = await Promise.all([
             summary.tldr.length > 0 ? polisher.polish(baseInputs) : Promise.resolve(null),
-            polisher.polishOverview({ ...baseInputs, briefs, topics, totalTokensEstimate: normalized.totalTokensEstimate }),
+            polisher.polishOverview({ ...baseInputs, briefs, topics, totalTokensEstimate: normalized.totalTokensEstimate, notesContext }),
           ]);
           if (polished && polished.length > 0) summary.tldr = polished;
-          if (polishedOverview) summary.overview = polishedOverview;
+          if (polishedOverview.overview) summary.overview = polishedOverview.overview;
+          if (polishedOverview.title) proposedTitle = polishedOverview.title;
         } catch (e) {
           console.warn('[MeetingContextAssembler] summary polish failed (non-fatal):', (e as Error)?.message);
+        }
+      } else if (summary.tldr.length > 0 || validAtoms.length > 0) {
+        // Polish switched off: no overview call to carry the name, so one small call
+        // writes the title alone (the request the old separate title call made).
+        try {
+          const named = await new SummaryPolisher(this.llmHelper).nameMeeting({
+            deterministicSummary: summary.tldr,
+            decisions: summary.decisions,
+            actionItems: summary.actionItems,
+            risks: summary.risks,
+            sections: summary.sections,
+            mode: params.modeTemplateType,
+            briefs: validAtoms.map(a => a.brief).filter(Boolean),
+            topics: summary.topics || [],
+            notesContext,
+          });
+          if (named) proposedTitle = named;
+        } catch (e) {
+          console.warn('[MeetingContextAssembler] meeting naming failed (non-fatal):', (e as Error)?.message);
         }
       }
 
@@ -158,6 +235,7 @@ export class MeetingContextAssembler {
             mode: params.modeTemplateType,
             tone: params.followUpTone,
             senderName: params.followUpSenderName,
+            styleGuide: params.followUpStyleGuide,
           });
           summary.followUpDraft = draft;
         } catch (e) {
@@ -174,6 +252,7 @@ export class MeetingContextAssembler {
 
       return {
         summary,
+        ...(proposedTitle ? { proposedTitle } : {}),
         meta: {
           chunkCount,
           v3Used: true,

@@ -13,8 +13,9 @@ import { isMac } from '../../utils/platformUtils';
 import { NativelyGlyph } from './help/HelpGraphics';
 import { Disclosure, DisclosureChevron } from '../ui/AccordionSection';
 import { SettingsToggle } from './SettingsToggle';
+import { copyText } from '../../lib/copyText';
 
-// Sync is built from the parts General and Audio are built from, not from a
+// Companion is built from the parts General and Audio are built from, not from a
 // system of its own: Audio's section heading, General's row (40px tile,
 // 14px bold title, 12px description, SettingsToggle), General's secondary
 // button and ADVANCED disclosure, Audio's card for anything that opens under a
@@ -46,7 +47,7 @@ const DUR_BADGE_POP = 0.5;
 const DUR_BADGE_CLOSE = 0.18;
 
 // Until the first status/settings read lands, the pane renders the settled
-// state with no motion at all — otherwise opening Sync with the mirror already
+// state with no motion at all — otherwise opening Companion with the mirror already
 // on would "expand" every row, because `info` starts life as EMPTY_INFO.
 const MotionReadyContext = React.createContext(false);
 
@@ -146,7 +147,7 @@ const Presence: React.FC<{
   // SettingsRow.tsx's copy already carries). Gating only `initial` is not
   // enough: in mode="wait" the incoming child mounts after the outgoing one's
   // exit settles, a frame or more later, by which time `ready` has flipped, so
-  // a running mirror's description swapped in on every open of Sync.
+  // a running mirror's description swapped in on every open of Companion.
   if (!ready) {
     const Plain = kind === 'control' ? 'div' : 'span';
     const body = id !== null ? <Plain className={cls}>{children}</Plain> : null;
@@ -189,7 +190,7 @@ function useCopyFlash(ms = 1200): [boolean, (text: string | null) => Promise<voi
     async (text: string | null) => {
       if (!text) return;
       try {
-        await navigator.clipboard.writeText(text);
+        await copyText(text);
         setCopied(true);
         clearTimeout(timer.current);
         timer.current = setTimeout(() => setCopied(false), ms);
@@ -286,6 +287,8 @@ interface CtxOption {
   desc: string;
   Icon: React.ComponentType<{ size?: number }>;
   experimental?: boolean;
+  /** Has no effect while this other switch is off, so it shows disabled. */
+  requires?: keyof BrowserContextSettings;
 }
 
 // Resolved BrowserContextSettings field → the IPC's browser* setting key.
@@ -303,13 +306,8 @@ const PRIMARY_CTX: CtxOption[] = [
     label: 'Auto-attach coding context',
     Icon: Paperclip,
     desc: 'Capture the problem and attach it when you ask for an answer.',
-  },
-  {
-    field: 'askBeforeUnknown',
-    ipcKey: 'browserAskBeforeUnknown',
-    label: 'Ask before attaching unknown pages',
-    Icon: HelpCircle,
-    desc: "If a page can't be classified confidently, ask before attaching it.",
+    // The capture path attaches only pages auto-detect recognised.
+    requires: 'autoDetectCoding',
   },
 ];
 
@@ -322,6 +320,16 @@ const MORE_CTX: CtxOption[] = [
     label: 'AI page classifier',
     Icon: Sparkles,
     desc: 'Classify unknown pages from sanitized metadata.',
+  },
+  {
+    // Stored as browserAskBeforeUnknown; nothing asks, so a coding page the
+    // classifier is unsure about is left for a manual capture (autoContextVerdict).
+    field: 'askBeforeUnknown',
+    ipcKey: 'browserAskBeforeUnknown',
+    label: 'Hold back unsure pages',
+    Icon: HelpCircle,
+    desc: "When the classifier isn't sure a page is a coding problem, leave it for you to capture.",
+    requires: 'aiClassifierEnabled',
   },
   {
     field: 'autoDetectJobDescriptions',
@@ -498,7 +506,7 @@ const PairingCountdown: React.FC<{ deadline: number; total: number; onExpired: (
     >
       <PairingCountdownRing seconds={remaining} deadline={deadline} total={total} textInk={textInk} />
       <div className="min-w-0">
-        <p className="text-sm font-bold text-text-primary">{t('Waiting for extension')}</p>
+        <p className="settings-title text-text-primary">{t('Waiting for extension')}</p>
         <p className="text-xs text-text-secondary mt-0.5">
           {t('Click')}{' '}
           <span className="font-medium" style={{ color: textInk }}>
@@ -514,12 +522,12 @@ const PairingCountdown: React.FC<{ deadline: number; total: number; onExpired: (
 // Audio's section heading.
 const SectionHeading: React.FC<{ title: string; subtitle: string }> = ({ title, subtitle }) => (
   <>
-    <h3 className="text-lg font-bold text-text-primary mb-1">{title}</h3>
+    <h3 className="settings-heading text-text-primary mb-1">{title}</h3>
     <p className="text-xs text-text-secondary mb-2">{subtitle}</p>
   </>
 );
 
-// General's row. Two additions for Sync's longer copy: the text block can
+// General's row. Two additions for Companion's longer copy: the text block can
 // shrink (min-w-0 flex-1) and the control cannot, so a two-line description
 // wraps instead of squeezing the switch. `children` hang under the row,
 // indented to the title (px-4 + 40px tile + gap-4 = 72px); each child is a
@@ -531,7 +539,7 @@ const SectionHeading: React.FC<{ title: string; subtitle: string }> = ({ title, 
 // in calmly instead of bouncing — overshoot is for arrivals worth celebrating.
 type RowBadge = { key: string; node: React.ReactNode; quiet?: boolean };
 
-const SyncRow: React.FC<{
+const CompanionRow: React.FC<{
   icon: React.ReactNode;
   title: string;
   badge?: RowBadge | null;
@@ -545,12 +553,12 @@ const SyncRow: React.FC<{
   <div className="border-x border-transparent">
     <div className="flex items-center justify-between gap-4 px-4 py-3">
       <div className="flex items-center gap-4 min-w-0 flex-1">
-        <div className="w-10 h-10 bg-bg-item-surface rounded-lg border border-border-subtle text-text-primary flex items-center justify-center shrink-0">
+        <div className="w-10 h-10 bg-bg-settings-tile rounded-lg border border-border-subtle text-text-primary flex items-center justify-center shrink-0">
           {icon}
         </div>
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
-            <h4 className="text-sm font-bold text-text-primary">{title}</h4>
+            <h4 className="settings-title text-text-primary">{title}</h4>
             <Presence kind={badge?.quiet ? 'control' : 'badge'} id={badge?.key ?? null} className="inline-flex">
               {badge?.node}
             </Presence>
@@ -575,11 +583,12 @@ const SyncRow: React.FC<{
 );
 
 // General's switch, with General's track colours passed exactly as it passes them.
-const Switch: React.FC<{ checked: boolean; onChange: () => void; label: string }> = ({ checked, onChange, label }) => (
+const Switch: React.FC<{ checked: boolean; onChange: () => void; label: string; disabled?: boolean }> = ({ checked, onChange, label, disabled }) => (
   <SettingsToggle
     checked={checked}
     onChange={onChange}
     label={label}
+    disabled={disabled}
     className={checked ? 'bg-accent-primary border border-transparent' : 'bg-bg-toggle-switch border border-border-muted'}
   />
 );
@@ -876,7 +885,10 @@ export const PhoneMirrorSettings: React.FC = () => {
   const onLan = view.bindAddress === '0.0.0.0';
   const arming = armDeadline !== null;
   const onArmExpired = useCallback(() => setArmDeadline(null), []);
-  const moreOnCount = MORE_CTX.filter((o) => ctx[o.field]).length;
+  // A switch that is on but waiting on another (Hold back unsure pages, on by
+  // default, does nothing until the AI classifier is on) is not counted until
+  // that one is on.
+  const moreOnCount = MORE_CTX.filter((o) => ctx[o.field] && (!o.requires || ctx[o.requires])).length;
 
   const phoneBusyShown = useSettledFlag(busy === 'enable' || busy === 'disable');
   const lanBusyShown = useSettledFlag(busy === 'lan');
@@ -983,7 +995,7 @@ export const PhoneMirrorSettings: React.FC = () => {
   const extControlKey = arming || !shownRunning ? null : shownExtConnected ? 'repair' : 'connect';
 
   const renderCtxRow = (o: CtxOption) => (
-    <SyncRow
+    <CompanionRow
       key={o.field}
       icon={<o.Icon size={20} />}
       title={t(o.label)}
@@ -996,6 +1008,7 @@ export const PhoneMirrorSettings: React.FC = () => {
             void onToggleCtx(o.field, o.ipcKey);
           }}
           label={t(o.label)}
+          disabled={o.requires ? !ctx[o.requires] : undefined}
         />
       }
     />
@@ -1008,7 +1021,7 @@ export const PhoneMirrorSettings: React.FC = () => {
         <section>
           <SectionHeading title={t('Phone Mirror')} subtitle={t('Follow live answers on your phone.')} />
 
-          <SyncRow
+          <CompanionRow
             icon={<Smartphone size={20} />}
             title={t('Enable Phone Mirror')}
             badge={phoneBadge}
@@ -1036,7 +1049,7 @@ export const PhoneMirrorSettings: React.FC = () => {
             }
           />
 
-          <SyncRow
+          <CompanionRow
             icon={<Wifi size={20} />}
             title={t('Allow LAN access')}
             badge={lanBusyShown ? tag('updating', t('Updating'), 'sky', true) : null}
@@ -1060,7 +1073,7 @@ export const PhoneMirrorSettings: React.FC = () => {
           {/* Pairing and reset exist only while the server runs; they grow in
               and fold away with it rather than popping the list. */}
           <Collapse open={shownRunning}>
-            <SyncRow
+            <CompanionRow
               icon={<QrCode size={20} />}
               title={t('Pair a phone')}
               descriptionKey={view.exposeOnLan ? 'pair-lan' : 'pair-local'}
@@ -1144,9 +1157,9 @@ export const PhoneMirrorSettings: React.FC = () => {
                   </div>
                 </div>
               </Collapse>
-            </SyncRow>
+            </CompanionRow>
 
-            <SyncRow
+            <CompanionRow
               icon={<KeyRound size={20} />}
               title={t('Reset pairing')}
               descriptionKey={confirmReset ? 'confirm' : 'idle'}
@@ -1223,7 +1236,7 @@ export const PhoneMirrorSettings: React.FC = () => {
         <section>
           <SectionHeading title={t('Browser Extension')} subtitle={t("Send the page you're reading to Natively.")} />
 
-          <SyncRow
+          <CompanionRow
             icon={<NativelyGlyph size={20} />}
             title="Natively Companion"
             badge={extBadge}
@@ -1275,10 +1288,10 @@ export const PhoneMirrorSettings: React.FC = () => {
               </div>
             </Collapse>
             {notice(!!armError, dangerTone, <AlertCircle size={14} />, armError, true)}
-          </SyncRow>
+          </CompanionRow>
 
           <Collapse open={shownRunning}>
-            <SyncRow
+            <CompanionRow
               icon={<ClipboardPaste size={20} />}
               title={t('Pair manually')}
               description={t('If one-click pairing fails, paste this into the extension manually.')}
@@ -1297,7 +1310,7 @@ export const PhoneMirrorSettings: React.FC = () => {
                   </div>
                 </div>
               </Collapse>
-            </SyncRow>
+            </CompanionRow>
           </Collapse>
         </section>
 

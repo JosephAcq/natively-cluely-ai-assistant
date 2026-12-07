@@ -1,28 +1,25 @@
 import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import { failureText } from '../lib/proRefusal.mjs';
 import {
     X, RefreshCw, Upload, Briefcase, Trash2, Check, Globe,
     Building2, Search, AlertCircle, AlertTriangle, Gift, Info, Star,
-    User, CheckCircle, ArrowUpRight, ChevronRight, Paperclip, FileText,
+    User, CheckCircle, ArrowUpRight, ArrowRight, ChevronRight, Paperclip, FileText, FolderGit2,
     GraduationCap, FolderKanban, Layers, Mail, MessageSquare, Target,
 } from 'lucide-react';
 import { ThinkingOrb } from 'thinking-orbs';
 import { useToggleInit } from './settings/useToggleInit';
 import { RoleInsightPanel } from '../premium';
+import { RepoBriefsSection } from './profile/RepoBriefsCard';
 import { useResolvedTheme } from '../hooks/useResolvedTheme';
 import { LiquidGlassButton, useLensTracking } from '../ui-components/LiquidGlassButton';
 import { LiquidGlassBadge } from '../ui-components/LiquidGlassBadge';
 import { Presence } from './settings/SettingsRow';
 import { truncateResumeSummary } from '../utils/resumeSummary.mjs';
-import { CHECKOUT_URLS } from '../config/urls';
+import { UnlockProPlans } from './upgrade/UnlockProPlans';
+import { PlansSwap } from './upgrade/PlansSwap';
 import { useConfirmDialog } from './ui/ConfirmDialog';
-
-const openExternal = (url: string) => {
-    if ((window as any).electronAPI?.openExternal) {
-        (window as any).electronAPI.openExternal(url, { surface: 'profile_intelligence' });
-    } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
-    }
-};
+import { OwnAnswersSection } from './OwnAnswersSection';
+import { copyText } from '../lib/copyText';
 
 // ─── CSS ──────────────────────────────────────────────────────────────────────
 const PI_CSS = `
@@ -65,6 +62,9 @@ const PI_CSS = `
         --pi-primary: rgba(255,255,255,0.85);
         --pi-secondary: rgba(255,255,255,0.55);
         --pi-tertiary: rgba(255,255,255,0.35);
+        /* Empty-state hint text. Resolved here, so Role Insight's own
+           --pi-secondary/--pi-tertiary overrides do not change it. */
+        --pi-empty-text: var(--pi-secondary);
         /*
           The sidebar nav has its own four ink tokens rather than borrowing the
           panel's --pi-secondary / --pi-primary directly. Those two are spent in
@@ -386,11 +386,11 @@ const PI_CSS = `
     .pi-handoff-in-self,
     .pi-handoff-in > * { animation: pi-handoff-in 560ms var(--pi-ease-expo) backwards; }
     .pi-handoff-in > *:nth-child(2) { animation-delay: 110ms; }
-    .pi-spinner    { animation: pi-spin 0.8s linear infinite; }
+    .pi-spinner    { animation: pi-spin 0.8s var(--ease-linear, linear) infinite; }
     .pi-save-pulse { animation: pi-save-pulse 360ms var(--pi-ease-spring); }
     .pi-skeleton   {
         background: var(--pi-btn-bg);
-        animation: pi-shimmer-pulse 1.4s ease-in-out infinite;
+        animation: pi-shimmer-pulse 1.4s var(--ease-in-out, ease-in-out) infinite;
     }
 
     /* ── Thinking states (transitions.dev) ──────────────────────────────────
@@ -500,13 +500,13 @@ const PI_CSS = `
 
     /* ── Press feedback ── */
     .pi-press {
-        transition: background 180ms var(--pi-ease-out), color 180ms ease,
-                    border-color 180ms ease, transform 160ms var(--pi-ease-out);
+        transition: background var(--duration-quick, 150ms) var(--pi-ease-out), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
+                    border-color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), transform var(--duration-quick, 150ms) var(--pi-ease-out);
     }
     .pi-press:active { transform: scale(0.97); }
     .pi-press-soft {
-        transition: background 180ms var(--pi-ease-out), color 180ms ease,
-                    transform 140ms var(--pi-ease-out);
+        transition: background var(--duration-quick, 150ms) var(--pi-ease-out), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
+                    transform var(--duration-quick, 150ms) var(--pi-ease-out);
     }
     .pi-press-soft:active { transform: scale(0.92); }
 
@@ -526,11 +526,11 @@ const PI_CSS = `
            answers the click instantly and then takes its time arriving. That
            is what lets it run at 380ms without feeling laggy. */
         transition:
-            transform 380ms var(--pi-ease-expo),
-            opacity 240ms ease;
+            transform var(--duration-slow, 400ms) var(--pi-ease-expo),
+            opacity var(--duration-medium, 350ms) var(--ease-in-out, ease-in-out);
     }
     /* First paint: land on the active item, don't slide down from the top. */
-    .pi-sel-indicator[data-instant='true'] { transition: opacity 160ms ease; }
+    .pi-sel-indicator[data-instant='true'] { transition: opacity var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out); }
 
     /* ── Nav items ── */
     .pi-nav-item {
@@ -540,7 +540,7 @@ const PI_CSS = `
         color: var(--pi-nav-text); background: transparent;
         user-select: none; margin-bottom: 2px;
         position: relative; z-index: 1;
-        transition: background 180ms cubic-bezier(0.23, 1, 0.32, 1), color 180ms ease, transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+        transition: background var(--duration-quick, 150ms) cubic-bezier(0.23, 1, 0.32, 1), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), transform var(--duration-quick, 150ms) cubic-bezier(0.23, 1, 0.32, 1);
         /* backwards, not both. A finished "both" animation keeps applying its
            to-state transform from the animation origin, which sits above
            declared styles in the cascade — so :active below could never take
@@ -567,7 +567,7 @@ const PI_CSS = `
     /* Nav icon */
     .pi-nav-item svg {
         color: var(--pi-nav-icon); flex-shrink: 0;
-        transition: color 180ms ease, transform 260ms var(--pi-ease-spring);
+        transition: color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), transform var(--duration-fast, 250ms) var(--pi-ease-spring);
     }
     /* A hair of scale on the active icon. Nobody will name it; it is the
        difference between the row looking selected and looking alive. */
@@ -578,8 +578,8 @@ const PI_CSS = `
         border: 1px solid var(--pi-input-border);
         border-radius: var(--pi-r-lg);
         overflow: hidden;
-        transition: border-color 180ms var(--pi-ease-out), background 180ms ease,
-                    box-shadow 180ms ease;
+        transition: border-color var(--duration-quick, 150ms) var(--pi-ease-out), background var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
+                    box-shadow var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
         background: var(--pi-input-bg);
     }
     .pi-content-box:focus-within {
@@ -610,7 +610,7 @@ const PI_CSS = `
        (--toggle-off/--toggle-on) rather than the panel's own accent, so this
        block only needs to beat the shared rule's specificity, not repaint it. */
     .pi-root .t-toggle { background: var(--toggle-off); }
-    .pi-root .t-toggle[aria-checked='true'] { background: var(--toggle-on); }
+    .pi-root .t-toggle[aria-checked='true'] { background: var(--toggle-on-track); }
     .pi-root .t-toggle[aria-disabled='true'] { opacity: 0.4; cursor: not-allowed; }
 
     /* ── Toggle card (neutral — no accent tint when on; the toggle itself signals state) ── */
@@ -618,7 +618,7 @@ const PI_CSS = `
         display: flex; align-items: center; justify-content: space-between; gap: 16px;
         padding: 14px 16px; border: 1px solid var(--pi-border);
         border-radius: var(--pi-r-md); background: rgba(255,255,255,0.015);
-        transition: border-color 220ms ease, background 220ms ease;
+        transition: border-color var(--duration-fast, 250ms) var(--ease-in-out, ease-in-out), background var(--duration-fast, 250ms) var(--ease-in-out, ease-in-out);
     }
     .pi-root[data-theme='light'] .pi-toggle-card { background: rgba(0,0,0,0.015); }
 
@@ -728,8 +728,8 @@ const PI_CSS = `
         */
         box-shadow: var(--pi-cta-shadow);
         transition:
-            transform 200ms var(--pi-ease-out),
-            box-shadow 200ms ease,
+            transform var(--duration-quick, 150ms) var(--pi-ease-out),
+            box-shadow var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
             background-color var(--pi-cta-dur) var(--pi-cta-ease);
         white-space: nowrap; position: relative; overflow: hidden;
     }
@@ -815,8 +815,8 @@ const PI_CSS = `
            delayed glow rather than as refraction. */
         transition:
             opacity var(--pi-cta-dur) var(--pi-cta-ease),
-            --pi-lens-w 150ms ease,
-            --pi-lens-h 150ms ease;
+            --pi-lens-w var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
+            --pi-lens-h var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
         pointer-events: none;
         z-index: 1;
     }
@@ -871,7 +871,7 @@ const PI_CSS = `
         flex-shrink: 0;
         background: var(--pi-cta-ring);
         display: flex; align-items: center; justify-content: center;
-        transition: transform 280ms var(--pi-ease-out);
+        transition: transform var(--duration-fast, 250ms) var(--pi-ease-out);
         position: relative; z-index: 2;
     }
     .pi-cta:hover .pi-cta-ring { transform: translateX(1px) scale(1.05); }
@@ -926,47 +926,31 @@ const PI_CSS = `
     /*
       The panel's primary actions (Open Identity, Analyse Role, Research Now,
       Generate Letter, and Role Insight's out-of-date Re-analyse) are the
-      onboarding's "Start using Natively" glass: variant="lavender" + .lg-sm
-      .lg-wide, fed the same per-theme colours. The values are a COPY of
-      WELCOME_BUTTON_TOKENS (src/components/onboarding/welcomeButtonTokens.ts),
-      written out here because this stylesheet is read as plain text by the
-      CSS checks and the Role Insight harness, and because Role Insight's
-      buttons live in the premium tree with no theme prop to pick a token set
-      by. Change one, change the other.
+      Upload file pill (.pi-upload-btn) in both themes: the same --pi-btn-*
+      fill, hover and border, the --pi-primary label at 500, and no sheen,
+      rim, cap shadow, glow or pointer lens. They stay LiquidGlassButton
+      (variant="lavender" + .lg-sm .lg-wide) for the box, label and press;
+      this rule flattens it. Only the gradient is dropped (background-image),
+      so the fill stays background-color and the hover tint still applies.
 
-      Dark is the toggle blue at full strength with a white label; light is a
-      pale tint of the same hue with a deep label (white on it runs ~1.3:1).
-
-      The box is the tinted pill these replaced: 32px tall, 20px side padding
-      plus the 1px border it had. The glow is the onboarding's, brought in for
-      a pill two thirds the height: at 14px/30px it reached past the bottom
-      edge of the notice card the Re-analyse button sits in.
+      The box is Upload file's: 30px tall, 18px side padding plus a 1px
+      border, drawn as an inset ring so the height holds.
     */
-    .lg-button.lg-sm.pi-action-lg {
-        --lg-pill-h: 32px;
-        padding: 0 21px;
-        --lg-lav-bg: #6688F5;
-        --lg-lav-hover: #7594F7;
-        --lg-lav-fg: #FFFFFF;
-        --lg-lav-rim: rgba(255,255,255,0.30);
-        --lg-lav-glow: rgba(102,136,245,0.55);
-        box-shadow:
-            inset 0 -1px 0 var(--lg-lav-under, rgba(90,43,176,0.14)),
-            0 1px 2px var(--lg-lav-drop, rgba(78,46,150,0.10)),
-            0 9px 20px -9px var(--lg-lav-glow);
+    .pi-root .lg-button.lg-sm.pi-action-lg {
+        --lg-pill-h: 30px;
+        padding: 0 19px;
+        --lg-lav-bg: var(--pi-btn-bg);
+        --lg-lav-hover: var(--pi-btn-bg-hover);
+        --lg-lav-fg: var(--pi-primary);
+        --lg-label-weight: 500;
+        background-image: none;
+        box-shadow: inset 0 0 0 1px var(--pi-btn-border);
+        -webkit-backdrop-filter: none;
+                backdrop-filter: none;
     }
-    .pi-root[data-theme='light'] .lg-button.lg-sm.pi-action-lg {
-        --lg-lav-bg: rgba(102,136,245,0.28);
-        --lg-lav-hover: rgba(102,136,245,0.40);
-        --lg-lav-fg: #2A44A6;
-        --lg-lav-rim: rgba(255,255,255,0.78);
-        --lg-rim-2: rgba(102,136,245,0.32);
-        --lg-rim-3: rgba(102,136,245,0.14);
-        --lg-lens-rim-soft: rgba(102,136,245,0.28);
-        --lg-lav-glow: rgba(102,136,245,0.42);
-        --lg-lav-under: rgba(40,70,180,0.14);
-        --lg-lav-drop: rgba(40,60,150,0.10);
-    }
+    .pi-root .lg-button.lg-sm.pi-action-lg::before,
+    .pi-root .lg-button.lg-sm.pi-action-lg::after,
+    .pi-root .lg-button.lg-sm.pi-action-lg .lg-lens { display: none; }
 
     /*
       prefers-contrast: more — the whole premise of this material is a rim so
@@ -984,13 +968,25 @@ const PI_CSS = `
         .pi-cta-lens { display: none; }
     }
 
+    /* Empty states are the Upload file card (.pi-file-empty): solid hairline
+       card, one hint line, the flat action pill under it. No icon, no title.
+       Same box as the Identity upload slot: 22/24 padding, 12px text
+       wrapping near 400px, 12px to the button.
+       Role Insight's .ri-empty copies these values. */
+    .pi-file-empty.pi-empty-card { gap: 12px; margin-bottom: 0; }
+    .pi-empty-text {
+        font-size: 12px; color: var(--pi-empty-text); margin: 0;
+        line-height: 1.6; max-width: 400px; text-wrap: pretty;
+    }
+    .pi-empty-text strong { color: var(--pi-primary); font-weight: 500; }
+
     /* ── Util buttons ── */
     .pi-close-btn {
         background: none; border: none; cursor: pointer;
         color: var(--pi-tertiary); display: flex; align-items: center;
         justify-content: center; padding: 4px 8px;
         border-radius: var(--pi-r-sm); align-self: flex-start;
-        transition: color 180ms var(--pi-ease-out), transform 140ms var(--pi-ease-out);
+        transition: color var(--duration-quick, 150ms) var(--pi-ease-out), transform var(--duration-quick, 150ms) var(--pi-ease-out);
     }
     .pi-close-btn:hover { color: var(--pi-primary); }
     .pi-close-btn:active { transform: scale(0.92); }
@@ -1000,8 +996,9 @@ const PI_CSS = `
         padding: 6px 12px; border-radius: var(--pi-r-pill); font-size: 12px; font-weight: 500;
         cursor: pointer; border: 1px solid var(--pi-btn-border);
         background: var(--pi-btn-bg); color: var(--pi-secondary);
-        transition: background 180ms var(--pi-ease-out), color 180ms ease,
-                    transform 160ms var(--pi-ease-out);
+        transition: background var(--duration-quick, 150ms) var(--pi-ease-out), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out),
+                    border-color var(--duration-quick, 150ms) var(--ease-smooth-out, cubic-bezier(0.22, 1, 0.36, 1)), filter var(--duration-quick, 150ms) var(--ease-smooth-out, cubic-bezier(0.22, 1, 0.36, 1)),
+                    transform var(--duration-quick, 150ms) var(--pi-ease-out);
     }
     .pi-pill-btn:hover:not(:disabled) { background: var(--pi-btn-bg-hover); color: var(--pi-primary); }
     .pi-pill-btn:active:not(:disabled) { transform: scale(0.97); }
@@ -1076,7 +1073,7 @@ const PI_CSS = `
         border: 1px solid var(--pi-btn-border); border-radius: 20px;
         color: var(--pi-primary); font-size: 12px; font-weight: 500;
         cursor: pointer; font-family: inherit;
-        transition: background 180ms var(--pi-ease-out), transform 160ms var(--pi-ease-out);
+        transition: background var(--duration-quick, 150ms) var(--pi-ease-out), transform var(--duration-quick, 150ms) var(--pi-ease-out);
     }
     .pi-upload-btn:hover:not(:disabled) { background: var(--pi-btn-bg-hover); }
     .pi-upload-btn:active:not(:disabled) { transform: scale(0.97); }
@@ -1097,8 +1094,8 @@ const PI_CSS = `
         padding: 3px 8px; border-radius: var(--pi-r-pill);
         border: 1px solid var(--pi-border); background: var(--pi-btn-bg);
         display: inline-block;
-        animation: pi-list-in 220ms var(--pi-ease-out) both;
-        transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 160ms ease, border-color 160ms ease, color 160ms ease;
+        animation: pi-list-in var(--duration-fast, 250ms) var(--pi-ease-out) both;
+        transition: transform var(--duration-quick, 150ms) cubic-bezier(0.23, 1, 0.32, 1), box-shadow var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), border-color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
         cursor: default;
     }
     @media (hover: hover) and (pointer: fine) {
@@ -1574,6 +1571,11 @@ const FileUploadIndexing = ({ stages, sizer, settling }: { stages: ThinkStage[];
 const NAV_ITEMS = [
     { id: 'identity',    label: 'Identity',           Icon: User },
     { id: 'insights',    label: 'Profile',            Icon: FileText },
+    // What the résumé cannot say (a weakness, why they left, a salary range):
+    // it completes the profile, so it sits right under it.
+    { id: 'answers',     label: 'Cue Cards',          Icon: MessageSquare },
+    // The résumé's GitHub projects, read ahead of the interview (#781).
+    { id: 'repos',       label: 'Project Intel',      Icon: FolderGit2 },
     // Role Insight reads the résumé and JD that Profile owns, so it sits
     // directly after it — ahead of the outbound artifacts (Company Intel,
     // Cover Letter) that come later in the user's actual sequence.
@@ -1608,7 +1610,9 @@ const PI_GATE_FEATURES: Array<{
     { key: 'profile', label: 'Profile', desc: 'Every skill and role mapped.', hex: '#34d399', Icon: FileText, col: '3 / 5', row: '1 / 2', type: 'wide' },
     { key: 'company', label: 'Company Intel', hex: '#fbbf24', Icon: Building2, col: '3 / 4', row: '2 / 3', type: 'small' },
     { key: 'cover', label: 'Cover Letter', hex: '#fb7185', Icon: Mail, col: '4 / 5', row: '2 / 3', type: 'small' },
-    { key: 'talking', label: 'Talking Points', desc: 'Every fit gap answered.', hex: '#f472b6', Icon: MessageSquare, col: '1 / 3', row: '3 / 4', type: 'wide' },
+    // Project Intel replaced Talking Points (Evin, 2026-12-03): the Pro tab that
+    // reads your GitHub repos. Same icon as its sidebar tab; one-line desc.
+    { key: 'repos', label: 'Project Intel', desc: 'Reads your GitHub repos.', hex: '#f472b6', Icon: FolderGit2, col: '1 / 3', row: '3 / 4', type: 'wide' },
     { key: 'search', label: 'Web Search', desc: 'Live research, on demand.', hex: '#38bdf8', Icon: Globe, col: '3 / 5', row: '3 / 4', type: 'wide' },
 ];
 
@@ -1621,7 +1625,7 @@ const PI_GATE_FEATURES: Array<{
 // Derivation (re-derive with the harness before changing — do not eyeball):
 //   row(core) = ink + 2*padding; row(track) = core + 14
 //   (the "+14" is .pig-bento-shell's 6px padding + 1px border, both sides)
-// Row 1 & row 3 both hold a wide card (Profile / Talking Points & Web Search)
+// Row 1 & row 3 both hold a wide card (Profile / Project Intel & Web Search)
 // and are kept EQUAL so the top and bottom wide rows read as symmetric, not
 // like a layout bug. Measured wide-card ink (icon + title + 1-line desc) is
 // ~32.5px; with the card's own 13px vertical padding, core ≈ 58.5 → row ≈ 73.
@@ -1692,10 +1696,10 @@ const PI_GATE_CSS = `
         from { opacity: 0; }
         to   { opacity: 1; }
     }
-    .pig-hero { animation: pig-fade-up 800ms cubic-bezier(0.16, 1, 0.3, 1) 0ms both; }
-    .pig-sub  { animation: pig-fade-up 800ms cubic-bezier(0.16, 1, 0.3, 1) 100ms both; }
-    .pig-grid { animation: pig-fade-up 900ms cubic-bezier(0.16, 1, 0.3, 1) 250ms both; }
-    .pig-foot { animation: pig-fade-in 800ms cubic-bezier(0.16, 1, 0.3, 1) 500ms both; }
+    .pig-hero { animation: pig-fade-up var(--duration-very-slow, 500ms) cubic-bezier(0.16, 1, 0.3, 1) 0ms both; }
+    .pig-sub  { animation: pig-fade-up var(--duration-very-slow, 500ms) cubic-bezier(0.16, 1, 0.3, 1) var(--duration-stagger, 40ms) both; }
+    .pig-grid { animation: pig-fade-up var(--duration-very-slow, 500ms) cubic-bezier(0.16, 1, 0.3, 1) 80ms both; }
+    .pig-foot { animation: pig-fade-in var(--duration-very-slow, 500ms) cubic-bezier(0.16, 1, 0.3, 1) 160ms both; }
 
     .pig-bento-shell {
         padding: 6px;
@@ -1703,7 +1707,7 @@ const PI_GATE_CSS = `
         border-radius: 24px;
         border: 1px solid var(--pig-shell-border);
         box-shadow: 0 4px 12px rgba(0,0,0,0.08);
-        transition: transform 300ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 300ms cubic-bezier(0.23, 1, 0.32, 1), border 300ms ease;
+        transition: transform var(--duration-fast, 250ms) cubic-bezier(0.23, 1, 0.32, 1), box-shadow var(--duration-fast, 250ms) cubic-bezier(0.23, 1, 0.32, 1), border var(--duration-fast, 250ms) var(--ease-in-out, ease-in-out);
         cursor: default;
     }
     .pig-bento-shell:hover {
@@ -1736,7 +1740,7 @@ const PI_GATE_CSS = `
         filter: blur(40px);
         opacity: var(--pig-glow-op);
         pointer-events: none;
-        transition: opacity 300ms ease;
+        transition: opacity var(--duration-fast, 250ms) var(--ease-in-out, ease-in-out);
         z-index: 0;
     }
     .pig-bento-shell:hover .pig-glow { opacity: var(--pig-glow-hover); }
@@ -1755,7 +1759,7 @@ const PI_GATE_CSS = `
         cursor: pointer;
         display: flex; align-items: center; justify-content: center; gap: 12px;
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-        transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 200ms ease;
+        transition: transform var(--duration-quick, 150ms) cubic-bezier(0.23, 1, 0.32, 1), box-shadow var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
     }
     .pig-cta-group:hover { transform: scale(0.97); box-shadow: 0 6px 16px rgba(0,0,0,0.15); }
     .pig-cta-group:active { transform: scale(0.94); }
@@ -1764,29 +1768,87 @@ const PI_GATE_CSS = `
         border-radius: 16px;
         background: var(--pig-cta-ring);
         display: flex; align-items: center; justify-content: center;
-        transition: transform 300ms cubic-bezier(0.23, 1, 0.32, 1);
+        transition: transform var(--duration-fast, 250ms) cubic-bezier(0.23, 1, 0.32, 1);
     }
     .pig-cta-group:hover .pig-cta-icon-ring { transform: translateX(2px) scale(1.05); }
+
+    /*
+      Unlock Pro is Liquid Glass in the colours the pill had before: black
+      glass on the light page, white glass on the dark one. Light theme is
+      LiquidGlassButton variant="neutral" with its #555 body taken to near
+      black; dark is variant="sky" (the light-body material: sheen on the top
+      face, a darker underside, a contact shadow) in white with a dark label.
+      Sized to the pill it replaced: 44px tall, 14px label, arrow trailing.
+      background-color is left to the library's :hover rule, so only the
+      image and the tokens are set here.
+    */
+    .lg-button.lg-sm.pig-unlock-lg {
+        --lg-pill-h: 44px;
+        --lg-label-size: 14px;
+        padding: 0 20px 0 22px;
+    }
+    .lg-button.lg-neutral.lg-sm.pig-unlock-lg {
+        background-image: linear-gradient(180deg,
+            rgba(255, 255, 255, .10) 0%, rgba(255, 255, 255, 0) 14%,
+            rgba(255, 255, 255, 0) 86%, rgba(255, 255, 255, .07) 100%);
+        background-color: #0a0a0a;
+        --lg-tint-hover: #262626;
+        --lg-lens-tint: rgba(255, 255, 255, .07);
+        --lg-lens-rim: rgba(255, 255, 255, .34);
+        --lg-rim-1: rgba(255, 255, 255, .20);
+        --lg-rim-2: rgba(255, 255, 255, .15);
+        --lg-rim-3: rgba(255, 255, 255, .17);
+        box-shadow:
+            0 1px 2px rgba(0, 0, 0, .18),
+            0 8px 18px -8px rgba(0, 0, 0, .45);
+    }
+    .lg-button.lg-sky.lg-sm.pig-unlock-lg {
+        --lg-sky-bg: #ffffff;
+        --lg-sky-hover: #e9e9ec;
+        --lg-sky-fg: #141414;
+        background-image: linear-gradient(180deg,
+            rgba(255, 255, 255, 0) 0%, rgba(0, 0, 0, .03) 55%, rgba(0, 0, 0, .09) 100%);
+        --lg-lens-tint: rgba(0, 0, 0, .04);
+        --lg-lens-rim: rgba(255, 255, 255, .9);
+        --lg-lens-rim-soft: rgba(0, 0, 0, .06);
+        --lg-rim-1: rgba(255, 255, 255, .95);
+        --lg-rim-2: rgba(0, 0, 0, .10);
+        --lg-rim-3: rgba(0, 0, 0, .06);
+        box-shadow:
+            inset 0 -1px 0 rgba(0, 0, 0, .16),
+            0 1px 2px rgba(0, 0, 0, .30),
+            0 8px 18px -8px rgba(0, 0, 0, .60);
+    }
+    .lg-button.lg-neutral.lg-sm.pig-unlock-lg:not(:disabled):hover,
+    .lg-button.lg-sky.lg-sm.pig-unlock-lg:not(:disabled):hover {
+        background-color: var(--lg-tint-hover);
+    }
+    .pig-unlock-lg .lg-label { display: inline-flex; align-items: center; gap: 8px; }
+    .pig-unlock-arrow { transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1); }
+    .pig-unlock-lg:hover .pig-unlock-arrow { transform: translateX(2px); }
+    @media (prefers-reduced-motion: reduce) {
+        .pig-unlock-lg:hover .pig-unlock-arrow { transform: none; }
+    }
 
     .pig-close-btn {
         display: flex; align-items: center; justify-content: center;
         width: 28px; height: 28px; border-radius: 50%; border: none;
-        background: var(--pig-close-bg);
+        background: none;
         color: var(--pig-sub);
-        cursor: pointer; transition: background 150ms ease, transform 150ms ease, color 150ms ease;
+        cursor: pointer; transition: transform var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out), color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
     }
-    .pig-close-btn:hover { background: var(--pig-close-hover); color: var(--pig-hero); }
+    .pig-close-btn:hover { color: var(--pig-hero); }
     .pig-close-btn:active { transform: scale(0.9); }
 
     .pig-text-btn {
         background: transparent; border: none; padding: 0; cursor: pointer;
         font-size: 12px; color: var(--pig-sub-low); text-align: left;
-        display: flex; align-items: center; gap: 4px; transition: color 200ms ease;
+        display: flex; align-items: center; gap: 4px; transition: color var(--duration-quick, 150ms) var(--ease-in-out, ease-in-out);
     }
     .pig-text-btn:hover { color: var(--pig-sub); }
 
     @media (prefers-reduced-motion: reduce) {
-        .pig-hero, .pig-sub, .pig-grid, .pig-foot { animation-duration: 200ms; animation-timing-function: ease; }
+        .pig-hero, .pig-sub, .pig-grid, .pig-foot { animation-duration: var(--duration-quick, 150ms); animation-timing-function: var(--ease-in-out, ease-in-out); }
         .pig-bento-shell { transition-duration: 0ms; }
         .pig-bento-shell:hover { transform: none; }
     }
@@ -1801,8 +1863,33 @@ function ProfileIntelligenceProGate({ onOpenNativelyAPI, onClose }: {
     useEffect(() => {
         (window as any).electronAPI?.funnelTrack?.('paywall_hit', { feature: 'profile_intelligence' })?.catch?.(() => {});
     }, []);
+    /* "Unlock Pro" swaps this paywall for the plans page (UnlockProPlans), in
+       this same panel: the $10 Pro Pack, API Pro and Pro Yearly side by side,
+       and a link to every plan on the website. It used to open the API Max checkout straight away, a $25/month
+       page behind a button that said Pro (6–9% of those checkouts were paid,
+       against 21–25% where plans are compared first; Oct 7–Nov 5, 2026). */
+    const [showPlans, setShowPlans] = useState(false);
+    const unlockPro = () => {
+        (window as any).electronAPI?.funnelTrack?.('upgrade_prompt', { surface: 'profile_intelligence', action: 'clicked' })?.catch?.(() => {});
+        setShowPlans(true);
+    };
+
+    if (showPlans) {
+        return (
+            <PlansSwap swapKey="plans" direction={1}>
+                <UnlockProPlans
+                    surface="profile_intelligence"
+                    theme={theme === 'light' ? 'light' : 'dark'}
+                    onBack={() => setShowPlans(false)}
+                    onClose={onClose}
+                    onHaveLicense={onOpenNativelyAPI}
+                />
+            </PlansSwap>
+        );
+    }
 
     return (
+        <PlansSwap swapKey="gate" direction={-1}>
         <div className="pi-pro-gate" data-theme={theme} style={{
             position: 'relative',
             display: 'flex', flexDirection: 'column', height: '100%',
@@ -1950,11 +2037,13 @@ function ProfileIntelligenceProGate({ onOpenNativelyAPI, onClose }: {
             </div>
 
             {/* ── Footer ──────────────────────────────────────────────────────── */}
+            {/* No background of its own (2026-12-03): the gate behind it is the same
+                --pig-bg, and the footer's fade-in puts it on a layer above the grid,
+                so a fill here cut a hovered card's shadow off in a hard line. */}
             <div className="pig-foot" style={{
                 padding: '24px 32px',
-                borderTop: '1px solid var(--pig-border)',
                 display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center',
-                flexShrink: 0, background: 'var(--pig-bg)',
+                flexShrink: 0,
             }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' }}>
                     {onOpenNativelyAPI && (
@@ -1970,15 +2059,18 @@ function ProfileIntelligenceProGate({ onOpenNativelyAPI, onClose }: {
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button className="pig-cta-group" onClick={() => openExternal(CHECKOUT_URLS.apiMax)}>
+                    <LiquidGlassButton
+                        variant={theme === 'dark' ? 'sky' : 'neutral'}
+                        className="lg-sm pig-unlock-lg"
+                        onClick={unlockPro}
+                    >
                         Unlock Pro
-                        <div className="pig-cta-icon-ring">
-                            <ArrowUpRight size={14} strokeWidth={2.5} />
-                        </div>
-                    </button>
+                        <ArrowRight className="pig-unlock-arrow" size={15} strokeWidth={2.25} aria-hidden="true" />
+                    </LiquidGlassButton>
                 </div>
             </div>
         </div>
+        </PlansSwap>
     );
 }
 
@@ -2378,7 +2470,7 @@ export function ProfileIntelligenceSettings({
                 if (data) setProfileData(data);
                 setProfileUploadStatus('ready');
             } else {
-                setProfileError(result?.error || 'Upload failed');
+                setProfileError(failureText(result, 'Upload failed'));
                 setProfileUploadStatus('failed');
             }
         } catch (e: any) {
@@ -2414,7 +2506,7 @@ export function ProfileIntelligenceSettings({
                 applyCompanyDossier(data);
                 setJdUploadStatus('ready');
             } else {
-                setJdError(result?.error || 'JD upload failed');
+                setJdError(failureText(result, 'JD upload failed'));
                 setJdUploadStatus('failed');
             }
         } catch (e: any) {
@@ -2879,16 +2971,17 @@ export function ProfileIntelligenceSettings({
                     "Your profile" title still reads (Cover Letter parity) and
                     the user gets a clear next step. */}
                 {!hasProfile && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-accent-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <FileText size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>No resume yet</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Add your resume in <strong style={{ color: 'var(--pi-primary)' }}>Identity</strong> and I'll summarize it here.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Add your resume in <strong>Identity</strong> and I'll summarize it here.
+                        </p>
+                        <LiquidGlassButton
+                            variant="lavender"
+                            className="lg-sm lg-wide pi-action-lg"
+                            onClick={() => goToSection('identity')}
+                        >
+                            Open Identity
+                        </LiquidGlassButton>
                     </div>
                 )}
 
@@ -3173,32 +3266,34 @@ export function ProfileIntelligenceSettings({
                 {/* No JD — surface this as its own card so the header still reads
                     (Cover Letter parity), but the user gets a clear next step. */}
                 {!hasJD && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Building2 size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>No job description yet</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Upload a job description in <strong style={{ color: 'var(--pi-primary)' }}>Identity</strong> so I can research the target company.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Upload a job description in <strong>Identity</strong> so I can research the target company.
+                        </p>
+                        <LiquidGlassButton
+                            variant="lavender"
+                            className="lg-sm lg-wide pi-action-lg"
+                            onClick={() => goToSection('identity')}
+                        >
+                            Open Identity
+                        </LiquidGlassButton>
                     </div>
                 )}
 
                 {/* JD present but no company name extracted — same pattern: header
                     stays, the missing-name card explains the gap. */}
                 {hasJD && !companyName && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Building2 size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>Company name not detected</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Your JD didn't name a company clearly. Re-upload a JD with the company in the first few lines, or ask for company research directly.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Your JD didn't name a company clearly. Re-upload a JD with the company in the first few lines, or ask for company research directly.
+                        </p>
+                        <LiquidGlassButton
+                            variant="lavender"
+                            className="lg-sm lg-wide pi-action-lg"
+                            onClick={() => goToSection('identity')}
+                        >
+                            Open Identity
+                        </LiquidGlassButton>
                     </div>
                 )}
 
@@ -3209,16 +3304,10 @@ export function ProfileIntelligenceSettings({
                     </div>
                 )}
                 {!companyDossier && !companyResearching && !aotResearching && companyName && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Building2 size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>Ready to research</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Hiring strategy, interview focus, salary signals and culture for <strong style={{ color: 'var(--pi-primary)' }}>{companyName}</strong>.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Research hiring strategy, interview focus, salary signals and culture for <strong>{companyName}</strong>.
+                        </p>
                         <LiquidGlassButton
                             variant="lavender"
                             className="lg-sm lg-wide pi-action-lg"
@@ -3583,7 +3672,7 @@ export function ProfileIntelligenceSettings({
             try {
                 const result = await window.electronAPI?.profileGenerateCoverLetter?.(regen);
                 if (result?.success && result.letter) setCoverLetter(result.letter);
-                else setCoverLetterError(result?.error || 'Generation failed');
+                else setCoverLetterError(failureText(result, 'Generation failed'));
             } catch { setCoverLetterError('Generation failed'); }
             finally { setCoverLetterGenerating(false); }
         };
@@ -3665,46 +3754,42 @@ export function ProfileIntelligenceSettings({
 
                 {/* Empty: no resume yet — always wins over any cached letter */}
                 {!hasResume && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Mail size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>No resume yet</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Upload your resume in <strong style={{ color: 'var(--pi-primary)' }}>Identity</strong> first — cover letters are tailored from it.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Upload your resume in <strong>Identity</strong> first,<br />cover letters are tailored from it.
+                        </p>
+                        <LiquidGlassButton
+                            variant="lavender"
+                            className="lg-sm lg-wide pi-action-lg"
+                            onClick={() => goToSection('identity')}
+                        >
+                            Open Identity
+                        </LiquidGlassButton>
                     </div>
                 )}
 
                 {/* Empty: resume present, no active JD yet */}
                 {hasResume && !hasJD && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Mail size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>No job description yet</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Upload a job description in <strong style={{ color: 'var(--pi-primary)' }}>Identity</strong> so the letter can be tailored to the role.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Upload a job description in <strong>Identity</strong> so the letter can be tailored to the role.
+                        </p>
+                        <LiquidGlassButton
+                            variant="lavender"
+                            className="lg-sm lg-wide pi-action-lg"
+                            onClick={() => goToSection('identity')}
+                        >
+                            Open Identity
+                        </LiquidGlassButton>
                     </div>
                 )}
 
                 {/* Empty: resume + JD present, no letter generated yet */}
                 {showGenerateCTA && (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '32px 24px', border: '1px dashed var(--pi-border)', borderRadius: 12, gap: 12 }}>
-                        <div style={{ width: 40, height: 40, borderRadius: 20, background: 'var(--pi-accent-subtle)', border: '1px solid var(--pi-badge-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <Mail size={18} style={{ color: 'var(--pi-accent-icon)' }} />
-                        </div>
-                        <div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--pi-primary)', marginBottom: 4 }}>Ready to write</div>
-                            <div style={{ fontSize: 12, color: 'var(--pi-secondary)', lineHeight: 1.6, maxWidth: 260 }}>
-                                Generate a personalised cover letter from your resume and this job description.
-                            </div>
-                        </div>
+                    <div className="pi-file-empty pi-empty-card">
+                        <p className="pi-empty-text">
+                            Generate a personalised cover letter from your resume and this job description.
+                        </p>
                         <LiquidGlassButton
                             variant="lavender"
                             className="lg-sm lg-wide pi-action-lg"
@@ -3731,7 +3816,7 @@ export function ProfileIntelligenceSettings({
                                     <span style={{ fontSize: 11, color: 'var(--pi-tertiary)' }}>· for {profileData?.activeJD?.title ? `${profileData.activeJD.title}${profileData.activeJD.company ? ` @ ${profileData.activeJD.company}` : ''}` : 'this role'}</span>
                                 </div>
                                 <button
-                                    onClick={() => navigator.clipboard?.writeText(coverLetter.full_text || '')}
+                                    onClick={() => { copyText(coverLetter.full_text || '').catch(() => {}); }}
                                     className="pi-press-soft"
                                     style={{ fontSize: 11, color: 'var(--pi-tertiary)', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4, padding: '2px 6px', borderRadius: 6 }}
                                     onMouseEnter={e => (e.currentTarget.style.color = 'var(--pi-primary)')}
@@ -3780,17 +3865,29 @@ export function ProfileIntelligenceSettings({
     // whether the user has access and how to jump to the sections that supply
     // its sources. That keeps this already-large component from growing another
     // dozen useState hooks.
+    // The section header is the same title + one line as Company Intel and Cue
+    // Cards; the panel's own result title (the job) sits under it.
     const renderRoleInsight = () => (
-        <RoleInsightPanel
-            hasAccess={hasProfileAccess}
-            onNeedUpgrade={() => openPlans()}
-            onGoToProfile={() => goToSection('identity')}
-        />
+        <>
+            <div style={{ marginBottom: 20 }}>
+                <h3 className="pi-section-label" style={{ margin: 0 }}>Role Insight</h3>
+                <p style={{ fontSize: 12, color: 'var(--pi-secondary)', margin: '4px 0 0', lineHeight: 1.5 }}>
+                    How well your résumé matches the role, where the gaps are and what to be ready for.
+                </p>
+            </div>
+            <RoleInsightPanel
+                hasAccess={hasProfileAccess}
+                onNeedUpgrade={() => openPlans()}
+                onGoToProfile={() => goToSection('identity')}
+            />
+        </>
     );
 
     const SECTION_RENDERERS: Record<string, () => React.ReactNode> = {
         identity: renderIdentity,
         insights: renderInsights,
+        answers: () => <OwnAnswersSection hasResume={profileStatus.hasProfile} hasAccess={hasProfileAccess} />,
+        repos: () => <RepoBriefsSection hasResume={profileStatus.hasProfile} onGoToIdentity={() => goToSection('identity')} />,
         roleinsight: renderRoleInsight,
         tavily: renderTavily,
         company: renderCompany,

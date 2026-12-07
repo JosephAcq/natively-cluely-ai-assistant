@@ -261,6 +261,15 @@ jobs:
         if: runner.os == 'Windows'
         run: node scripts/verify-packaged-local-assets.mjs --app release/win-unpacked --platform win32
 
+      # native-module/index.js and index.d.ts list both platforms' exports and
+      # are kept by hand (NativeBindingsCoverBothPlatforms). build-native.js
+      # passes --no-js and sends napi's type file into target/, so the real
+      # Windows build above must leave them exactly as committed. It used to
+      # rewrite them from the Windows-only Rust, and this step put them back.
+      - name: Check the native build left the committed index files alone (Windows)
+        if: runner.os == 'Windows'
+        run: git diff --exit-code -- native-module/index.js native-module/index.d.ts
+
       # Windows runs these ADVISORY (2026-08-10). Previously both steps were
       # skipped outright on Windows, which meant the windows-latest leg reported
       # green while running ZERO tests — its signal covered install and build
@@ -392,6 +401,80 @@ jobs:
       - name: Run build-script unit tests
         if: ${{ !cancelled() && steps.smoke_scope.outputs.mode != 'invalid' }}
         run: npm run test:scripts
+
+      # The Rust unit tests in native-module (capture-thread restart #729,
+      # resampler, silence suppression, channel state, ...) previously ran only
+      # when someone typed `cargo test` on a Mac. The capture-thread contract is
+      # shared by the macOS (SCK / CoreAudio tap) and Windows (WASAPI)
+      # pipelines, so both legs run them. The second pass compiles the dev-only
+      # fault-injection branch, which nothing else builds.
+      #
+      # Windows is ADVISORY until this step has gone green there once: the
+      # test binary's napi linking has only been exercised on macOS. Flip
+      # continue-on-error off after the first passing Windows run.
+      #
+      # Last, with `!cancelled()` like the suites above: it is independent of
+      # them, and placed earlier a red run here skipped `npm test` on macOS.
+      - name: Native module unit tests
+        if: ${{ !cancelled() && steps.smoke_scope.outputs.mode != 'invalid' }}
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        working-directory: native-module
+        # bash (-e) on both legs: pwsh only fails the step on the LAST
+        # command's exit code, so a failing first pass would go unnoticed.
+        shell: bash
+        run: |
+          cargo test --lib
+          cargo test --lib --features fault-injection
+
+  extension-tests:
+    # The companion browser extension (natively-browser/) has its own package,
+    # typecheck and node --test suite, and no job ran any of it, so its tests
+    # ran only when someone ran them by hand. It needs neither the root install
+    # nor the private premium submodule, so fork PRs run it in full. Both OSes,
+    # like the job above: on Windows npm runs `npm test` through cmd.exe, which
+    # hands the test glob to Node unexpanded.
+    name: Extension tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+
+    defaults:
+      run:
+        working-directory: natively-browser
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: natively-browser/package-lock.json
+
+      - name: Install extension dependencies
+        run: npm ci
+
+      - name: Typecheck extension
+        run: npm run typecheck
+
+      # Builds dist-test/ first. The type-parity suite also reads the desktop's
+      # copies of the Smart Browser Context types from the full checkout.
+      - name: Run extension unit tests
+        run: npm test
+
+      # The unpacked build only: build:store shells out to `zip`, which
+      # Windows runners do not have.
+      - name: Build extension
+        run: npm run build
 
   api-smoke:
     # Runs weekly (Monday 09:00 UTC, see the schedule trigger above) and on

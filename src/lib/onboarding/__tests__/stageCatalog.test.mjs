@@ -165,11 +165,13 @@ test('browser_extension: blocked by permissions prerequisite', () => {
   assert.equal(show('browser_extension', ctx), false);
 });
 
-test('browser_extension: fires after permissions + 5s homepage + connected=false', () => {
+test('browser_extension: waits for permissions + 6s homepage + connected=false', () => {
   const ctx = makeCtx({
     completed: { permissions: 1 },
-    homepageMountedFor: 6_000,
+    homepageMountedFor: 5_000,
   });
+  assert.equal(show('browser_extension', ctx), false);
+  ctx.homepageMountedFor = 6_000;
   assert.equal(show('browser_extension', ctx), true);
 });
 
@@ -229,33 +231,13 @@ test('modes_manager: skipped when activeModeSet', () => {
   assert.equal(show('modes_manager', ctx), false);
 });
 
-// ─── Trial promo ──────────────────────────────────────────────────
+// ─── Trial ────────────────────────────────────────────────────────
+// Not a card any more: it starts by itself with a meeting
+// (src/lib/trial/autoTrial.mjs). The catalog must not bring the card back.
 
-test('trial_promo: skipped when hasNativelyKey', () => {
-  const ctx = makeCtx({
-    userState: { ...DEFAULT_USER_STATE, hasNativelyKey: true },
-    completed: { permissions: 1, browser_extension: 2, profile_intelligence: 3, modes_manager: 4 },
-    homepageMountedFor: 7_000,
-  });
-  assert.equal(show('trial_promo', ctx), false);
-});
-
-test('trial_promo: skipped when hasTrialToken', () => {
-  const ctx = makeCtx({
-    userState: { ...DEFAULT_USER_STATE, hasTrialToken: true },
-    completed: { permissions: 1, browser_extension: 2, profile_intelligence: 3, modes_manager: 4 },
-    homepageMountedFor: 7_000,
-  });
-  assert.equal(show('trial_promo', ctx), false);
-});
-
-test('trial_promo: skipped when isPremium', () => {
-  const ctx = makeCtx({
-    userState: { ...DEFAULT_USER_STATE, isPremium: true },
-    completed: { permissions: 1, browser_extension: 2, profile_intelligence: 3, modes_manager: 4 },
-    homepageMountedFor: 7_000,
-  });
-  assert.equal(show('trial_promo', ctx), false);
+test('trial_promo is not a stage', () => {
+  assert.equal(STAGES.find((s) => s.id === 'trial_promo'), undefined);
+  assert.equal(STAGES_TS.find((s) => s.id === 'trial_promo'), undefined);
 });
 
 // ─── Support ──────────────────────────────────────────────────────
@@ -306,6 +288,8 @@ test('review_prompt: enough sessions alone qualifies, even with little usage', (
     startupCount: REVIEW_PROMPT_MIN_SESSIONS,
     totalUsageMs: 60 * 1000, // one minute — nowhere near the usage gate
     homepageMountedFor: 11_000,
+    meetingEndedThisLaunch: true,
+    userState: { ...DEFAULT_USER_STATE, savedMeetingCount: 5 },
   });
   assert.equal(show('review_prompt', ctx), true);
 });
@@ -316,6 +300,8 @@ test('review_prompt: enough usage alone qualifies, even on first session', () =>
     startupCount: 1,
     totalUsageMs: REVIEW_PROMPT_MIN_USAGE_MS,
     homepageMountedFor: 11_000,
+    meetingEndedThisLaunch: true,
+    userState: { ...DEFAULT_USER_STATE, savedMeetingCount: 5 },
   });
   assert.equal(show('review_prompt', ctx), true);
 });
@@ -326,8 +312,22 @@ test('review_prompt: withheld until at least one engagement gate is met', () => 
     startupCount: REVIEW_PROMPT_MIN_SESSIONS - 1,
     totalUsageMs: REVIEW_PROMPT_MIN_USAGE_MS - 1,
     homepageMountedFor: 11_000,
+    meetingEndedThisLaunch: true,
+    userState: { ...DEFAULT_USER_STATE, savedMeetingCount: 5 },
   });
   assert.equal(show('review_prompt', ctx), false);
+});
+
+test('review_prompt: never at launch, only after a meeting ends', () => {
+  const ctx = makeCtx({
+    completed: { ads: 1 },
+    startupCount: 99,
+    totalUsageMs: 99 * 60 * 1000,
+    homepageMountedFor: 11_000,
+    userState: { ...DEFAULT_USER_STATE, savedMeetingCount: 50 },
+  });
+  assert.equal(show('review_prompt', ctx), false);
+  assert.equal(show('review_prompt', { ...ctx, meetingEndedThisLaunch: true }), true);
 });
 
 test('review_prompt: engagement does not bypass the other triggers', () => {

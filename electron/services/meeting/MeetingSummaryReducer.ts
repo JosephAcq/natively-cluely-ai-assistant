@@ -57,18 +57,26 @@ export class MeetingSummaryReducer {
   reduce(params: ReduceParams): MeetingSummaryV3 {
     const atoms = [...params.atoms].sort((a, b) => a.chunkIndex - b.chunkIndex);
     const decisions = assignIds(mergeSimilar(flatMap(atoms, atom => atom.decisions), 'decision')) as DecisionItem[];
-    const actionItems = assignIds(mergeSimilar(flatMap(atoms, atom => [...atom.actionItems, ...(atom.deadlines || [])]), 'action')) as ActionItem[];
+    const actionItems = assignIds(mergeSimilar(foldDeadlines(flatMap(atoms, atom => atom.actionItems), flatMap(atoms, atom => atom.deadlines || [])), 'action')) as ActionItem[];
     const openQuestions = assignIds(mergeSimilar(flatMap(atoms, atom => atom.openQuestions), 'question')) as QuestionItem[];
     const risks = assignIds(mergeSimilar(flatMap(atoms, atom => atom.risks), 'risk')) as RiskItem[];
     const topics = dedupeStrings(flatMap(atoms, atom => atom.topics)).slice(0, 20);
     const people = mergePeople(flatMap(atoms, atom => atom.people)).slice(0, 20);
     const sectionWarnings: string[] = [];
+    const templated = (params.modeNoteSections || []).length > 0;
     const sections = buildSections(params.modeNoteSections || [], atoms, sectionWarnings);
     const timeline = buildTimeline(atoms, decisions, actionItems, risks);
     // "Summary" (rendered at the top of the notes) = outcome-first, grounded, no filler.
     const tldr = buildSummary(decisions, actionItems, risks, atoms, sections, params.modeTemplateType);
     const whatChanged = buildWhatChanged(atoms, decisions).slice(0, 6);
     const overview = buildOverview(tldr, atoms, decisions, sections, params.modeTemplateType, params.normalizedTranscript.totalTokensEstimate);
+    // No template: the topics the model named, then the action items (owner, date) as
+    // the notes' last section, where Granola's default notes put Next Steps. Added after
+    // the Summary and overview are built, which keep action items out (NotesQuality 2026-08-24).
+    if (!templated) {
+      const actionsSection = buildActionItemsSection(actionItems, sections.length);
+      if (actionsSection) sections.push(actionsSection);
+    }
     const actionConfidence = deriveActionConfidence(actionItems);
     const transcriptCoverage = Math.max(0, Math.min(1, typeof params.transcriptCoverage === 'number' ? params.transcriptCoverage : (params.normalizedTranscript.totalChars > 0 ? 1 : 0)));
     // Order matters: sourceQuality.warnings is capped downstream (sanitizeStringArray keeps
@@ -120,6 +128,53 @@ export class MeetingSummaryReducer {
   }
 }
 
+/**
+ * The chunk model also lists deadlines apart from the tasks they belong to
+ * ("Revised order form to be sent by Thursday" next to "Send a revised order
+ * form …"), and once those were added to the action items as they were, the
+ * notes showed every such task twice, the copy with no owner. Some are not tasks
+ * at all ("Contract start date of October 15th"). So a deadline that restates a
+ * task only gives that task its date when it has none; one with no owner and no
+ * quote is a date, not a task, and is left out; any other stays a task.
+ */
+export function foldDeadlines(actionItems: ActionItem[], deadlines: ActionItem[]): ActionItem[] {
+  const out = actionItems.map(item => ({ ...item }));
+  const words = (text: string) => new Set(normalize(text || '').split(' ').filter(w => w.length > 2));
+  const sameOwner = (a?: string, b?: string) => !a || !b || normalize(a) === normalize(b);
+  // A deadline restates a task when, once that task's own words and the words of
+  // a date ("Thursday", "sent", "due") are taken away, nothing of it is left:
+  // "Revised order form to be sent by Thursday" restates "Send a revised order
+  // form …", but "Review security proposal" never restates "Review pricing
+  // proposal" ("security" is left over), however many words they share.
+  const restates = (task: ActionItem, d: ActionItem) => {
+    if (!sameOwner(task.owner, d.owner)) return false;
+    if (similar(task.text, d.text)) return true;
+    const taskWords = words(task.text);
+    const dateWords = words(d.deadline || '');
+    const left = [...words(d.text)].filter(w => !taskWords.has(w) && !dateWords.has(w) && !DEADLINE_FILLER.has(w));
+    return left.length === 0 && [...words(d.text)].some(w => taskWords.has(w));
+  };
+  for (const d of deadlines) {
+    if (!d || !d.text) continue;
+    const task = out.find(item => restates(item, d));
+    if (task) {
+      if (!task.deadline && d.deadline) task.deadline = d.deadline;
+      continue;
+    }
+    const quoted = Array.isArray(d.evidence) && d.evidence.length > 0;
+    if (d.owner || quoted) out.push(d);
+  }
+  return out;
+}
+
+/** Words a deadline adds to its task without naming a different task. */
+const DEADLINE_FILLER = new Set([
+  'due', 'date', 'deadline', 'sent', 'send', 'sending', 'delivered', 'deliver', 'shared', 'share', 'done', 'finished', 'complete', 'completed',
+  'end', 'day', 'days', 'week', 'weeks', 'month', 'months', 'next', 'this', 'today', 'tomorrow', 'tonight', 'eod', 'eow', 'before', 'after', 'until',
+  'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+  'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december',
+]);
+
 function flatMap<T>(atoms: ChunkMeetingAtoms[], mapper: (atom: ChunkMeetingAtoms) => T[]): T[] {
   return atoms.flatMap(mapper).filter(Boolean);
 }
@@ -149,6 +204,22 @@ function buildSections(modeSections: MeetingModeSectionInput[], atoms: ChunkMeet
 
   for (const section of modeSections) ensure(section.title);
 
+  // No template: the headings are the model's own (ChunkSummaryGenerator.autoHeadingsTask).
+  // Chunks that name the same topic land in one section; generic headings are left out, and
+  // an "Action items" / "Next steps" heading too, since the action items get their own
+  // section (buildActionItemsSection).
+  if (modeSections.length === 0) {
+    for (const atom of atoms) {
+      for (const title of Object.keys(atom.modeSpecificFindings || {})) {
+        const clean = title.replace(/\s+/g, ' ').trim();
+        if (!clean || GENERIC_AUTO_HEADING.test(clean) || isNextStepsSectionTitle(clean)) continue;
+        if ([...sectionMap.values()].some(s => normalize(s.title) === normalize(clean))) continue;
+        if (sectionMap.size >= AUTO_SECTION_CAP) { warnings.push(`More than ${AUTO_SECTION_CAP} topic headings; "${clean}" was left out.`); continue; }
+        ensure(clean);
+      }
+    }
+  }
+
   // Only route findings into PRE-DECLARED mode sections — the validator already drops
   // invented keys, but this is a second guard so the output never contains a section the
   // user's template didn't define.
@@ -164,6 +235,7 @@ function buildSections(modeSections: MeetingModeSectionInput[], atoms: ChunkMeet
         if (!text) continue;
         const evidence = (finding && typeof finding === 'object') ? finding.evidence : undefined;
         const confidence = (finding && typeof finding === 'object' && finding.confidence) ? finding.confidence : 'medium';
+        const fromUserNotes = !!(finding && typeof finding === 'object' && finding.fromUserNotes === true);
         // Keep the RICHER text, mirroring mergeSimilar: the old code dropped whichever
         // finding arrived second, and chunk 0 always arrives first — so a terse early
         // bullet permanently shadowed a more specific later one in this exact path.
@@ -173,9 +245,11 @@ function buildSections(modeSections: MeetingModeSectionInput[], atoms: ChunkMeet
             existing.text = text;
           }
           if (evidence?.length) existing.evidence = [...(existing.evidence || []), ...evidence].slice(0, 3);
+          // One chunk tying the point to the user's notes is enough to mark it.
+          if (fromUserNotes) existing.fromUserNotes = true;
           continue;
         }
-        section.bullets.push({ id: `bullet_${crypto.randomUUID()}`, text, ...(evidence?.length ? { evidence } : {}), confidence });
+        section.bullets.push({ id: `bullet_${crypto.randomUUID()}`, text, ...(evidence?.length ? { evidence } : {}), confidence, ...(fromUserNotes ? { fromUserNotes: true } : {}) });
       }
     }
   }
@@ -193,6 +267,31 @@ function buildSections(modeSections: MeetingModeSectionInput[], atoms: ChunkMeet
     // notes, the follow-up draft inputs, or any recipe built from `sections`.
     .filter(section => INCLUDE_NEXT_STEPS || !isNextStepsSectionTitle(section.title))
     .sort((a, b) => a.order - b.order);
+}
+
+/** Most headings notes without a template keep (the prompt asks for at most 8). */
+const AUTO_SECTION_CAP = 10;
+/** Headings that name no topic. */
+const GENERIC_AUTO_HEADING = /^(?:topic heading|section title|summary|tl;?\s*dr|notes?|key points?|discussion|overview|general|other|misc(?:ellaneous)?|decisions?|action items?|actions?|to-?dos?)$/i;
+/** The id of the action items section notes without a template end with; exports skip it (they list action items themselves). */
+export const AUTO_ACTION_ITEMS_SECTION_ID = 'auto_action_items';
+
+/** "May: Fix the crash (by November 9)", as notesDocument.actionItemLine writes it. */
+function actionItemLineText(a: ActionItem): string {
+  return `${a.owner ? `${a.owner}: ` : ''}${a.text}${a.deadline ? ` (by ${a.deadline})` : ''}`;
+}
+
+function buildActionItemsSection(actionItems: ActionItem[], order: number): MeetingNoteSection | null {
+  const bullets: NoteBullet[] = actionItems
+    .filter(a => a.text?.trim())
+    .map(a => ({
+      id: `bullet_${a.id || crypto.randomUUID()}`,
+      text: actionItemLineText(a),
+      ...(a.evidence?.length ? { evidence: a.evidence } : {}),
+      confidence: a.confidence,
+      ...(a.fromUserNotes ? { fromUserNotes: true } : {}),
+    }));
+  return bullets.length ? { id: AUTO_ACTION_ITEMS_SECTION_ID, title: 'Action items', bullets, order } : null;
 }
 
 function buildTimeline(atoms: ChunkMeetingAtoms[], decisions: DecisionItem[], actionItems: ActionItem[], risks: RiskItem[]): TimelineItem[] {
@@ -357,7 +456,20 @@ function buildOverview(summary: string[], atoms: ChunkMeetingAtoms[], decisions:
   const text = parts.join(' ').replace(/\s+/g, ' ').trim();
   const words = text.split(/\s+/);
   const maxWords = getOverviewBand(totalTokensEstimate ?? 0).maxWords;
-  return words.length > maxWords ? words.slice(0, maxWords).join(' ') : text;
+  return words.length > maxWords ? capAtSentence(words.slice(0, maxWords).join(' ')) : text;
+}
+
+/**
+ * Text cut to a word cap, ended on its last whole sentence (2026-10-31): the plain
+ * slice left the overview stopping mid-clause ("the Android 15 crash, 1.8% against"),
+ * which the Natively vs Granola graders marked as cut off. With no sentence end in
+ * the second half of the text, the cut stands with an ellipsis.
+ */
+export function capAtSentence(cut: string): string {
+  const ends = [...cut.matchAll(/[.!?](?=\s|$)/g)].map(m => m.index! + 1);
+  const last = ends.at(-1);
+  if (last !== undefined && last >= cut.length / 2) return cut.slice(0, last).trim();
+  return `${cut.replace(/[\s,;:–—-]+$/, '')}…`;
 }
 
 // Deterministic follow-up body (fallback used when the LLM follow-up generator is
@@ -461,6 +573,12 @@ function mergeSimilar<T extends { text: string; evidence?: any[] }>(items: T[], 
       existing.text = item.text;
     }
     existing.evidence = [...(existing.evidence || []), ...(item.evidence || [])].slice(0, 3);
+    // One chunk recognising an item from last time is enough to mark it.
+    if ((item as any).carriedOver === true) (existing as any).carriedOver = true;
+    if ((item as any).fromUserNotes === true) (existing as any).fromUserNotes = true;
+    if (kind === 'action') {
+      if (!(existing as any).party && (item as any).party) (existing as any).party = (item as any).party;
+    }
     if (kind === 'action') {
       const e = existing as any;
       const i = item as any;

@@ -17,7 +17,8 @@
 // mic; action placeholders replaced in place by the labelled answer; typed
 // question → echo reconciled → streamed answer; reconnect mid-stream without
 // doubled text; the transcript island's tap / flick / drag / tap-outside; the
-// split column; screen-capture confirmation; expired links (4401 close and a
+// split column; the Speak chip following the desktop recording (Stop, then
+// Speak and a placeholder); screen-capture confirmation; expired links (4401 close and a
 // refused reconnect); text contrast; and no page errors.
 //
 // Not covered (needs a physical device): the real on-screen keyboard and
@@ -111,7 +112,9 @@ let failNextImage = false;
 // Timeout scenarios: a desktop that drops one chat, or ignores actions.
 // trayUploads: a thumbnail for the photos the phone sends, which the real
 // desktop lists in the overlay's tray (null: it never shows them there).
-const desktop = { dropChatOnce: new Set(), ignoreActions: false, ignoreDetach: false, trayUploads: null };
+// voice: the Answer action toggles a recording, as the overlay's Answer / Stop
+// does (off elsewhere: the other scenarios tap Answer and expect nothing).
+const desktop = { dropChatOnce: new Set(), ignoreActions: false, ignoreDetach: false, ignoreVisibility: false, overrideVisibility: null, trayUploads: null, voice: null };
 // The overlay's tray as this fake desktop holds it; every change is reported
 // whole, as the overlay does.
 const desktopTray = [];
@@ -129,8 +132,34 @@ svc.setPhoneImageHandler(async (image) => {
   }
   return saved;
 });
+const visibilityCommands = [];
 svc.onPhoneCommand(async (cmd) => {
+  if (cmd.type === 'visibility') {
+    // Stands in for main's setVisibilityFromPhone: the window settles, then
+    // the relay reports it (#667).
+    visibilityCommands.push(cmd.visible);
+    if (desktop.ignoreVisibility) return;
+    await sleep(350);
+    // desktop.overrideVisibility: Cmd/Ctrl+B on the computer won the race;
+    // the request is still answered, with the state as it is.
+    const state = desktop.overrideVisibility ?? cmd.visible;
+    svc.setDesktopVisible(state, false, cmd.id ? [cmd.id] : undefined);
+    return;
+  }
   if (cmd.type === 'chat' && desktop.dropChatOnce.delete(cmd.message)) return;
+  if (cmd.type === 'action' && cmd.action === 'answer' && desktop.voice) {
+    const recording = !svc.recording;
+    svc.setRecording(recording);
+    if (recording) return;
+    // Stopped: the STT tail lands, then the question and its streamed answer.
+    await sleep(700);
+    const id = String(++streamSeq);
+    svc.publishUserMessage(id, desktop.voice.question, { awaitingAnswer: true });
+    await sleep(400);
+    for (const word of desktop.voice.answer.split(/(?<= )/)) { svc.publishToken(id, word); await sleep(20); }
+    svc.publishDone(id, desktop.voice.answer);
+    return;
+  }
   if (cmd.type === 'action') {
     const label = LABELS[cmd.action];
     if (!label || desktop.ignoreActions) return;
@@ -176,7 +205,33 @@ const DEVICES = [
   { name: 'galaxy-landscape', engine: chromium, desc: devices['Galaxy S9+ landscape'] },
 ];
 // channel 'chromium' = the full build, so the separate headless shell isn't needed.
-const launch = (engine) => engine.launch(engine === chromium ? { channel: 'chromium' } : {});
+//
+// Every scenario launches and closes its own browser. On Windows the run hung
+// for good twice (2026-12-03), each time between two scenarios, with WebKit
+// processes left behind: a launch or close that never settled. Each is bounded
+// and says so; Playwright still kills its browsers when the process exits.
+const BOUND_MS = 15000;
+function bounded(what, p) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => { console.log(`[harness] ${what} did not settle in ${BOUND_MS / 1000} s; moving on`); resolve(null); }, BOUND_MS);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+async function launch(engine) {
+  const opts = engine === chromium ? { channel: 'chromium' } : {};
+  const browser = (await bounded(`${engine.name()} launch`, engine.launch(opts))) ?? await engine.launch(opts);
+  const close = browser.close.bind(browser);
+  browser.close = () => bounded(`${engine.name()} close`, close());
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...a) => {
+    const ctx = await newContext(...a);
+    const closeCtx = ctx.close.bind(ctx);
+    ctx.close = () => bounded(`${engine.name()} context close`, closeCtx());
+    return ctx;
+  };
+  return browser;
+}
 
 const failures = [];
 function check(dev, name, ok, detail) {
@@ -202,6 +257,14 @@ async function openPage(browser, dev, scheme) {
   return { ctx, page, errors };
 }
 
+// The transcript drawer's close animation, waited out instead of a fixed 900 ms
+// (2026-12-03: under load the read landed 2-3 px before the end, failing a
+// different device each run). A drawer that never closes still fails the check.
+const txSettlesAt = (page, h) => page.waitForFunction(
+  (target) => Math.abs(document.getElementById('tx').getBoundingClientRect().height - target) < 2,
+  h, { timeout: 3000 },
+).catch(() => {});
+
 const geo = (page) => page.evaluate(() => {
   const r = (sel) => { const n = document.querySelector(sel); if (!n) return null; const b = n.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height, width: b.width }; };
   const feed = document.getElementById('feed');
@@ -221,7 +284,7 @@ const geo = (page) => page.evaluate(() => {
 async function scenario(dev, scheme) {
   // One service serves every run: start each from an empty desktop.
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   svc.publishMeetingState(true);
   svc.publishMeetingState(false);
   const browser = await launch(dev.engine);
@@ -266,7 +329,7 @@ async function scenario(dev, scheme) {
     await page.click('.chip[data-action="whatToAnswer"]');
     await page.waitForSelector('.answer.is-pending', { timeout: 1000 });
     const pending = await page.$eval('.answer.is-pending', (n) => ({ ask: n.querySelector('.ask-label')?.textContent, thinking: n.querySelector('.thinking')?.textContent, skel: !!document.querySelector('.skel') }));
-    check(tag, 'placeholder asks as the overlay does, then says Thinking... (no skeleton)', pending.ask === 'What should I say?' && pending.thinking === 'Thinking...' && !pending.skel, JSON.stringify(pending));
+    check(tag, 'placeholder asks as the overlay does, then says Thinking... (no skeleton)', pending.ask === 'What should I say?' && pending.thinking === 'Thinking' && !pending.skel, JSON.stringify(pending));
     await shot('03-pending');
     await page.waitForSelector('.answer.is-pending', { state: 'detached', timeout: 4000 });
     await sleep(500);
@@ -311,7 +374,7 @@ async function scenario(dev, scheme) {
       const next = rows[i + 1];
       return { found: i >= 0, thinking: next ? next.querySelector('.thinking')?.textContent : null };
     });
-    check(tag, 'a desktop question shows before any answer, with Thinking under it', asked.found && asked.thinking === 'Thinking...', JSON.stringify(asked));
+    check(tag, 'a desktop question shows before any answer, with Thinking under it', asked.found && asked.thinking === 'Thinking', JSON.stringify(asked));
     await shot('04b-desktop-question');
     for (const w of 'Canary first, then ten percent. '.split(/(?<= )/)) { svc.publishToken(deskId, w); await sleep(30); }
     svc.publishDone(deskId, 'Canary first, then ten percent.');
@@ -375,7 +438,7 @@ async function scenario(dev, scheme) {
       await page.mouse.down();
       for (let s = 1; s <= 6; s++) { await page.mouse.move(box.x, box.y - s * 30); await sleep(8); }
       await page.mouse.up();
-      await sleep(900);
+      await txSettlesAt(page, h0);
       const h2 = (await geo(page)).tx.height;
       check(tag, 'flick up closes it', Math.abs(h2 - h0) < 2, `${h2} vs ${h0}`);
       // Drag it open slowly past half-way.
@@ -389,7 +452,7 @@ async function scenario(dev, scheme) {
       check(tag, 'drag down opens it', h3 > h0 + 100, `${h3}`);
       const gOpen = await geo(page);
       await page.mouse.click(gOpen.vw / 2, gOpen.tx.bottom + 24);
-      await sleep(900);
+      await txSettlesAt(page, h0);
       const h4 = (await geo(page)).tx.height;
       check(tag, 'tap outside closes it', Math.abs(h4 - h0) < 2, `${h4}`);
     } else {
@@ -519,10 +582,231 @@ async function tokenScenarios() {
 // The two slow paths, once, on one device (~70 s): a question the desktop never
 // echoes turns "Not delivered" with a Retry that works, and an action nobody
 // answers says so and clears itself.
+// The Speak chip mirrors the desktop recording it starts: Stop (with its dot)
+// while recording, from a tap here or on the desktop and for a phone that
+// connects mid-recording; once stopped, Speak again and a Thinking placeholder
+// that the heard question goes above and the answer replaces in place.
+async function recordingScenario(dev) {
+  const tag = `${dev.name}/recording`;
+  svc.history = [];
+  svc.liveStreams.clear();
+  svc.setRecording(false);
+  desktop.voice = { question: 'How would you shard the ledger?', answer: 'By account id, so **one account never spans two shards**.' };
+  const browser = await launch(dev.engine);
+  const { ctx, page, errors } = await openPage(browser, dev, 'dark');
+  const chip = () => page.$eval('.chip[data-action="answer"]', (n) => ({ text: n.textContent, rec: n.classList.contains('is-recording'), dot: getComputedStyle(n, '::before').backgroundColor, label: n.getAttribute('aria-label') }));
+  try {
+    check(tag, 'idle: the chip reads Speak', (await chip()).text === 'Speak');
+    await page.click('.chip[data-action="answer"]');
+    await page.waitForFunction(() => document.querySelector('.chip[data-action="answer"]').textContent === 'Stop', null, { timeout: 2000 });
+    const rec = await chip();
+    check(tag, 'recording: the chip reads Stop, with a red dot', rec.text === 'Stop' && rec.rec && rec.dot !== 'rgba(0, 0, 0, 0)' && /Stop recording/.test(rec.label), JSON.stringify(rec));
+    check(tag, 'the first tap adds no placeholder', (await page.$$('.answer.is-pending')).length === 0);
+
+    // A phone that connects mid-recording reads Stop too, with no placeholder.
+    const second = await openPage(browser, dev, 'dark');
+    await second.page.waitForFunction(() => document.querySelector('.chip[data-action="answer"]').textContent === 'Stop', null, { timeout: 2000 });
+    check(tag, 'a phone that connects mid-recording reads Stop', true);
+
+    await page.click('.chip[data-action="answer"]');
+    await page.waitForFunction(() => document.querySelector('.chip[data-action="answer"]').textContent === 'Speak', null, { timeout: 2000 });
+    check(tag, 'stopped: the chip reads Speak again, no dot', !(await chip()).rec);
+    await page.waitForSelector('.answer.is-pending .thinking', { timeout: 1000 });
+    check(tag, 'stopped: Thinking until the answer arrives', true);
+    await page.waitForSelector('.row-user', { timeout: 3000 });
+    const order = await page.$$eval('#feedInner > :not(#empty)', (ns) => ns.map((n) => n.classList.contains('row-user') ? 'question' : n.classList.contains('is-pending') ? 'pending' : 'other'));
+    check(tag, 'the heard question lands above the placeholder', order.join(',') === 'question,pending', order.join(','));
+    await page.waitForSelector('.answer.is-pending', { state: 'detached', timeout: 4000 });
+    await page.waitForSelector('.answer.is-streaming', { state: 'detached', timeout: 6000 });
+    const answers = await page.$$eval('.answer', (ns) => ns.map((n) => n.textContent));
+    check(tag, 'the answer took the placeholder slot (one answer)', answers.length === 1 && /never spans two shards/.test(answers[0]), JSON.stringify(answers));
+    check(tag, 'the other phone follows the stop', await second.page.$eval('.chip[data-action="answer"]', (n) => n.textContent === 'Speak'));
+
+    // Stopped on the desktop instead: the chip follows the same way.
+    svc.setRecording(true);
+    await page.waitForFunction(() => document.querySelector('.chip[data-action="answer"]').textContent === 'Stop', null, { timeout: 2000 });
+    svc.publishMeetingState(true);
+    await page.waitForFunction(() => document.querySelector('.chip[data-action="answer"]').textContent === 'Speak', null, { timeout: 2000 });
+    check(tag, 'a new meeting drops the recording without a placeholder', (await page.$$('.answer.is-pending')).length === 0);
+    await second.ctx.close();
+    check(tag, 'no page errors', errors.length === 0, errors.join(' | '));
+  } finally {
+    desktop.voice = null;
+    svc.setRecording(false);
+    svc.publishMeetingState(false);
+    await ctx.close();
+    await browser.close();
+  }
+}
+
+// Show / Hide Natively on the computer (#667). Every device shape: the bar
+// keeps the wordmark, connection pill, button and menu apart with the button
+// shown. The first device also taps it through: label, wait, double tap, a
+// second phone, a desktop that never answers.
+async function visibilityScenario(dev, full) {
+  const tag = `${dev.name}/visibility`;
+  svc.setDesktopVisible(true);
+  desktop.ignoreVisibility = false;
+  visibilityCommands.length = 0;
+  const browser = await launch(dev.engine);
+  const { ctx, page, errors } = await openPage(browser, dev, 'dark');
+  let toastBefore = false;
+  const btn = () => page.$eval('#visBtn', (n) => ({ hidden: n.hidden, text: n.textContent, label: n.getAttribute('aria-label'), busy: n.getAttribute('aria-busy'), disabled: n.disabled }));
+  try {
+    await page.waitForFunction(() => !document.getElementById('visBtn').hidden, null, { timeout: 2000 });
+    const shown = await btn();
+    check(tag, 'showing: the button reads Hide', shown.text === 'Hide' && shown.label === 'Hide Natively on your computer' && !shown.disabled, JSON.stringify(shown));
+    // While the pill eases to its label's width after connecting, the bar
+    // must fit on every frame, not only once it has settled.
+    const worst = await page.evaluate(() => new Promise((resolve) => {
+      const r = (id) => document.getElementById(id).getBoundingClientRect();
+      let overlap = 0; let frames = 0; const end = performance.now() + 700;
+      const tick = () => {
+        frames++;
+        overlap = Math.max(overlap, r('conn').right - r('visBtn').left, r('menuBtn').right - innerWidth, document.documentElement.scrollWidth - innerWidth);
+        if (performance.now() < end) requestAnimationFrame(tick); else resolve({ overlap, frames });
+      };
+      requestAnimationFrame(tick);
+    }));
+    check(tag, 'the bar fits on every frame while the pill settles after connecting', worst.overlap <= 0.5, JSON.stringify(worst));
+    await sleep(100);
+    const bar = await page.evaluate(() => {
+      const r = (id) => document.getElementById(id).getBoundingClientRect();
+      const brand = document.querySelector('.brand-mark').getBoundingClientRect();
+      return { vw: innerWidth, docW: document.documentElement.scrollWidth, brand: brand.right, connL: r('conn').left, connR: r('conn').right, visL: r('visBtn').left, visR: r('visBtn').right, menuL: r('menuBtn').left, menuR: r('menuBtn').right, connText: document.getElementById('connText').textContent, connTextW: r('connText').width };
+    });
+    check(tag, 'the bar fits: wordmark, pill, button and menu do not overlap', bar.brand <= bar.connL && bar.connR <= bar.visL && bar.visR <= bar.menuL && bar.menuR <= bar.vw && bar.docW <= bar.vw, JSON.stringify(bar));
+    check(tag, 'the pill still says Connected (visibly from 360 px, to screen readers below)', bar.connText === 'Connected' && (bar.vw < 360 ? bar.connTextW <= 1 : bar.connTextW > 20), JSON.stringify(bar));
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${dev.name}-visibility.png`) });
+    if (!full) {
+      check(tag, 'no page errors', errors.length === 0, errors.join(' | '));
+      return;
+    }
+
+    // Tap Hide: it waits (disabled) for the desktop, then offers Show.
+    await page.click('#visBtn');
+    const waiting = await btn();
+    check(tag, 'tapped: the button waits for the desktop', waiting.disabled && waiting.busy === 'true', JSON.stringify(waiting));
+    await page.waitForFunction(() => document.getElementById('visBtn').textContent === 'Show', null, { timeout: 2000 });
+    const hidden = await btn();
+    check(tag, 'hidden: the button reads Show and is ready again', hidden.label === 'Show Natively on your computer' && !hidden.disabled && hidden.busy === 'false', JSON.stringify(hidden));
+    check(tag, 'the phone asked for a state (hidden), once', JSON.stringify(visibilityCommands) === '[false]', JSON.stringify(visibilityCommands));
+
+    // A quick double tap sends one request.
+    visibilityCommands.length = 0;
+    await page.evaluate(() => { const b = document.getElementById('visBtn'); b.click(); b.click(); });
+    await page.waitForFunction(() => document.getElementById('visBtn').textContent === 'Hide', null, { timeout: 2000 });
+    check(tag, 'a double tap sends one request', JSON.stringify(visibilityCommands) === '[true]', JSON.stringify(visibilityCommands));
+
+    // Changed on the desktop (Cmd/Ctrl+B there): every phone follows, and a
+    // phone that connects now reads the right word.
+    const second = await openPage(browser, dev, 'dark');
+    await second.page.waitForFunction(() => document.getElementById('visBtn').textContent === 'Hide', null, { timeout: 2000 });
+    svc.setDesktopVisible(false);
+    await page.waitForFunction(() => document.getElementById('visBtn').textContent === 'Show', null, { timeout: 2000 });
+    await second.page.waitForFunction(() => document.getElementById('visBtn').textContent === 'Show', null, { timeout: 2000 });
+    check(tag, 'a change on the desktop reaches both phones', true);
+    await second.ctx.close();
+
+    // Cmd/Ctrl+B on the computer wins the race: the phone's Show is answered
+    // with hidden. It stops waiting at once, says nothing, keeps Show.
+    desktop.overrideVisibility = false;
+    toastBefore = await page.$eval('#toast', (n) => n.classList.contains('is-open'));
+    const raceAt = Date.now();
+    await page.click('#visBtn');
+    await page.waitForFunction(() => !document.getElementById('visBtn').disabled, null, { timeout: 2000 });
+    const raced = await btn();
+    const raceToast = await page.$eval('#toast', (n) => n.classList.contains('is-open') && n.textContent);
+    check(tag, 'answered the other way: ready again at once, still Show, no toast', raced.text === 'Show' && Date.now() - raceAt < 1500 && !raceToast && !toastBefore, JSON.stringify({ raced, raceToast, ms: Date.now() - raceAt }));
+    desktop.overrideVisibility = null;
+
+    // A desktop that never answers: the button comes back with a word why.
+    desktop.ignoreVisibility = true;
+    await page.click('#visBtn');
+    await page.waitForFunction(() => !document.getElementById('visBtn').disabled, null, { timeout: 6000 });
+    const toast = await page.$eval('#toastText', (n) => n.textContent);
+    const after = await btn();
+    check(tag, 'no answer: the button is usable again and says so', toast === 'Your computer did not respond' && after.text === 'Show', JSON.stringify({ toast, after }));
+    check(tag, 'no page errors', errors.length === 0, errors.join(' | '));
+  } finally {
+    desktop.ignoreVisibility = false;
+    desktop.overrideVisibility = null;
+    await ctx.close();
+    await browser.close();
+  }
+}
+
+// Answers the desktop streams on its own (Auto Answer) or for a button, under
+// that button's label, several at once (2026-11-05 customer report: answers
+// showed on the laptop only).
+async function liveAnswersScenario(dev) {
+  const tag = `${dev.name}/live`;
+  svc.history = [];
+  svc.liveStreams.clear();
+  svc.publishMeetingState(true);   // the chips are meeting actions
+  const browser = await launch(dev.engine);
+  const { ctx, page, errors } = await openPage(browser, dev, 'dark');
+  const cards = () => page.$$eval('.answer', (ns) => ns.map((n) => ({
+    pending: n.classList.contains('is-pending'),
+    streaming: n.classList.contains('is-streaming'),
+    label: n.dataset.label || '',
+    ask: (n.querySelector('.ask-label') || {}).textContent || '',
+    body: ((n.querySelector('.answer-body') || {}).textContent || '').trim(),
+  })));
+  const until = (fn, arg) => page.waitForFunction(fn, arg, { timeout: 3000 });
+  try {
+    desktop.ignoreActions = true;
+    await page.click('.chip[data-action="whatToAnswer"]');
+    await page.waitForSelector('.answer.is-pending', { timeout: 1000 });
+    svc.publishToken('wta-1', 'Lead with ', { label: 'What to Answer' });
+    await until(() => !document.querySelector('.answer.is-pending') && document.querySelector('.answer.is-streaming'));
+    let c = await cards();
+    check(tag, 'a streamed What to Answer takes the chip placeholder in place', c.length === 1 && c[0].streaming && c[0].label === 'What to Answer' && c[0].ask === 'What should I say?', JSON.stringify(c));
+
+    svc.publishToken('recap-1', 'They want ', { label: 'Recap' });
+    svc.publishToken('wta-1', 'the trade-off.');
+    svc.publishToken('recap-1', 'payments.');
+    await until(() => document.querySelectorAll('.answer.is-streaming').length === 2
+      && /trade-off/.test(document.body.textContent) && /payments/.test(document.body.textContent));
+    c = await cards();
+    check(tag, 'two answers stream side by side, each with its own words', c.length === 2 && c.every((x) => x.streaming)
+      && /^Lead with the trade-off\./.test(c[0].body) && /^They want payments\./.test(c[1].body) && c[1].ask === 'Recap', JSON.stringify(c));
+
+    svc.publishDone('recap-1', 'They want payments.', { label: 'Recap' });
+    svc.publishDone('wta-1', 'Lead with the trade-off.');
+    await until(() => !document.querySelector('.answer.is-streaming'));
+    c = await cards();
+    check(tag, 'both finish in place', c.length === 2 && /trade-off/.test(c[0].body) && /payments/.test(c[1].body), JSON.stringify(c));
+
+    svc.publishToken('wta-2', 'A stale draft', { label: 'What to Answer' });
+    await until(() => document.querySelectorAll('.answer.is-streaming').length === 1);
+    svc.publishDiscard('wta-2');
+    await until(() => !document.querySelector('.answer.is-streaming') && !/stale draft/.test(document.getElementById('feedInner').textContent));
+    check(tag, 'a discarded answer leaves the phone quietly', (await cards()).length === 2 && !(await page.$('.answer-note')));
+
+    desktop.dropChatOnce.add('Is the cache write-through?');
+    await page.fill('#input', 'Is the cache write-through?');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.answer.is-pending', { timeout: 1000 });
+    svc.publishToken('wta-3', 'An Auto Answer', { label: 'What to Answer' });
+    await until(() => document.querySelector('.answer.is-streaming'));
+    c = await cards();
+    check(tag, 'an Auto Answer never takes a typed question\'s placeholder', c.filter((x) => x.pending).length === 1 && c.filter((x) => x.streaming).length === 1, JSON.stringify(c));
+    svc.publishDone('wta-3', 'An Auto Answer.');
+    check(tag, 'no page errors', errors.length === 0, errors.join(' | '));
+  } finally {
+    desktop.ignoreActions = false;
+    desktop.dropChatOnce.clear();
+    svc.publishMeetingState(false);
+    await ctx.close();
+    await browser.close();
+  }
+}
+
 async function timeoutScenarios() {
   const dev = DEVICES[1];
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   svc.publishMeetingState(true);   // the unanswered action is a meeting action
   const browser = await launch(dev.engine);
   const { ctx, page, errors } = await openPage(browser, dev, 'dark');
@@ -584,7 +868,7 @@ async function imageScenarios(dev) {
 
   const tag = `${dev.name}/images`;
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   images.length = 0;
   const browser = await launch(dev.engine);
   const { ctx, page, errors } = await openPage(browser, dev, 'dark');
@@ -652,7 +936,7 @@ async function trayScenario(dev, scheme) {
     await require('sharp')({ create: { width: 800, height: 600, channels: 3, background: '#557' } }).jpeg().toFile(UPLOAD_FIXTURE);
   }
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   setDesktopTray([]);
   svc.publishMeetingState(true);
   const browser = await launch(dev.engine);
@@ -783,7 +1067,7 @@ async function trayScenario(dev, scheme) {
 // empty page, the transcript line. Ending a meeting leaves a clean canvas.
 async function meetingStateScenario(dev, scheme) {
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   setDesktopTray([]);
   svc.publishMeetingState(false);
   svc.meetingEnded = false;   // a desktop that has not had a meeting yet
@@ -819,7 +1103,7 @@ async function meetingStateScenario(dev, scheme) {
     await sleep(200);
     const settled = await page.$eval('.chip[data-action="recap"]', (n) => n.classList.contains('is-shaking'));
     check(tag, 'a denied tap shakes the button once, then clears for the next', shook === 't-input-shake' && !settled, JSON.stringify({ shook, settled }));
-    check(tag, 'tapping one says a meeting is needed, sends nothing', idleTap.toast === 'Start a meeting on your Mac first' && !idleTap.pending, JSON.stringify(idleTap));
+    check(tag, 'tapping one says a meeting is needed, sends nothing', idleTap.toast === 'Start a meeting on your computer first' && !idleTap.pending, JSON.stringify(idleTap));
     setDesktopTray([{ path: '/Users/someone/natively/screenshots/cap-x.png', thumb: 'data:image/jpeg;base64,/9j/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/yQALCAABAAEBAREA/8wABgAQEAX/2gAIAQEAAD8A0s8g/9k=' }]);
     await sleep(300);
     const withShot = await page.$$eval('.chip[data-needs-meeting]', (ns) => ns.some((n) => n.classList.contains('needs-meeting')));
@@ -863,7 +1147,7 @@ async function meetingStateScenario(dev, scheme) {
 async function retryScenario(dev) {
   const tag = `${dev.name}/retry`;
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   svc.publishMeetingState(true);
   const browser = await launch(dev.engine);
   const { ctx, page, errors } = await openPage(browser, dev, 'dark');
@@ -950,7 +1234,7 @@ const RICH = [
 async function markdownAndSessionScenarios(dev) {
   const tag = `${dev.name}/markdown`;
   svc.history = [];
-  svc.livePartial = null;
+  svc.liveStreams.clear();
   svc.publishMeetingState(false);
   svc.setAnswerRenderer(renderPhoneAnswer);
   const browser = await launch(dev.engine);
@@ -1085,6 +1369,21 @@ if (!only || only === 'markdown') {
 if (!only || only === 'images') {
   for (const dev of [DEVICES[1], DEVICES[3]]) {
     try { await imageScenarios(dev); } catch (e) { check(`${dev.name}/images`, 'threw', false, e.message.split('\n')[0]); }
+  }
+}
+if (!only || only === 'recording') {
+  for (const dev of [DEVICES[1], DEVICES[3]]) {
+    try { await recordingScenario(dev); } catch (e) { check(`${dev.name}/recording`, 'threw', false, e.message.split('\n')[0]); }
+  }
+}
+if (!only || only === 'visibility') {
+  for (const [i, dev] of DEVICES.entries()) {
+    try { await visibilityScenario(dev, i === 0 || dev.engine === chromium && i === 3); } catch (e) { check(`${dev.name}/visibility`, 'threw', false, e.message.split('\n')[0]); }
+  }
+}
+if (!only || only === 'live') {
+  for (const dev of [DEVICES[1], DEVICES[3]]) {
+    try { await liveAnswersScenario(dev); } catch (e) { check(`${dev.name}/live`, 'threw', false, e.message.split('\n')[0]); }
   }
 }
 if (!only || only === 'timeouts') {

@@ -236,13 +236,21 @@ describe('flag + meeting surfaces', () => {
     assert.ok(flagsSrc.includes('NATIVELY_PROMPT_SYSTEM_V2=0'), 'kill-switch note missing from the promotion comment');
   });
 
-  test('meeting title generation consults the v2 title action; summary JSON keeps its schema prompt', () => {
-    assert.match(meetingSrc, /resolveV2SystemPrompt\(\{ action: 'title'/,
-      'title path must use the provider-neutral v2 contract');
+  test('the meeting title rides in the notes reply; summary JSON keeps its schema prompt', () => {
+    // 2026-10-18: naming a meeting is no longer a call of its own (and so no longer
+    // resolves the v2 'title' action): the notes call writes "title" in its reply and
+    // MeetingPersistence only vets it (MeetingTitleInNotesCall2026_10_18).
+    assert.doesNotMatch(meetingSrc, /resolveV2SystemPrompt\(\{ action: 'title'/,
+      'a separate title call would spend a request the notes call already covers');
+    assert.match(meetingSrc, /vetProposedTitle\(proposedTitle, summaryData\)/);
     // The structured-summary prompt is DELIBERATELY untouched: its JSON shape
     // (overview/keyPoints/actionItems + mode note sections) is coupled to the
     // deterministic parser in MeetingPersistence. Guard that it still exists.
-    assert.ok(meetingSrc.includes('"keyPoints": ['), 'summary JSON schema prompt must be preserved');
+    // 2026-10-15: the fallback prompt and its parser moved together into
+    // services/meeting/v2FallbackNotes.ts, which MeetingPersistence calls.
+    const fallbackSrc = read('../../services/meeting/v2FallbackNotes.ts');
+    assert.ok(fallbackSrc.includes('"keyPoints": ['), 'summary JSON schema prompt must be preserved');
+    assert.match(meetingSrc, /buildV2FallbackPrompts\(\{/, 'MeetingPersistence must still build the fallback prompt from it');
   });
 
   test('follow-up email uses the v2 contract with the legacy pair as fallback', () => {

@@ -9,13 +9,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useT } from '../../i18n';
 import { Disclosure } from '../ui/AccordionSection';
 import { ProviderPerformanceSettings } from './ProviderPerformanceSettings';
+import { SkillsSettings } from './SkillsSettings';
 import { LiquidGlassBadge } from '../../ui-components/LiquidGlassBadge';
 import { LiquidGlassButton } from '../../ui-components/LiquidGlassButton';
 import {
-  Collapse, Presence, SETTINGS_BTN, SETTINGS_BTN_BASE, SETTINGS_BTN_NEUTRAL, SETTINGS_CARD, SETTINGS_FIELD_LABEL,
-  SETTINGS_INPUT, SettingsDisclosureButton, SettingsMotionReady, SettingsNotice, SettingsRow, SettingsSectionHeading,
+  Collapse, Presence, SETTINGS_BTN, SETTINGS_BTN_BASE, SETTINGS_BTN_NEUTRAL, SETTINGS_CARD, SETTINGS_FIELD_LABEL, SETTINGS_INPUT,
+  SettingsDisclosureButton, SettingsMotionReady, SettingsNotice, SettingsRow, SettingsSectionHeading,
   SettingsSwitch, useMotionReadyAfter, useSettingsTones, useSettledFlag,
 } from './SettingsRow';
+import { copyText } from '../../lib/copyText';
 
 // Label + one-line description + CATEGORY for each USER-FACING Intelligence OS flag.
 // Keyed by flag key.
@@ -169,10 +171,10 @@ const FlagRowView: React.FC<{ row: FlagRow; onToggle: (row: FlagRow) => void }> 
 };
 interface HindsightCfg { baseUrl: string; hasApiKey: boolean; autoStart: boolean; serverCommand: string; llmProvider: string; available: boolean; mode: 'local' | 'cloud'; synthetic: boolean; explicitlyDisabled: boolean; authFailed: boolean }
 
-// Inline copyable command/snippet — Sync's pairing-link field and its Copy button. Used in
+// Inline copyable command/snippet — Companion's pairing-link field and its Copy button. Used in
 // the Hindsight setup card so a non-technical user can grab the install / launch /
 // env-export commands with one click instead of typing them by hand. Copy → Copied is
-// Sync's move too: the glyph cross-fades, the label swaps, the tone eases to green.
+// Companion's move too: the glyph cross-fades, the label swaps, the tone eases to green.
 const CopyBlock: React.FC<{ text: string; label?: string }> = ({ text, label }) => {
   const t = useT();
   const tones = useSettingsTones();
@@ -184,7 +186,7 @@ const CopyBlock: React.FC<{ text: string; label?: string }> = ({ text, label }) 
   // (caught 2026-09-25 in the Intelligence harness, where clipboard access is denied).
   const handleCopy = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       setCopied(true);
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1500);
@@ -237,7 +239,7 @@ const ContextDebugSection: React.FC = () => {
   // Clearing is confirmed inline, not with <ConfirmDialog>: that portals to <body>
   // at z-50, and Settings sits inside GenieModal at z-index 300, so the dialog
   // opened BEHIND Settings (verified live 2026-09-25: open, but elementFromPoint at
-  // its centre hit Settings) while its overlay still took the input. Same fix as Sync.
+  // its centre hit Settings) while its overlay still took the input. Same fix as Companion.
   const [confirmClear, setConfirmClear] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -419,7 +421,7 @@ type ConnStatus = 'not-configured' | 'checking' | 'connected' | 'unreachable' | 
 // The badge beside the Hindsight row's title. Only the two healthy/neutral states get
 // one: the Liquid Glass tag has no amber or red tint, and the failure states need a
 // Retry and a sentence, so they grow in as a notice under the row instead.
-//   Connected — Sync's badge pop (500ms bounce in): a connection just made earns it.
+//   Connected — Companion's badge pop (500ms bounce in): a connection just made earns it.
 //   Checking  — quiet (control move, no overshoot), and only once a check has run
 //               ~250ms: a health check that answers in 80ms must not flash a tag.
 const StatusBadge: React.FC<{ status: ConnStatus; testing: boolean }> = ({ status, testing }) => {
@@ -438,8 +440,24 @@ const StatusBadge: React.FC<{ status: ConnStatus; testing: boolean }> = ({ statu
   );
 };
 
-export const IntelligenceSettings: React.FC = () => {
+/** `autoAnswer`: Settings' Auto Answer rows (on-device model + transcript sharing),
+ *  built by SettingsOverlay, which owns their state and consent dialog. Null when
+ *  Auto Answer is absent or not open to this user. `autoAnswerFocus` bumps when
+ *  the first Auto Answer turn-on opens this tab; the section is scrolled into view once and `onAutoAnswerFocused` resets the request. */
+export const IntelligenceSettings: React.FC<{ autoAnswer?: React.ReactNode; autoAnswerFocus?: number; onAutoAnswerFocused?: () => void }> = ({ autoAnswer, autoAnswerFocus = 0, onAutoAnswerFocused }) => {
   const t = useT();
+  const autoAnswerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    // Waits for the section too: after "Share and turn on" the access state arrives a beat
+    // after the tab opens. The request is consumed once, so later visits open at the top.
+    if (!autoAnswerFocus || !autoAnswerRef.current) return;
+    // After the tab's entrance has laid the page out.
+    const id = setTimeout(() => {
+      autoAnswerRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      onAutoAnswerFocused?.();
+    }, 120);
+    return () => clearTimeout(id);
+  }, [autoAnswerFocus, autoAnswer != null]); // eslint-disable-line react-hooks/exhaustive-deps
   const tones = useSettingsTones();
   const [flags, setFlags] = useState<FlagRow[]>([]);
   const [cfg, setCfg] = useState<HindsightCfg | null>(null);
@@ -761,17 +779,56 @@ export const IntelligenceSettings: React.FC = () => {
     // and the file's own motion (Presence / Collapse from SettingsRow, silent until
     // SettingsMotionReady) is interaction-only and lives deeper in the tree.
     //
-    // Four categories, each a heading over several rows — never a heading per setting.
-    // Every switch is visible under its category; only diagnostics sit behind a
-    // disclosure, at the foot, as General's ADVANCED does.
+    // Laid out as every other Settings tab is: each category is a section heading
+    // over plain rows, with no card around them. Skills, Notes & answers, Memory,
+    // Provider performance; only diagnostics sit behind a disclosure, at the foot,
+    // as General's ADVANCED does.
     //
-    // Built from General's parts, as Sync is: Audio's section heading, General's row
+    // Built from General's parts, as Companion is: Audio's section heading, General's row
     // (40px tile, 14px bold title, 12px description, control), General's secondary
     // button and ADVANCED disclosure, Audio's card for anything that opens under a
-    // row, and the Liquid Glass badge/button General and Billing use. There is no
-    // pane title, matching Audio and Sync — the first section heading leads.
+    // row, and the Liquid Glass badge/button General and Billing use.
+    //
+    // 2026-10-31: the grouped white cards ("plaques", 2026-10-21) are gone. They
+    // made this the one tab that looked different from all the others.
     <SettingsMotionReady.Provider value={motionReady}>
-    <div className="space-y-8 animated fadeIn" data-settings-stagger>
+    <div className="space-y-6 animated fadeIn" data-settings-stagger>
+      {/* ── The pane title, General's: 18px bold heading and one line under it. ── */}
+      <section>
+        <SettingsSectionHeading
+          title={t('Intelligence')}
+          subtitle={t('Skills, memory, and how Natively writes your notes and answers.')}
+        />
+      </section>
+
+      {/* ── Skills: the instructions the chat follows; leads the page. ── */}
+      <section>
+        <SkillsSettings />
+      </section>
+
+      {/* ── Notes & answers, right under Skills and above Memory (owner's order,
+          2026-10-31). "About you" moved to Profile Intelligence › Cue Cards on
+          2026-11-01 (Pro, owner's call for conversion). ── */}
+      <section>
+        <SettingsSectionHeading
+          title={t('Notes & answers')}
+          subtitle={t('How meeting notes are written and live answers are checked.')}
+        />
+        {flagRows('notes')}
+      </section>
+
+      {/* ── Auto Answer: the on-device model and transcript sharing (moved from
+          under General's Auto Answer switch, Evin 2026-11-15). The switch stays in General. ── */}
+      {autoAnswer ? (
+        <section ref={autoAnswerRef} className="scroll-mt-4">
+          <SettingsSectionHeading
+            title={t('Auto Answer')}
+            subtitle={t('The on-device model and transcript sharing. Turn Auto Answer on or off in General.')}
+          />
+          {autoAnswer}
+        </section>
+      ) : null}
+
       {/* ── Memory: Hindsight long-term memory, then the memory switches ── */}
       <section>
         <SettingsSectionHeading
@@ -806,7 +863,7 @@ export const IntelligenceSettings: React.FC = () => {
               <Presence kind="control" id={setupControlId}>
                 {setupControlId === 'cta' ? (
                   // The one primary action on the pane, in the Liquid Glass action
-                  // colour Sync's Connect uses.
+                  // colour Companion's Connect uses.
                   <LiquidGlassButton variant="action" className="lg-sm" aria-expanded={showSetup} onClick={() => setShowSetup(true)}>
                     {setupToggleLabel}
                   </LiquidGlassButton>
@@ -1004,7 +1061,7 @@ export const IntelligenceSettings: React.FC = () => {
 
                   <div className="flex items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-text-primary">{t('Start memory server automatically at launch')}</p>
+                      <p className="settings-title text-text-primary">{t('Start memory server automatically at launch')}</p>
                       <p className="text-xs text-text-secondary mt-0.5">
                         {t('Starts the companion with Natively and passes it your AI provider key.')}
                       </p>
@@ -1069,17 +1126,6 @@ export const IntelligenceSettings: React.FC = () => {
 
         {flagRows('memory')}
       </section>
-
-      {/* ── Notes & answers ── */}
-      {byGroup.notes.length ? (
-        <section>
-          <SettingsSectionHeading
-            title={t('Notes & answers')}
-            subtitle={t('How meeting notes are written and live answers are checked.')}
-          />
-          {flagRows('notes')}
-        </section>
-      ) : null}
 
       {/* What Natively has learned about each provider's speed, and what it does
           with it. Lives here rather than in AI Providers because it is mostly a

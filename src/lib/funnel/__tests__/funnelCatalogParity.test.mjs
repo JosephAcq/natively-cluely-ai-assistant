@@ -38,6 +38,11 @@ function findServerCatalog() {
 }
 
 const SERVER_PATH = findServerCatalog();
+
+// The text with LF endings: natively-api has no .gitattributes, so with
+// core.autocrlf=true (the Windows default) it checks out CRLF while the app's
+// copy stays LF, and identical files compared unequal (2026-12-03).
+const readLf = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
 const skip = SERVER_PATH ? false : 'natively-api/lib/funnelCatalog.js not found (submodule not checked out)';
 
 test('the app and the server export the same catalogue', { skip }, async () => {
@@ -49,7 +54,7 @@ test('the app and the server export the same catalogue', { skip }, async () => {
 
 test('below the header the two files are the same text', { skip }, () => {
   const marker = '/** What the install can do right now';
-  const body = (file) => { const t = fs.readFileSync(file, 'utf8'); const i = t.indexOf(marker); assert.ok(i > 0, `${file} lost its marker`); return t.slice(i); };
+  const body = (file) => { const t = readLf(file); const i = t.indexOf(marker); assert.ok(i > 0, `${file} lost its marker`); return t.slice(i); };
   assert.equal(body(path.join(HERE, '..', 'funnelCatalog.mjs')), body(SERVER_PATH));
 });
 
@@ -242,7 +247,7 @@ const serverFile = (name) => path.join(path.dirname(SERVER_PATH), name);
 
 test('the puzzle is defined by the same text in the app and on the server', { skip }, () => {
   const marker = '/** What gets hashed. */';
-  const body = (file) => { const t = fs.readFileSync(file, 'utf8'); const i = t.indexOf(marker); assert.ok(i > 0, `${file} lost its marker`); return t.slice(i); };
+  const body = (file) => { const t = readLf(file); const i = t.indexOf(marker); assert.ok(i > 0, `${file} lost its marker`); return t.slice(i); };
   assert.equal(body(path.join(HERE, '..', 'funnelPow.mjs')), body(serverFile('funnelPow.js')));
 });
 
@@ -338,4 +343,12 @@ test('a token for one install is refused for another by the real server', { skip
   const token = srv.register({ challenge: ch.challenge, solution: solved.solution }).install_token;
   assert.equal(srv.verifyToken(token, '3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b').ok, true);
   assert.equal(srv.verifyToken(token, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb').error, 'install_token_mismatch');
+});
+
+test('every notepad recipe is in the catalogue (ids with "-" as "_")', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'electron/llm/noteRecipes.ts'), 'utf8');
+  const start = src.indexOf('export const NOTE_RECIPES');
+  const ids = [...src.slice(start).matchAll(/\bid: '([a-z0-9-]+)'/g)].map((m) => m[1].replace(/-/g, '_'));
+  assert.deepEqual([...client.NOTE_RECIPE_IDS].sort(), ids.sort(),
+    'a recipe was added to or removed from noteRecipes.ts: update NOTE_RECIPE_IDS in BOTH catalogue files, server first');
 });

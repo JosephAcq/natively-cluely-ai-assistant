@@ -5,16 +5,30 @@
 
 import axios from 'axios';
 import { DEEPSEEK_DEFAULT_MODEL, DEEPSEEK_PRO_MODEL, isDeepseekModelId } from '../llm/deepseekModels';
+import { isOpenAiModelId } from '../llm/openaiModels';
 import { AGENTROUTER_MODELS_URL, agentRouterCatalogue, agentRouterHttpHeaders } from '../llm/agentRouter';
 import { getVisionCapabilityStore } from '../llm/visionCapabilityStore';
 import { parseOpenRouterVision } from '../llm/providerVisionData';
+import {
+    OPENCODE_GO_MODELS_URL,
+    OPENCODE_MODELS_URL,
+} from '../llm/opencode/constants';
+import {
+    isFreeOpencodeModel,
+    mergeOpencodeCatalogues,
+    opencodeDisplayName,
+    opencodeOfferedIds,
+    parseOpencodeCatalogue,
+} from '../llm/opencode/catalog';
+import type { OpencodeGoAccess, OpencodeModelMeta } from '../llm/opencode/types';
+import { probeOpencodeGoAccess } from '../llm/opencode/probe';
 
 export interface ProviderModel {
     id: string;
     label: string;
 }
 
-type Provider = 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter';
+type Provider = 'gemini' | 'groq' | 'openai' | 'claude' | 'deepseek' | 'nvidia_nim' | 'openrouter' | 'fluxion' | 'agentrouter' | 'opencode';
 
 /**
  * Fetch available models from a provider's API.
@@ -43,6 +57,8 @@ export async function fetchProviderModels(
             return fetchFluxionModels(apiKey);
         case 'agentrouter':
             return fetchAgentRouterModels(apiKey);
+        case 'opencode':
+            return (await fetchOpencodeCatalogue(apiKey)).models;
         default:
             throw new Error(`Unknown provider: ${provider}`);
     }
@@ -134,9 +150,12 @@ async function fetchFluxionModels(apiKey: string): Promise<ProviderModel[]> {
 /**
  * AgentRouter's catalogue: GET /v1/models, key-scoped (401 `无效的令牌` on a
  * bad key), carrying `supported_endpoint_types` per model. Returned 4 ids on
- * 2026-09-30 — claude-opus-4-8, claude-opus-5, deepseek-v4-flash, gpt-6-astra —
- * while the docs still list gpt-5.6-sol and glm-5.3, which would 503 "no
- * available channel". So this list, not the docs, is the source.
+ * 2026-09-30 (claude-opus-4-8, claude-opus-5, deepseek-v4-flash, gpt-6-astra)
+ * and a different 3 on 2026-10-28 (gpt-5.6-sol, gpt-6-astra, gpt-6.1-sol), the
+ * first three of the old list by then answering 503 "no available channel".
+ * So this list, not the docs or the presets, is the source: the pickers show
+ * it in place of the presets (LIVE_CATALOGUE_PROVIDERS) and the default repair
+ * follows it (pickAgentRouterModel).
  *
  * Needs the client-identity header like every AgentRouter route (see
  * AGENTROUTER_CLIENT_HEADERS); without it this is a 401
@@ -240,24 +259,31 @@ async function fetchNvidiaNimModels(apiKey: string): Promise<ProviderModel[]> {
 
 // ─── OpenAI ──────────────────────────────────────────────────────────────────
 
-async function fetchOpenAIModels(apiKey: string): Promise<ProviderModel[]> {
-    const response = await axios.get('https://api.openai.com/v1/models', {
-        headers: { Authorization: `Bearer ${apiKey}` },
-        timeout: 15000,
-    });
-
-    const models: any[] = response.data?.data || [];
-
-    // Only include: gpt-4o series, gpt-5.x+, o1, o3, o4 series
-    const filtered = models.filter((m: any) => {
-        const id = (m.id || '').toLowerCase();
-        // Include gpt-4o variants
-        if (id.includes('gpt-4o')) return true;
-        // Include gpt-5 and above
-        if (/gpt-[5-9]/.test(id)) return true;
-        // Include o1/o3/o4 reasoning models (but not audio/realtime variants)
-        if (/^o[134]/.test(id) && !id.includes('audio') && !id.includes('realtime')) return true;
-        return false;
+export function filterOpenAIModels(models: any[]): ProviderModel[] {
+    // /v1/models lists everything the key can reach, and most of it cannot
+    // answer a chat completion: image, speech, transcription, search and
+    // moderation models, plus the Responses-only family (`*-pro`, `*-codex`,
+    // `*-deep-research`), which 400 on /chat/completions. Each one listed here
+    // would sit in the picker and fail the turn it is picked for.
+    const excludePatterns = [
+        'embedding', 'whisper', 'tts', 'dall-e', 'realtime', 'audio', 'transcribe',
+        'image', 'search', 'deep-research', 'codex', 'computer-use',
+        'babbage', 'davinci', 'moderation', 'canary', 'instruct',
+    ];
+    const ids = new Set((models || []).map((m: any) => (m?.id || '').toLowerCase()));
+    const filtered = (models || []).filter((m: any) => {
+        const id = (m?.id || '').toLowerCase();
+        if (!isOpenAiModelId(id)) return false;
+        if (excludePatterns.some(p => id.includes(p))) return false;
+        if (/-pro(?:-|$)/.test(id)) return false;
+        // Floor: gpt-4o and newer. gpt-3.5 and the original gpt-4 / gpt-4-turbo
+        // are still listed but superseded by everything above them.
+        if (/^gpt-(?:3|4(?:-|$))/.test(id)) return false;
+        // `gpt-4o-2024-11-20` is a pinned copy of `gpt-4o`; when the alias is in
+        // the list the snapshot only doubles the row.
+        const snapshot = id.match(/^(.*)-\d{4}-\d{2}-\d{2}$/);
+        if (snapshot && ids.has(snapshot[1])) return false;
+        return true;
     });
 
     return filtered
@@ -265,7 +291,33 @@ async function fetchOpenAIModels(apiKey: string): Promise<ProviderModel[]> {
         .sort((a, b) => a.label.localeCompare(b.label));
 }
 
+async function fetchOpenAIModels(apiKey: string): Promise<ProviderModel[]> {
+    const response = await axios.get('https://api.openai.com/v1/models', {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        timeout: 15000,
+    });
+
+    return filterOpenAIModels(response.data?.data || []);
+}
+
 // ─── Groq ────────────────────────────────────────────────────────────────────
+
+export function filterGroqModels(models: any[]): ProviderModel[] {
+    const excludePatterns = [
+        'whisper', 'distil', 'guard', 'tool-use',
+        'vision-preview', 'tts', 'playai', 'speech', 'embedding',
+    ];
+
+    const filtered = (models || []).filter((m: any) => {
+        const id = (m?.id || '').toLowerCase();
+        if (!id) return false;
+        return !excludePatterns.some(p => id.includes(p));
+    });
+
+    return filtered
+        .map((m: any) => ({ id: m.id, label: m.id }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+}
 
 async function fetchGroqModels(apiKey: string): Promise<ProviderModel[]> {
     const response = await axios.get('https://api.groq.com/openai/v1/models', {
@@ -273,22 +325,7 @@ async function fetchGroqModels(apiKey: string): Promise<ProviderModel[]> {
         timeout: 15000,
     });
 
-    const models: any[] = response.data?.data || [];
-
-    // Only include text/chat models — exclude everything non-chat
-    const excludePatterns = [
-        'whisper', 'distil', 'guard', 'tool-use',
-        'vision-preview', 'tts', 'playai', 'speech',
-    ];
-
-    const filtered = models.filter((m: any) => {
-        const id = (m.id || '').toLowerCase();
-        return !excludePatterns.some(p => id.includes(p));
-    });
-
-    return filtered
-        .map((m: any) => ({ id: m.id, label: m.id }))
-        .sort((a, b) => a.label.localeCompare(b.label));
+    return filterGroqModels(response.data?.data || []);
 }
 
 // ─── Anthropic ───────────────────────────────────────────────────────────────
@@ -480,33 +517,24 @@ async function fetchDeepSeekModels(apiKey: string): Promise<ProviderModel[]> {
 
 // ─── Gemini ──────────────────────────────────────────────────────────────────
 
-async function fetchGeminiModels(apiKey: string): Promise<ProviderModel[]> {
-    const response = await axios.get(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-        {
-            timeout: 15000,
-        }
-    );
+export function filterGeminiModels(models: any[]): ProviderModel[] {
+    const excludePatterns = ['nano', 'custom', 'computer-use', 'banana', 'tts', 'embedding', 'aqa', 'vision', 'image'];
 
-    const models: any[] = response.data?.models || [];
-
-    // Only include Gemini 2.5+ models (gemini-2.5-*, gemini-3-*, etc.)
-    // Must support generateContent
-    const excludePatterns = ['nano', 'custom', 'computer-use', 'banana', 'tts', 'embedding', 'aqa', 'vision'];
-
-    const filtered = models.filter((m: any) => {
-        const name = (m.name || '').toLowerCase();
-        const displayName = (m.displayName || '').toLowerCase();
+    const filtered = (models || []).filter((m: any) => {
+        const name = (m?.name || '').toLowerCase();
+        const displayName = (m?.displayName || '').toLowerCase();
         const combined = name + ' ' + displayName;
 
         // Must support generateContent
-        const supportsChat = m.supportedGenerationMethods?.includes('generateContent');
+        const supportsChat = m?.supportedGenerationMethods?.includes('generateContent');
         if (!supportsChat) return false;
 
         // Must NOT match any exclude patterns
         if (excludePatterns.some(p => combined.includes(p))) return false;
 
-        // Match gemini-2.5, gemini-3, gemini-4, etc. (version 2.5 and above)
+        // Gemini 2.5 and above (gemini-2.5-*, gemini-3-*, ...). 1.5 is retired and
+        // 2.0 is the experimental and image-generation generation; both were
+        // left out on purpose before this list was fetched automatically.
         return /gemini-([3-9]|2\.5)/.test(combined);
     });
 
@@ -516,4 +544,172 @@ async function fetchGeminiModels(apiKey: string): Promise<ProviderModel[]> {
             return { id, label: m.displayName || id };
         })
         .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+async function fetchGeminiModels(apiKey: string): Promise<ProviderModel[]> {
+    const response = await axios.get(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        {
+            timeout: 15000,
+        }
+    );
+
+    return filterGeminiModels(response.data?.models || []);
+}
+
+// ── OpenCode ────────────────────────────────────────────────────────────────
+
+export interface OpencodeCatalogueResult {
+    /** Prefixed ids for the picker (`opencode/<id>`). */
+    models: ProviderModel[];
+    /** Unprefixed ids → routing metadata, as the catalogue reported it. */
+    meta: Record<string, OpencodeModelMeta>;
+    /** Unprefixed wire ids whose catalogue entry reads images. */
+    vision: string[];
+    /** How many free-tier ids were withheld (they answer 403 outside OpenCode). */
+    freeSkipped: number;
+    /**
+     * Whether THIS key has OpenCode Go, from Go's usage endpoint, read beside
+     * the catalogues. `unknown` when it could not be read.
+     */
+    goAccess: OpencodeGoAccess;
+    /** False when the Go list could not be read, so `meta` has no Go routes. */
+    goListRead: boolean;
+}
+
+interface OpencodeCatalogueCacheEntry {
+    apiKey: string;
+    at: number;
+    result: OpencodeCatalogueResult;
+}
+
+/** Short-lived, keyed by credential: a save path and a card refresh usually
+ *  fire back-to-back, and this is two GETs each time without it. */
+let opencodeCatalogueCache: OpencodeCatalogueCacheEntry | null = null;
+const OPENCODE_CATALOGUE_CACHE_MS = 15_000;
+
+/** Test seam: a cached catalogue must never leak between cases. */
+export function __resetOpencodeCatalogueCache(): void {
+    opencodeCatalogueCache = null;
+}
+
+/**
+ * Where the fetcher reads the saved key's Go access when the usage endpoint
+ * could not be read this time, so every list it returns (including the
+ * background LiveModelCatalogService refresh) still hides Go-only models from
+ * a key known to lack Go. Installed by ipcHandlers; this module stays free of
+ * Electron.
+ */
+let opencodeGoAccessReader: () => OpencodeGoAccess = () => 'unknown';
+export function setOpencodeGoAccessReader(reader: () => OpencodeGoAccess): void {
+    opencodeGoAccessReader = reader;
+}
+
+/** The picker list for this key: Go-only models dropped once Go is known absent. */
+function offeredOpencodeModels(result: OpencodeCatalogueResult, goAccess: OpencodeGoAccess): OpencodeCatalogueResult {
+    if (goAccess !== 'no') return result;
+    const offered = new Set(opencodeOfferedIds(result.meta, goAccess).map((id) => `opencode/${id}`));
+    return { ...result, models: result.models.filter((m) => offered.has(m.id)) };
+}
+
+function countFreeModels(payload: unknown): number {
+    const raw: unknown = Array.isArray(payload)
+        ? payload
+        : (payload as { data?: unknown } | null)?.data;
+    if (!Array.isArray(raw)) return 0;
+    return raw.filter((m: any) => typeof m?.id === 'string' && isFreeOpencodeModel(m.id)).length;
+}
+
+/**
+ * Read BOTH OpenCode catalogues and merge them.
+ *
+ * The paid list is required: a failure there is a real failure and propagates
+ * to the caller (the IPC layer sanitises it into a user-facing message). The
+ * Go list is optional, so a failure is ignored rather than blocking the
+ * provider. It is also PUBLIC (200 with no key, checked live 2026-11-25), so
+ * reading it proves nothing about the key: the merge keeps Go as a separate
+ * route, and LLMHelper learns from real requests whether this key may use it.
+ *
+ * Writes nothing to credentials: the caller applies the routing metadata
+ * (ipcHandlers' applyOpencodeCatalogue, the one writer). Like
+ * fetchOpenRouterModels it DOES publish the per-model vision answers to the
+ * vision store, because those are facts about models, not about a key.
+ */
+export async function fetchOpencodeCatalogue(
+    apiKey: string,
+    opts: {
+        goAccess?: OpencodeGoAccess;
+        /** Test seams: the catalogue GET and the usage-probe fetch. */
+        getImpl?: (url: string, config: { headers: Record<string, string>; timeout: number }) => Promise<{ data: unknown }>;
+        fetchImpl?: typeof fetch;
+    } = {},
+): Promise<OpencodeCatalogueResult> {
+    const key = (apiKey || '').trim();
+    // The list is filtered with THIS key's own answer when the usage endpoint
+    // gave one; the saved answer (or the caller's) only stands in for it.
+    const accessFor = (result: OpencodeCatalogueResult): OpencodeGoAccess => {
+        if (result.goAccess !== 'unknown') return result.goAccess;
+        if (opts.goAccess) return opts.goAccess;
+        try { return opencodeGoAccessReader(); } catch { return 'unknown'; }
+    };
+    if (opencodeCatalogueCache && opencodeCatalogueCache.apiKey === key
+        && Date.now() - opencodeCatalogueCache.at < OPENCODE_CATALOGUE_CACHE_MS) {
+        const cached = opencodeCatalogueCache.result;
+        return offeredOpencodeModels(cached, accessFor(cached));
+    }
+
+    const headers = { Authorization: `Bearer ${key}` };
+    // Both reads at once. A dead main key still fails the whole call — the main
+    // read is awaited as-is, and the Go read can only ever resolve to null — so
+    // a Go read that happened to succeed cannot mask it.
+    const get = opts.getImpl || ((url: string, config: { headers: Record<string, string>; timeout: number }) => axios.get(url, config));
+    const [mainResponse, goResponse, probedGo] = await Promise.all([
+        get(OPENCODE_MODELS_URL, { headers, timeout: 15000 }),
+        get(OPENCODE_GO_MODELS_URL, { headers, timeout: 15000 }).catch(() => null),
+        probeOpencodeGoAccess(key, { timeoutMs: 8000, fetchImpl: opts.fetchImpl }).catch(() => 'unknown' as OpencodeGoAccess),
+    ]);
+
+    const main = parseOpencodeCatalogue(mainResponse.data);
+    const go = goResponse ? parseOpencodeCatalogue(goResponse.data, { go: true }) : {};
+    const meta = mergeOpencodeCatalogues(main, go);
+
+    const models: ProviderModel[] = Object.entries(meta)
+        .map(([id, m]) => ({
+            id: `opencode/${id}`,
+            label: m.name || opencodeDisplayName(id),
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+
+    const result: OpencodeCatalogueResult = {
+        models,
+        meta,
+        vision: Object.entries(meta).filter(([, m]) => m.vision === true).map(([id]) => id),
+        freeSkipped: countFreeModels(mainResponse.data) + (goResponse ? countFreeModels(goResponse.data) : 0),
+        goAccess: probedGo,
+        goListRead: !!goResponse,
+    };
+
+    // Publish the per-model answer where the vision resolver reads it. Without
+    // this the catalogue's "no" never reaches `gatewaySeatReadsImages`, which
+    // falls back to the NAME table — and absence from that table is "unknown",
+    // not "no". A text-only GLM would then be seated for a screenshot and
+    // answer it HTTP 200 without having seen the image.
+    //
+    // Both directions are recorded (true AND false): the store is a replace, so
+    // a model the catalogue marks text-only is refused rather than merely not
+    // claimed.
+    try {
+        if (Object.keys(meta).length > 0) {
+            const answers = new Map<string, boolean>();
+            for (const [id, m] of Object.entries(meta)) answers.set(id, m.vision === true);
+            getVisionCapabilityStore().replaceProviderAnswers('opencode', '', answers);
+        }
+    } catch (e: any) {
+        console.warn('[modelFetcher] could not publish OpenCode vision answers:', e?.message);
+    }
+
+    // Cached whole: the routing metadata keeps Go-only entries either way, and
+    // only the picker list depends on the key's Go access.
+    opencodeCatalogueCache = { apiKey: key, at: Date.now(), result };
+    return offeredOpencodeModels(result, accessFor(result));
 }

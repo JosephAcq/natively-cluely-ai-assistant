@@ -6,14 +6,16 @@ import {
   CheckCircle,
   ChevronDown,
   ChevronsRight,
+  Clock,
   Layers,
   Loader2,
   Mic,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
+import DiagnosticReportActions from './DiagnosticReportActions';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from 'framer-motion';
@@ -23,14 +25,24 @@ import { useTrialRemaining } from '../trial/useTrialRemaining';
 import { getMeetingInterfaceTheme, type MeetingInterfaceTheme } from '../../lib/meetingInterfaceTheme';
 import { BEAT, EASE_ENTER, EASE_LEAVE, INK, SETTLE } from '../../lib/plansMotion';
 import { Presence, SettingsMotionReady, SwapLabel } from './SettingsRow';
-// Painted as a CSS mask, not rendered as an <img>: the asset is a white
-// monochrome glyph, so on the light theme's pale plaque an <img> would be
-// invisible. See `.natively-key-mark` in index.css.
-import nativelyLogo from '../../assets/logo.webp';
 import { isTrialClaimedLocally, markTrialClaimedLocally } from '../../lib/trialCampaign.mjs';
+import { trialRefusal } from '../../lib/trial/trialStart.mjs';
+import { CHECKOUT_URLS } from '../../config/urls';
+import { KeyResendHelp, KeyResendLink } from './KeyResendHelp';
+import { BillingCycleSwitch, PLANS_VIEWS, type PlansView } from '../ui/BillingCycleSwitch';
+import { StaticPrice } from '../ui/StaticPrice';
+import './apiTier.css';
+import { plansVisit } from '../../lib/funnel/plansVisit.mjs';
+import { withUpgradeLink, isCheckoutUrl, planChangeNote, carryLine, isYearlyLocked, heldPackNote, canUpgradeYearlyTo, formatCharge } from '../../lib/planChangeCopy.mjs';
+import type { NativelyPackKeyState } from '../../types/nativelyUsage';
+import { usePlansSeen } from '../../lib/funnel/usePlansSeen';
+import {
+  apiPlanLabel, endedPackFromRefusal, formatMeetingTime, isPackPlan, packStatus, PRO_PACKS, YEARLY_MONTHS_FREE,
+  type BillingCycle, type PackStatus,
+} from '../../lib/apiPlans.mjs';
 import {
   formatCompact, formatMeter, formatUsd, normalizeQuota, TRIAL_FALLBACK_LIMITS,
-  type NativelyQuota, type NativelyPlanLimits, type TrialUsage, type TrialLimits, type UsageMeter,
+  type NativelyQuota, type NativelyPlanLimits, type NativelyUsageResponse, type TrialUsage, type TrialLimits, type UsageMeter,
 } from '../../types/nativelyUsage';
 
 // ─── Types ───────────────────────────────────────────────────
@@ -45,12 +57,15 @@ interface UsageData {
   quota: NativelyQuota;
   /** The plan row the server enforced. Absent on a cache written by an older build. */
   limits?: NativelyPlanLimits;
+  /** 'monthly' | 'yearly' | 'pack'. Absent from servers and caches before 2026-11-06. */
+  billing_period?: NativelyUsageResponse['billing_period'];
+  /** A Pro pack's hours and use-by date; null on every other plan. */
+  pack?: NativelyUsageResponse['pack'];
+  /** Credit a plan change carried over (already in `limits`); null or absent when none. */
+  carry?: NativelyUsageResponse['carry'];
 }
 
-const PLAN_STANDARD_URL = 'https://checkout.dodopayments.com/buy/pdt_0NbFixGmD8CSeawb5qvVl';
-const PLAN_PRO_URL = 'https://checkout.dodopayments.com/buy/pdt_0NcM6Aw0IWdspbsgUeCLA';
-const PLAN_MAX_URL = 'https://checkout.dodopayments.com/buy/pdt_0NcM7JElX4Af6LNVFS1Yf';
-const PLAN_ULTRA_URL = 'https://checkout.dodopayments.com/buy/pdt_0NcM7rC2kAb69TFKsZnUU';
+// Checkout links live in src/config/urls.ts, monthly and yearly side by side.
 const MASKED_NATIVELY_KEY = '•'.repeat(24);
 
 // Last-known usage, remembered across tab switches AND app restarts.
@@ -131,17 +146,20 @@ function setUsageCache(next: UsageData | null): void {
 // literal means the chooser still renders something sensible offline or before
 // the catalog arrives; letting it be the only value is what allowed the prices
 // and allowances in this file to drift away from the ones actually charged.
-const PLANS = [
+export const PLANS = [
   {
     id: 'natively_api_standard_monthly',
     name: 'Standard',
     planKey: 'standard',
     price: '$8',
-    url: PLAN_STANDARD_URL,
+    // 10x monthly: two months free. The allowance still refills every month.
+    yearlyPrice: '$80',
+    url: CHECKOUT_URLS.apiStandard,
+    yearlyUrl: CHECKOUT_URLS.apiStandardYearly,
     badgeText: 'Basic',
     includesPro: false,
     description: 'Essential transcription and AI requests for light, everyday use.',
-    note: 'Does not include Natively Pro desktop app license. Custom API key usage is supported.',
+    note: 'Does not include the Natively Pro desktop app license. Your own API keys still work.',
     // The qualitative ladder (light -> regular -> high -> continuous) stays: it
     // is what a buyer skims. The EXACT allowances now render underneath it from
     // GET /v1/plans — see PlanAllowances.
@@ -163,16 +181,19 @@ const PLANS = [
     name: 'Pro',
     planKey: 'pro',
     price: '$15',
-    url: PLAN_PRO_URL,
+    // 10x monthly: two months free. The allowance still refills every month.
+    yearlyPrice: '$150',
+    url: CHECKOUT_URLS.apiPro,
+    yearlyUrl: CHECKOUT_URLS.apiProYearly,
     badgeText: 'Recommended',
     includesPro: true,
     description: 'The full Natively Pro app plus API usage for daily work.',
-    note: 'Includes a full Natively Pro desktop app license for the duration of subscription.',
+    note: 'Includes the full Natively Pro desktop app license while you are subscribed.',
     features: [
       'Daily professional AI usage',
       'Regular meeting transcription',
       'Frequent web searches',
-      'Full Natively Pro app features included',
+      'Natively Pro features',
     ],
   },
   {
@@ -180,16 +201,19 @@ const PLANS = [
     name: 'Max',
     planKey: 'max',
     price: '$25',
-    url: PLAN_MAX_URL,
-    badgeText: 'Best Value',
+    // 10x monthly: two months free. The allowance still refills every month.
+    yearlyPrice: '$250',
+    url: CHECKOUT_URLS.apiMax,
+    yearlyUrl: CHECKOUT_URLS.apiMaxYearly,
+    badgeText: 'Best value',
     includesPro: true,
-    description: 'Higher volume for developers and teams doing more each month.',
-    note: 'Includes a full Natively Pro desktop app license for the duration of subscription.',
+    description: 'Higher volume for developers and teams doing more.',
+    note: 'Includes the full Natively Pro desktop app license while you are subscribed.',
     features: [
       'High-volume AI usage',
       'Heavy meeting transcription',
       'High-volume web searches',
-      'Full Natively Pro app features included',
+      'Natively Pro features',
     ],
   },
   {
@@ -197,31 +221,125 @@ const PLANS = [
     name: 'Ultra',
     planKey: 'ultra',
     price: '$35',
-    url: PLAN_ULTRA_URL,
-    badgeText: 'Heavy Users',
+    // 10x monthly: two months free. The allowance still refills every month.
+    yearlyPrice: '$350',
+    url: CHECKOUT_URLS.apiUltra,
+    yearlyUrl: CHECKOUT_URLS.apiUltraYearly,
+    badgeText: 'For heavy users',
     includesPro: true,
-    description: 'For continuous recording and the heaviest daily usage.',
-    note: 'Includes a full Natively Pro desktop app license for the duration of subscription.',
+    description: 'For heavy daily use and long meeting days.',
+    note: 'Includes the full Natively Pro desktop app license while you are subscribed.',
     features: [
-      'Maximum AI usage, all-day',
-      'Continuous recording & transcription',
-      'Maximum web searches',
-      'Full Natively Pro app features included',
+      'Very high AI usage',
+      'Very heavy meeting transcription',
+      'Very high-volume web searches',
+      'Natively Pro features',
+    ],
+  },
+  {
+    // Unlimited (Evin, 2026-12-04): all-day meetings and all-day AI usage under
+    // the fair use policy. The card names no hours (Evin); the ceiling is the
+    // server's (natively-api lib/plans.js, PLANS.unlimited).
+    id: 'natively_api_unlimited_monthly',
+    name: 'Unlimited',
+    planKey: 'unlimited',
+    price: '$45',
+    // 10x monthly: two months free. The allowance still refills every month.
+    yearlyPrice: '$450',
+    url: CHECKOUT_URLS.apiUnlimited,
+    yearlyUrl: CHECKOUT_URLS.apiUnlimitedYearly,
+    badgeText: 'Unlimited meetings',
+    includesPro: true,
+    description: 'All-day meetings and all-day AI usage, under our fair use policy.',
+    note: 'Includes the full Natively Pro desktop app license while you are subscribed.',
+    features: [
+      'All-day meetings',
+      'All-day AI usage',
+      "3x Ultra's web searches",
+      'Natively Pro features',
     ],
   },
 ] as const;
 
-// Picks a glyph for a feature row from the feature's OWN wording. The
-// references all use characterful, varied icons rather than one repeated
-// tick, and a per-row icon is what stops a feature list reading as a generic
-// bulleted list. This is presentation only — it classifies the existing
-// PLANS[].features strings and asserts nothing they do not already say.
-function pickFeatureIcon(feature: string) {
-    const f = feature.toLowerCase();
-    if (f.includes('transcription') || f.includes('recording')) return Mic;
-    if (f.includes('search')) return Search;
-    if (f.includes('pro app')) return Layers;
-    return Sparkles; // the AI-usage rows
+// ─── Website tier look ───────────────────────────────────────
+// The plan card and the two packs are drawn as the website's pricing tiers
+// (natively-website src/components/PricingSection.tsx `Tier`, the anatomy
+// Unlock Pro already uses in upgrade/UnlockProPlans.tsx): a mesh band with the
+// tier's motif, a price card floating back up over it, and a tray of what is
+// included. The colours, meshes and both themes live in index.css under
+// `.api-tier`; this only says which mesh and motif each tier wears.
+//
+// One lavender family, deepening with the tier, replaced the four-hue fill
+// ladder (teal / azure / amethyst / cherry) on 2026-11-09. Pro keeps the one
+// saturated band and the lavender button, because it is the recommended plan.
+export type TierMesh = 'standard' | 'pro' | 'max' | 'ultra' | 'unlimited';
+export type TierPattern = 'dots' | 'rings' | 'grid' | 'sun';
+
+const TIER_LOOK: Record<string, { mesh: TierMesh; pattern: TierPattern }> = {
+  standard: { mesh: 'standard', pattern: 'dots' },
+  pro: { mesh: 'pro', pattern: 'rings' },
+  max: { mesh: 'max', pattern: 'rings' },
+  ultra: { mesh: 'ultra', pattern: 'grid' },
+  unlimited: { mesh: 'unlimited', pattern: 'sun' },
+};
+
+// The website's per-tier motifs, copied from UnlockProPlans.tsx `motif` and
+// held still (no hover drift). Strokes read --tier-line / --tier-dot /
+// --tier-accent, so the CSS re-tints them per theme and for the Pro band.
+const motifFade = (angle: string, stop: string): React.CSSProperties => ({
+  maskImage: `linear-gradient(${angle}, #000 0%, transparent ${stop})`,
+  WebkitMaskImage: `linear-gradient(${angle}, #000 0%, transparent ${stop})`,
+});
+const TIER_MOTIF: Record<TierPattern, React.CSSProperties[]> = {
+  dots: [
+    { inset: -24, backgroundImage: 'radial-gradient(var(--tier-dot) 1px, transparent 1px)', backgroundSize: '11px 11px', ...motifFade('115deg', '62%') },
+    { right: -40, top: -48, width: 140, height: 140, borderRadius: '50%', border: '1px solid var(--tier-line)' },
+    { right: -14, top: -22, width: 88, height: 88, borderRadius: '50%', border: '1px dashed var(--tier-line)' },
+  ],
+  rings: [
+    { right: -30, top: -50, width: 120, height: 120, borderRadius: '50%', background: 'radial-gradient(closest-side, rgba(255,255,255,0.38), rgba(255,255,255,0))' },
+    { right: -64, top: -80, width: 210, height: 210, borderRadius: '50%', border: '1px solid var(--tier-line)' },
+    { right: -40, top: -56, width: 150, height: 150, borderRadius: '50%', border: '1px solid var(--tier-line)' },
+    { right: -16, top: -36, width: 92, height: 92, borderRadius: '50%', border: '1px solid var(--tier-line)' },
+  ],
+  // Unlimited (2026-12-04): a sun rising in the corner, its rays fanning
+  // over the band: all day. The same drawing as the website's "sun".
+  sun: [
+    {
+      inset: -24,
+      backgroundImage: 'repeating-conic-gradient(from 0deg at 90% 6%, var(--tier-line) 0deg 1.2deg, transparent 1.2deg 9deg)',
+      ...motifFade('225deg', '70%'),
+    },
+    { right: -20, top: -28, width: 84, height: 84, borderRadius: '50%', background: 'radial-gradient(closest-side, var(--tier-sun, rgba(255,255,255,0.9)), rgba(255,255,255,0))' },
+    { right: -48, top: -56, width: 140, height: 140, borderRadius: '50%', border: '1px dashed var(--tier-dot)' },
+  ],
+  grid: [
+    {
+      inset: -24,
+      backgroundImage: 'linear-gradient(var(--tier-line) 1px, transparent 1px), linear-gradient(90deg, var(--tier-line) 1px, transparent 1px)',
+      backgroundSize: '20px 20px', ...motifFade('125deg', '66%'),
+    },
+    // Two cells of the grid, filled, like days marked on a calendar.
+    { left: 137, top: 17, width: 19, height: 19, background: 'var(--tier-accent)' },
+    { left: 157, top: 37, width: 19, height: 19, background: 'var(--tier-accent)', opacity: 0.55 },
+    { right: -32, top: -40, width: 104, height: 104, borderRadius: 18, transform: 'rotate(38deg)', border: '1px solid var(--tier-dot)' },
+    { right: -8, top: -16, width: 56, height: 56, borderRadius: 11, transform: 'rotate(38deg)', border: '1px solid var(--tier-dot)' },
+  ],
+};
+
+/** The band at the top of a tier card: its mesh, its motif, name and badge. */
+export function TierBand({ mesh, pattern, name, badge }: { mesh: TierMesh; pattern: TierPattern; name: string; badge?: string }) {
+  return (
+    <div className="api-tier-band" data-mesh={mesh} data-pattern={pattern}>
+      {TIER_MOTIF[pattern].map((style, i) => (
+        <span key={i} aria-hidden="true" className="api-tier-motif" style={style} />
+      ))}
+      <div className="api-tier-band-row">
+        <span className="api-tier-name">{name}</span>
+        {badge && <span className="api-tier-badge">{badge}</span>}
+      </div>
+    </div>
+  );
 }
 
 // cardSlideLeftVariants / cardSlideRightVariants / cardCtaVariants were removed
@@ -233,13 +351,24 @@ function pickFeatureIcon(feature: string) {
 // Odometer price: each digit is a reel of 0-9 that rolls to its value. The
 // card body is keyed by plan, so this mounts fresh on every switch; it starts
 // on the previous plan's figure and rolls to the new one on the next frame.
-// The tens reel collapses to zero width for single-digit prices ($8).
-// Two reels cover whole dollars under $100 only; any other label (cents, $100+)
-// is shown as plain text rather than a reel parked between digits.
+// The Monthly / Yearly switch keeps the card mounted, so there the reels roll
+// in place ($15 -> $150).
+// Three reels cover whole dollars up to $999 (yearly Ultra is $350). A leading
+// reel collapses to zero width when the price has fewer digits ($8, $80).
+// Any other label (cents, $1000+) is shown as plain text rather than a reel
+// parked between digits.
 const PRICE_DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 const PRICE_ROLL_EASE = 'cubic-bezier(0.23, 1, 0.32, 1)';
+/** A yearly price label as its monthly share, "$150" -> "$12.50". Null for a
+ *  label it cannot read, so the card falls back to "$150 / year". */
+function perMonthOfYearly(label: string): string | null {
+  const m = /^\$(\d+(?:\.\d+)?)$/.exec(label);
+  return m ? `$${(Number(m[1]) / 12).toFixed(2)}` : null;
+}
+/** Yearly's saving as a percent of twelve monthly payments: 2 of 12 → 17. */
+const YEARLY_SAVE_PERCENT = Math.round((YEARLY_MONTHS_FREE / 12) * 100);
 const reelDollars = (label: string): number | null => {
-  const m = /^\$(\d{1,2})$/.exec(label);
+  const m = /^\$(\d{1,3})$/.exec(label);
   return m ? Number(m[1]) : null;
 };
 
@@ -248,12 +377,17 @@ function RollingPrice({ price, from }: { price: string; from: string }) {
   const value = reelDollars(price);
   const [shown, setShown] = useState(reduceMotion ? value : reelDollars(from) ?? value);
   useEffect(() => {
+    // A hidden page gets no frames, so the reels would sit on the old figure (a
+    // pack showing the plan's $8) until it is shown. Nobody sees a roll there.
+    if (document.visibilityState === 'hidden') { setShown(value); return; }
     const id = requestAnimationFrame(() => setShown(value));
     return () => cancelAnimationFrame(id);
   }, [value]);
 
-  if (value === null || shown === null) return <>{price}</>;
-  const tens = Math.floor(shown / 10);
+  // A price the reels cannot show ("$12.50") keeps the reels' line height.
+  if (value === null || shown === null) return <StaticPrice price={price} />;
+  const hundreds = Math.floor(shown / 100);
+  const tens = Math.floor(shown / 10) % 10;
   const reel = (digit: number, delayMs: number) => (
     <span style={{ display: 'inline-block', height: '1em', overflow: 'hidden' }}>
       <span
@@ -270,22 +404,27 @@ function RollingPrice({ price, from }: { price: string; from: string }) {
       </span>
     </span>
   );
+  // A leading reel: present only while the price has that many digits.
+  const leading = (shownNow: boolean, digit: number, delayMs: number) => (
+    <span
+      aria-hidden="true"
+      style={{
+        display: 'inline-block',
+        overflow: 'hidden',
+        width: shownNow ? '1ch' : 0,
+        opacity: shownNow ? 1 : 0,
+        transition: reduceMotion ? 'none' : `width 450ms ${PRICE_ROLL_EASE}, opacity 300ms`,
+      }}
+    >
+      {reel(digit, delayMs)}
+    </span>
+  );
 
   return (
     <span role="img" aria-label={`$${value}`} style={{ display: 'inline-flex' }}>
       <span aria-hidden="true">$</span>
-      <span
-        aria-hidden="true"
-        style={{
-          display: 'inline-block',
-          overflow: 'hidden',
-          width: tens ? '1ch' : 0,
-          opacity: tens ? 1 : 0,
-          transition: reduceMotion ? 'none' : `width 450ms ${PRICE_ROLL_EASE}, opacity 300ms`,
-        }}
-      >
-        {reel(tens, 0)}
-      </span>
+      {leading(shown >= 100, hundreds, 0)}
+      {leading(shown >= 10, tens, 20)}
       <span aria-hidden="true">{reel(shown % 10, 40)}</span>
     </span>
   );
@@ -571,7 +710,7 @@ function ActiveTrialCard({ expiresAt, onOptions }: { expiresAt: string; onOption
   return (
     <div>
       <SectionLabel>Free trial active</SectionLabel>
-      <Card className="natively-key-card">
+      <Card>
         <div className="px-4 py-4">
           <div className="flex items-center gap-3">
             <div className="min-w-0 flex-1">
@@ -638,10 +777,12 @@ function CtaLabel({ id, children }: { id: string; children: React.ReactNode }) {
   );
 }
 
+// Every container in this tab wears the `natively-key-card` plaque, so none of
+// them falls back to the grey item surface in light theme.
 function Card({ children, className = '' }: { children: React.ReactNode; className?: string }) {
   return (
     <div
-      className={`bg-bg-item-surface rounded-2xl border border-border-subtle overflow-hidden ${className}`}
+      className={`natively-key-card bg-bg-item-surface rounded-2xl border border-border-subtle overflow-hidden ${className}`}
     >
       {children}
     </div>
@@ -686,6 +827,260 @@ function trialMeter(used: number, limit: number, unit: UsageMeter['unit']): Usag
     visual_percent: Math.min(100, Math.max(0, Number(percent.toFixed(1)))),
     unit,
   };
+}
+
+// The Monthly / Yearly switch is shared with the end-of-trial card:
+// ../ui/BillingCycleSwitch.tsx.
+
+// ─── Plan rail ───────────────────────────────────────────────
+// The four plans in one row that scrolls sideways, about two cards wide with
+// the next one peeking in. It advances one card every few seconds and wraps
+// back to the first. It holds still only while someone is using it: the
+// pointer over a card, a scroll of their own (for a few seconds after), or
+// keyboard focus inside it. It also skips turns nobody can see (window
+// hidden) and never moves under reduced motion.
+const RAIL_STEP_MS = 3500;
+/** How long each yearly price face ("/ month", "/ year") stays up. */
+const YEARLY_FACE_MS = 3000;
+const RAIL_RESUME_AFTER_MS = 6000;
+
+function PlanRail({ children }: { children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const reduceMotion = useReducedMotion();
+  const [edge, setEdge] = useState<'start' | 'middle' | 'end'>('start');
+  // Funnel (plans_visit): the plan row was on screen, and which of its cards.
+  // railOnScreen gates the card count: the row keeps rotating while scrolled
+  // out of view or folded inside a closed "Change plan", and cards turning
+  // past there were never seen.
+  const railOnScreenRef = useRef(false);
+  const seenRef = usePlansSeen(() => plansVisit.seen('api_plans'), (onScreen) => {
+    railOnScreenRef.current = onScreen;
+    if (onScreen) countCardsRef.current();
+  });
+  const railRef = useCallback((el: HTMLDivElement | null) => { ref.current = el; seenRef(el); }, [seenRef]);
+  const countCardsRef = useRef(() => {});
+  countCardsRef.current = () => {
+    const rail = ref.current;
+    if (!rail || !railOnScreenRef.current) return;
+    // A card counts once most of its width sits inside the row's window.
+    const box = rail.getBoundingClientRect();
+    rail.querySelectorAll<HTMLElement>('[data-tier]').forEach((card) => {
+      const r = card.getBoundingClientRect();
+      const inside = Math.min(r.right, box.right) - Math.max(r.left, box.left);
+      if (r.width > 0 && inside >= r.width * 0.6 && card.dataset.tier) plansVisit.card(card.dataset.tier);
+    });
+  };
+  useEffect(() => plansVisit.onStart(() => countCardsRef.current()), []);
+
+  useEffect(() => {
+    const rail = ref.current;
+    if (!rail) return;
+    let hovered = false;
+    let focused = false;
+    let heldUntil = 0;
+
+    const updateEdge = () => {
+      const max = rail.scrollWidth - rail.clientWidth;
+      setEdge(rail.scrollLeft <= 2 ? 'start' : rail.scrollLeft >= max - 2 ? 'end' : 'middle');
+    };
+    // The person's own scrolling is read from their input (wheel and
+    // trackpad, a drag, arrow keys), never from scroll events, so the
+    // rail's own smooth scroll can never be mistaken for it.
+    const hold = () => { heldUntil = Date.now() + RAIL_RESUME_AFTER_MS; };
+    // plans_visit's rail_scrolled: the row actually moved sideways AND the
+    // person had just pushed it that way (a sideways wheel or trackpad swipe,
+    // a drag, an arrow key). A click on a Get button, the page scrolling up and
+    // down under the pointer, and the row's own rotation do not count.
+    let pushedAt = -Infinity;
+    let autoUntil = 0;
+    let lastLeft = rail.scrollLeft;
+    let dragging = false;
+    const pushed = () => { pushedAt = Date.now(); };
+    const onWheel = (e: WheelEvent) => { hold(); if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) pushed(); };
+    const onPointerDown = () => { hold(); dragging = true; };
+    const onPointerMove = () => { if (dragging) pushed(); };
+    const onPointerUp = () => { dragging = false; };
+    const onKeyDown = (e: KeyboardEvent) => { hold(); if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') pushed(); };
+    const onRailScroll = () => {
+      updateEdge();
+      const moved = rail.scrollLeft !== lastLeft;
+      lastLeft = rail.scrollLeft;
+      if (moved && Date.now() >= autoUntil && Date.now() - pushedAt < 800) plansVisit.railScrolled();
+      countCardsRef.current();
+    };
+    const onEnter = () => { hovered = true; };
+    const onLeave = () => { hovered = false; };
+    // Keyboard focus only: a mouse click on a Get button leaves focus inside
+    // the rail, and that alone must not stop the rotation for good.
+    const onFocusIn = (e: FocusEvent) => { focused = (e.target as Element | null)?.matches?.(':focus-visible') ?? false; };
+    const onFocusOut = (e: FocusEvent) => { if (!rail.contains(e.relatedTarget as Node | null)) focused = false; };
+
+    rail.addEventListener('scroll', onRailScroll, { passive: true });
+    rail.addEventListener('wheel', onWheel, { passive: true });
+    rail.addEventListener('pointerdown', onPointerDown);
+    rail.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    rail.addEventListener('touchstart', hold, { passive: true });
+    rail.addEventListener('keydown', onKeyDown);
+    rail.addEventListener('pointerenter', onEnter);
+    rail.addEventListener('pointerleave', onLeave);
+    rail.addEventListener('focusin', onFocusIn);
+    rail.addEventListener('focusout', onFocusOut);
+    updateEdge();
+
+    const timer = reduceMotion ? null : window.setInterval(() => {
+      if (hovered || focused || document.hidden || Date.now() < heldUntil) return;
+      const card = rail.firstElementChild as HTMLElement | null;
+      if (!card) return;
+      const gap = parseFloat(getComputedStyle(rail).columnGap) || 0;
+      const step = card.offsetWidth + gap;
+      const max = rail.scrollWidth - rail.clientWidth;
+      if (max <= 0) return;
+      autoUntil = Date.now() + 1200; // its own smooth scroll is not the person's
+      rail.scrollTo({ left: rail.scrollLeft >= max - 2 ? 0 : Math.min(rail.scrollLeft + step, max), behavior: 'smooth' });
+    }, RAIL_STEP_MS);
+
+    return () => {
+      if (timer !== null) window.clearInterval(timer);
+      rail.removeEventListener('scroll', onRailScroll);
+      rail.removeEventListener('wheel', onWheel);
+      rail.removeEventListener('pointerdown', onPointerDown);
+      rail.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      rail.removeEventListener('touchstart', hold);
+      rail.removeEventListener('keydown', onKeyDown);
+      rail.removeEventListener('pointerenter', onEnter);
+      rail.removeEventListener('pointerleave', onLeave);
+      rail.removeEventListener('focusin', onFocusIn);
+      rail.removeEventListener('focusout', onFocusOut);
+    };
+  }, [reduceMotion]);
+
+  return (
+    <div ref={railRef} className="api-tier-rail" data-edge={edge} role="list" aria-label="Natively API plans">
+      {children}
+    </div>
+  );
+}
+
+// ─── Hourly <-> Monthly / Yearly ──────────────────────────────
+// The swap between the four plans and the two packs, the same as the website's
+// pricing page (natively-website PricingSection.tsx, DISSOLVE): the old row
+// softens and sinks a touch and leaves the flow at once (popLayout); the new
+// cards settle out of a soft blur on a bounce-free spring, 60ms apart.
+const DISSOLVE = {
+  leave: { opacity: 0, scale: 0.985, filter: 'blur(6px)', transition: { duration: 0.22, ease: EASE_ENTER } },
+  from: { opacity: 0, scale: 0.97, y: 10, filter: 'blur(8px)' },
+  settle: (i: number) => ({
+    default: { type: 'spring' as const, duration: 0.65, bounce: 0, delay: 0.08 + i * 0.06 },
+    opacity: { duration: 0.45, ease: EASE_ENTER, delay: 0.08 + i * 0.06 },
+    filter: { duration: 0.5, ease: EASE_ENTER, delay: 0.08 + i * 0.06 },
+  }),
+};
+
+// ─── Pro packs ───────────────────────────────────────────────
+// Two one-time buys beside the subscriptions, drawn as small website tiers
+// like the plan card above: Light on the Max band, Heavy on the Ultra band.
+// The allowance is the product, so it gets the two rows; the rule that makes
+// a pack a pack (hours OR days, whichever first; Pro only while the AI and
+// transcription both run on Natively API, 2026-11-16) is said once, under both.
+// The Pro rule: electron/services/packs/packProRule.ts.
+const PACK_LOOK: Record<string, { mesh: TierMesh; pattern: TierPattern; blurb: string }> = {
+  pack_light: { mesh: 'max', pattern: 'dots', blurb: 'For an interview or two: a few hours of Pro, paid once.' },
+  pack_heavy: { mesh: 'ultra', pattern: 'grid', blurb: 'For a busy week of meetings, with no plan to cancel.' },
+};
+
+function ProPacks({ currentPlan, onBuy, arrive, rollFrom = [], changeNote }: { currentPlan?: string; onBuy: (url: string) => void; arrive: (i: number) => object; rollFrom?: readonly string[]; changeNote?: string | null }) {
+  const urls: Record<string, string> = { pack_light: CHECKOUT_URLS.packLight, pack_heavy: CHECKOUT_URLS.packHeavy };
+  const current = currentPlan?.toLowerCase();
+  // Funnel (plans_visit): the packs were on screen during this visit.
+  const seenRef = usePlansSeen(() => plansVisit.seen('packs'));
+  return (
+    <div ref={seenRef}>
+      <div className="grid grid-cols-2 gap-3">
+        {PRO_PACKS.map((p, i) => {
+          // Another pack adds hours to the one running, so the owner of a pack
+          // is offered more time rather than a second identical card.
+          const owned = current === p.id;
+          const look = PACK_LOOK[p.id] ?? PACK_LOOK.pack_light;
+          return (
+            <motion.section key={p.id} data-pack={p.id} aria-label={p.name} className="api-tier api-tier-card" {...arrive(i)}>
+              <TierBand mesh={look.mesh} pattern={look.pattern} name={p.name} badge={owned ? 'Your pack' : undefined} />
+              <div className="api-tier-well">
+                <p className="api-tier-blurb">{look.blurb}</p>
+                <p className="api-tier-price">
+                  {/* The plans' odometer: it rolls from the plan price this card replaced, and sets the same line height, so a pack and a plan match. */}
+                  <span className="api-tier-amount"><RollingPrice price={`$${p.price}`} from={rollFrom[i] ?? `$${p.price}`} /></span>
+                  <span className="api-tier-per">once</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onBuy(urls[p.id])}
+                  aria-label={`${owned ? 'Add hours with' : 'Buy'} the ${p.name}, $${p.price} once. Opens checkout`}
+                  className="api-tier-cta"
+                >
+                  {owned ? 'Add hours' : `Buy ${p.name}`} <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </div>
+              <ul className="api-tier-tray">
+                <li><Check size={14} strokeWidth={2} aria-hidden="true" /><span><b>{p.hours} hours</b> of live meetings</span></li>
+                <li><Check size={14} strokeWidth={2} aria-hidden="true" /><span>Use within <b>{p.days} days</b></span></li>
+                {/* Four lines and a two-line blurb, like a plan card, so a pack
+                    stands exactly as tall when Hourly swaps them (Evin, 2026-11-10). */}
+                <li><Check size={14} strokeWidth={2} aria-hidden="true" /><span>AI, transcription and search</span></li>
+                <li><Check size={14} strokeWidth={2} aria-hidden="true" /><span>Natively Pro features</span></li>
+              </ul>
+            </motion.section>
+          );
+        })}
+      </div>
+      <p className="text-[11px] text-text-tertiary px-1 mt-2 leading-snug">
+        Pay once, nothing renews. A pack ends when its hours or days run out. More packs add hours.
+      </p>
+      <p data-pack-provider-rule className="text-[11px] text-text-tertiary px-1 leading-snug">
+        Pro works only while AI and transcription both use Natively API. Switch either to another provider and Pro turns off;
+        the pack still covers the part on Natively API.
+      </p>
+      {/* What buying a pack does to THIS key (natively-api lib/planChange.js). */}
+      {changeNote && <p data-plan-change-note className="text-[11px] text-text-tertiary px-1 leading-snug">{changeNote}</p>}
+    </div>
+  );
+}
+
+// ─── Pack meeting time ───────────────────────────────────────
+// A pack is sold in hours of meetings, so that is its first row: time left
+// against time bought. Same markup as ResourceMeter's bar so it reads as one
+// of the card's rows.
+function PackMeetingTime({ status }: { status: PackStatus }) {
+  const left = status.secondsLeft;
+  const isHigh = status.hoursKnown && status.usedPercent >= 80;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Clock size={12} className="text-text-tertiary" strokeWidth={1.75} />
+          <span className="text-[12px] text-text-secondary truncate">Meeting time</span>
+        </div>
+        <span className={`text-[12px] tabular-nums shrink-0 ${isHigh || status.ended ? 'text-amber-500 font-medium' : 'text-text-tertiary'}`}>
+          {status.ended
+            ? (status.endedReason === 'hours_used' ? 'Hours used up' : 'Pack ended')
+            : status.hoursKnown && left != null
+              ? `${formatMeetingTime(left)} left of ${formatMeetingTime(status.secondsTotal)}`
+              : 'Until the use-by date'}
+        </span>
+      </div>
+      {status.hoursKnown && (
+        <div className="h-[6px] natively-meter-track">
+          <div
+            className={`natively-meter-fill transition-[width] duration-700 ease-out motion-reduce:transition-none ${
+              status.ended || status.usedPercent >= 100 ? 'natively-meter-fill--over' : isHigh ? 'natively-meter-fill--high' : ''
+            }`}
+            style={{ width: `${status.usedPercent}%` }}
+          />
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ─── Price ───────────────────────────────────────────────────
@@ -739,6 +1134,9 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
   const cachedKeyKnown = !!usageCache;
   const [apiKey, setApiKey] = useState(() => (initialIsSaved || cachedKeyKnown ? MASKED_NATIVELY_KEY : ''));
   const [isSaved, setIsSaved] = useState(initialIsSaved || cachedKeyKnown);
+  // "Lost your key?" (KeyResendHelp): hidden until asked for.
+  const [resendOpen, setResendOpen] = useState(false);
+  const resendLinkRef = useRef<HTMLButtonElement>(null);
   const [isLoading, setIsLoading] = useState(!(initialIsSaved || cachedKeyKnown));
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -746,10 +1144,22 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
   // (server unwell). The main process keeps retrying; this just says so, instead
   // of showing a plan card with no Pro and no explanation (support, 2026-09-22).
   const [proNotice, setProNotice] = useState<string | null>(null);
+  // The connection check found something it could not fix: offer the opt-in report.
+  const [diagOffer, setDiagOffer] = useState(false);
   // The retry succeeded in the background — the notice has done its job.
   useEffect(() => {
-    const off = window.electronAPI?.onLicenseStatusChanged?.((d) => { if (d?.isPremium) setProNotice(null); });
-    return () => { off?.(); };
+    const off = window.electronAPI?.onLicenseStatusChanged?.((d) => { if (d?.isPremium) { setProNotice(null); setDiagOffer(false); } });
+    // The connection check (main/connectivityWatcher) found why Natively could not
+    // be reached: say it in the same place, in plain words. A healed connection
+    // needs no notice; Pro turns on by itself.
+    // A finding that arrived while this panel was closed.
+    void window.electronAPI?.getLastConnectionNotice?.().then((d) => {
+      if (d && !d.healed && d.verdict !== 'reachable') { setProNotice((cur) => cur ?? d.message); setDiagOffer(true); }
+    }).catch(() => {});
+    const offDiag = window.electronAPI?.onConnectDiagnosis?.((d) => {
+      if (d && !d.healed && d.verdict !== 'reachable') { setProNotice(d.message); setDiagOffer(true); }
+    });
+    return () => { off?.(); offDiag?.(); };
   }, []);
   const [justSaved, setJustSaved] = useState(false);
   // Distinct from justSaved: a Dodo/Gumroad license key activates Pro but
@@ -769,6 +1179,66 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
   // read is disorienting, and it recreates itself every time this tab is
   // revisited (module state doesn't survive the SettingsOverlay unmount).
 
+  // Monthly / Yearly on the tier card. Monthly by default; a yearly subscriber
+  // opens on Yearly so their own plan reads as the active one.
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>(
+    () => (usageCache?.billing_period === 'yearly' ? 'yearly' : 'monthly'),
+  );
+  const keyBillingPeriod = usageData?.billing_period;
+  useEffect(() => {
+    if (keyBillingPeriod === 'yearly') setBillingCycle('yearly');
+  }, [keyBillingPeriod]);
+  // Yearly prices take turns, all four cards together: "$20.83 / month",
+  // then "$250 / year" (Evin, 2026-11-16). Each turn starts on the monthly
+  // share; it waits while the window is hidden.
+  const [yearlyFace, setYearlyFace] = useState<'month' | 'year'>('month');
+  useEffect(() => {
+    setYearlyFace('month');
+    if (billingCycle !== 'yearly') return;
+    const id = window.setInterval(() => {
+      if (!document.hidden) setYearlyFace((f) => (f === 'month' ? 'year' : 'month'));
+    }, YEARLY_FACE_MS);
+    return () => window.clearInterval(id);
+  }, [billingCycle]);
+  // Funnel (plans_visit): the switch's value, and again at each visit's start
+  // so a visit knows what it opened on. Only a press on the switch counts as
+  // a switch (onChange below); the move to Yearly for a yearly key does not.
+  // Hourly on the same switch shows the two Pro packs in the plans' place, as
+  // the website's pricing page does (Evin, 2026-11-10). A pack key opens on it.
+  const [packsView, setPacksView] = useState<boolean>(() => isPackPlan(usageCache?.plan));
+  const plansView: PlansView = packsView ? 'hourly' : billingCycle;
+  // Cards only dissolve in after a press on the switch, never on first paint.
+  const [viewSwitched, setViewSwitched] = useState(false);
+  // Hourly swaps the cards, so no price stays mounted to roll as Monthly /
+  // Yearly's do. The cards coming in roll from the prices they replace, slot
+  // by slot (Standard <-> Light, Pro <-> Heavy); a slot with nothing before it
+  // starts on its own price. Empty until the first switch: no roll on first paint.
+  const [priceFrom, setPriceFrom] = useState<readonly string[]>([]);
+  const choosePlansView = (next: PlansView) => {
+    if (next === plansView) return;
+    if (next === 'hourly') {
+      setPriceFrom(PLANS.map((p) => (billingCycle === 'yearly' ? p.yearlyPrice : p.price)));
+      setViewSwitched(true);
+      setPacksView(true);
+      return;
+    }
+    if (packsView) {
+      setPriceFrom(PRO_PACKS.map((p) => `$${p.price}`));
+      setViewSwitched(true);
+    } else {
+      // Monthly <-> Yearly swaps the price row, so its reels mount again: an
+      // earlier Hourly visit's pack prices must not roll in here.
+      setPriceFrom([]);
+    }
+    setPacksView(false);
+    plansVisit.cycleSwitched(next);
+    setBillingCycle(next);
+  };
+  const billingCycleRef = useRef(billingCycle);
+  billingCycleRef.current = billingCycle;
+  useEffect(() => { plansVisit.cycle(billingCycle); }, [billingCycle]);
+  useEffect(() => plansVisit.onStart(() => plansVisit.cycle(billingCycleRef.current)), []);
+
   const selectPlan = useCallback((newPlanId: string) => {
     setSelectedPlanId(prev => {
       setPrevPlanId(prev);
@@ -787,6 +1257,8 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
         selectPlan('natively_api_max_monthly');
       } else if (planName === 'ultra') {
         selectPlan('natively_api_ultra_monthly');
+      } else if (planName === 'unlimited') {
+        selectPlan('natively_api_unlimited_monthly');
       }
     }
   }, [usageData, selectPlan]);
@@ -892,7 +1364,8 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
     const { force = false, silent = false } = opts;
     if (!silent) setIsLoadingUsage(true);
     try {
-      const r = await window.electronAPI.getNativelyUsage(force);
+      // The SAVED key's plan: a pack standing in for it has its own row.
+      const r = await window.electronAPI.getNativelyUsage(force, 'main');
       // Normalized at the boundary, once, so every component below reads one
       // shape — including when the server is a build older than this one.
       const quota = r.ok ? normalizeQuota(r.quota) : null;
@@ -900,6 +1373,31 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
         const next = { ...r, quota } as UsageData;
         setUsageCache(next);
         setUsageData(next);
+      } else {
+        // A pack that has run out is refused like a switched-off key. Show it
+        // as ended ("Hours used up", Add hours on its card) over the last
+        // numbers, never the last numbers alone under a live-looking badge.
+        const ended = endedPackFromRefusal(r, usageCache);
+        if (ended) {
+          // No earlier answer this session (the app started after the pack
+          // ended): no meters to show, only the pack. Not normalizeQuota of an
+          // empty object, which is null for a quota with no meters; the card reads
+          // `quota.ai`. Every meter renders nothing when absent. readUsageCache
+          // drops this meter-less entry on the next launch, so it is refetched.
+          const base: UsageData = usageCache ?? {
+            plan: ended.plan ?? 'pack_light',
+            member_since: '',
+            quota: { resets_at: '' } as unknown as NativelyQuota,
+          };
+          const next: UsageData = {
+            ...base,
+            plan: ended.plan ?? base.plan,
+            billing_period: 'pack',
+            pack: ended.pack as UsageData['pack'],
+          };
+          setUsageCache(next);
+          setUsageData(next);
+        }
       }
     } catch {
       // no-op — see comment above
@@ -907,6 +1405,16 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
       if (!silent) setIsLoadingUsage(false);
     }
   }, []);
+
+  // The meeting clock found the pack used up, or its hours back: re-read it now
+  // rather than when this tab is next opened.
+  useEffect(() => {
+    const refresh = () => { void fetchUsage({ force: true, silent: true }); };
+    const off = window.electronAPI?.onPackEnded?.(refresh);
+    // Hours added mid-meeting: the ended card goes back to the live pack.
+    const offRenewed = window.electronAPI?.onPackRenewed?.(refresh);
+    return () => { off?.(); offRenewed?.(); };
+  }, [fetchUsage]);
 
   useEffect(() => {
     if (!isSaved || isLoading) return;
@@ -1049,26 +1557,12 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
         );
       }
       if (!res?.ok) {
-        if (res?.error === 'trial_ip_limit' || res?.error === 'trial_start_rate_limited') {
-          markTrialClaimedLocally(localStorage);
-          setTrialState({
-            active: false,
-            expired: true,
-            expiresAt: '',
-            startedAt: '',
-            usage: { ai: 0, ai_tokens: 0, stt_seconds: 0, search: 0 },
-          });
-          return;
-        }
-        // F-601 follow-up: `hardware_id_unavailable` had no mapping, so the raw
-        // snake_case code was shown to the user verbatim. It means the same thing
-        // to a user as invalid_hwid — the device ID could not be read — so it gets
-        // the same actionable message.
-        const msg =
-          res?.error === 'invalid_hwid' || res?.error === 'hardware_id_unavailable'
-            ? 'Could not read device ID. Restart the app and try again.'
-            : res?.error || 'Could not start trial. Try again.';
-        setTrialError(msg);
+        // Every refusal is a sentence, never the code (F-601 follow-up), and
+        // none of them is remembered against the device. "Too many trials from
+        // this network" and "too many attempts this hour" used to be recorded
+        // here as a used trial: the pane showed a trial that had ended for a
+        // device that never had one and would get one at home the next day.
+        setTrialError(trialRefusal(res?.error).message);
         return;
       }
 
@@ -1132,6 +1626,31 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
   // API key misrouted to licenseActivate reproduces a known half-activation
   // bug (Pro on, no credentials stored, no usage tracking), which is worse
   // than a license key misrouted the other way.
+  // A pack key held beside the saved monthly/yearly key (2026-11-17): its own
+  // row under the saved key's, and its own usage read. Main process decides
+  // when it is in use (services/packs/nativelyPackFallback.ts).
+  const [heldPack, setHeldPack] = useState<{ state: NativelyPackKeyState; usage: any } | null>(null);
+  const fetchHeldPack = useCallback(async (force = false) => {
+    const api = window.electronAPI;
+    if (!api?.getNativelyPackKey) return;
+    const state = await api.getNativelyPackKey().catch(() => null);
+    if (!state?.held) { setHeldPack(null); return; }
+    const usage = await api.getNativelyUsage(force, 'pack').catch(() => null);
+    setHeldPack({ state, usage });
+  }, []);
+  useEffect(() => {
+    void fetchHeldPack();
+    const off = window.electronAPI?.onNativelyPackFallbackChanged?.(() => {
+      void fetchHeldPack(true);
+      void fetchUsage({ force: true, silent: true });
+    });
+    return () => { off?.(); };
+  }, [fetchHeldPack, fetchUsage]);
+  const removeHeldPack = async () => {
+    const r = await window.electronAPI?.removeNativelyPackKey?.().catch(() => null);
+    if (r?.ok) setHeldPack(null);
+  };
+
   const handleSave = async () => {
     const trimmed = apiKey.trim();
     if (!trimmed || apiKey.includes('•')) return;
@@ -1152,6 +1671,9 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
         setIsSaved(true);
         setJustSaved(true);
         setTimeout(() => setJustSaved(false), 2500);
+        // A pack key held beside the plan's key (or a plan key that now holds
+        // the pack): the row under the key shows it.
+        void fetchHeldPack(true);
         // NOTE: do NOT also call setDefaultModel('natively') / setSttProvider('natively')
         // here. The main-process `set-natively-api-key` handler already auto-promotes
         // both the default model and the STT provider server-side (see
@@ -1244,6 +1766,14 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
     setUsageCache(null);
     try {
       await window.electronAPI.setNativelyApiKey('');
+      // A held pack key becomes the saved key when the plan's key is removed
+      // (set-natively-api-key does it): show it as saved, not as no key.
+      if (heldPack?.state.held) {
+        setHeldPack(null);
+        setApiKey('•'.repeat(24));
+        setIsSaved(true);
+        void fetchUsage({ force: true });
+      }
     } catch (e: any) {
       // The entrance/exit are declarative on `isSaved`, so the rollback animates
       // back in on the same curves without any extra work.
@@ -1255,14 +1785,66 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
     }
   };
 
-  const openExternal = (url: string) => {
-    (window.electronAPI as any)?.openExternal?.(url, { surface: 'api_settings' });
+  // Set when a checkout was opened from here: the next time this window gets
+  // focus back the plan is re-read, so a finished purchase shows at once (the
+  // key does not change, so nothing else would prompt a refresh).
+  const checkoutOpenedRef = useRef(false);
+  // Set while a checkout link is being signed (up to 2.5 s). A second click in
+  // that time is ignored: two checkout tabs paid twice are two charges.
+  const checkoutPendingRef = useRef(false);
+  // A yearly plan moving up a yearly tier in place: first click asks what it
+  // costs (nothing charged), second click pays exactly that.
+  const [yearlyUp, setYearlyUp] = useState<{ plan: string; amount?: number; currency?: string; busy?: boolean; done?: boolean; error?: string } | null>(null);
+  const yearlyUpgrade = async (planId: string) => {
+    const api = window.electronAPI?.nativelyYearlyUpgrade;
+    if (!api || yearlyUp?.busy) return;
+    const confirming = yearlyUp?.plan === planId && typeof yearlyUp.amount === 'number' && !yearlyUp.error;
+    setYearlyUp({ ...(yearlyUp?.plan === planId ? yearlyUp : {}), plan: planId, busy: true, error: undefined });
+    const r = await api(planId, confirming ? yearlyUp!.amount : undefined).catch(() => ({ ok: false, error: 'network_error' } as const));
+    const preview = 'preview' in r ? r.preview : null;
+    if (r.ok && 'changed' in r && r.changed) {
+      setYearlyUp({ plan: planId, done: true });
+      // The key moves when Dodo's plan_changed webhook reaches the server.
+      setTimeout(() => { void fetchUsage({ force: true, silent: true }); }, 4_000);
+      return;
+    }
+    if (r.ok && preview) { setYearlyUp({ plan: planId, amount: preview.amount, currency: preview.currency }); return; }
+    // amount_changed answers the new amount: show it, ask again.
+    setYearlyUp({ plan: planId, amount: preview?.amount, currency: preview?.currency, error: r.error || 'failed' });
   };
+  const openExternal = (url: string, family: 'pack' | 'plan' = 'plan') => {
+    const open = (target: string) => (window.electronAPI as any)?.openExternal?.(target, { surface: 'api_settings' });
+    if (!isCheckoutUrl(url) || !isSaved || !window.electronAPI?.getNativelyUpgradeLink) { plansVisit.opened(url); open(url); return; }
+    if (checkoutPendingRef.current) return;
+    checkoutPendingRef.current = true;
+    plansVisit.opened(url); // plans_visit counts it when it is a checkout link
+    checkoutOpenedRef.current = true;
+    // The signed token puts the purchase on THIS key even with another email.
+    // Any failure (offline, older server) opens the plain link; the server then
+    // matches the purchase by email.
+    window.electronAPI.getNativelyUpgradeLink(family)
+      .then((link) => open(withUpgradeLink(url, link)))
+      .catch(() => open(url))
+      .finally(() => { checkoutPendingRef.current = false; });
+  };
+  useEffect(() => {
+    const onFocus = () => {
+      if (!checkoutOpenedRef.current) return;
+      checkoutOpenedRef.current = false;
+      void fetchUsage({ force: true, silent: true });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [fetchUsage]);
 
   const isDirty = apiKey.length > 0 && !apiKey.includes('•') && !isSaved;
-  const planLabel = usageData?.plan
-    ? usageData.plan.charAt(0).toUpperCase() + usageData.plan.slice(1)
+  // "Pro", "Light pack" (pack_light), and "Pro · yearly" for a yearly key.
+  const planName = apiPlanLabel(usageData?.plan);
+  const planLabel = planName && usageData?.billing_period === 'yearly' ? `${planName} · yearly` : planName;
+  const keyPack = usageData && (usageData.billing_period === 'pack' || isPackPlan(usageData.plan))
+    ? packStatus(usageData.pack)
     : null;
+  const keyIsPack = !!usageData && (usageData.billing_period === 'pack' || isPackPlan(usageData.plan));
   const fmtDate = (iso: string) => {
     try {
       return new Date(iso).toLocaleDateString(undefined, {
@@ -1275,240 +1857,277 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
     }
   };
 
+  const usageRefreshButton = (
+    <button
+      onClick={() => fetchUsage({ force: true })}
+      disabled={isLoadingUsage}
+      title="Refresh"
+      aria-label="Refresh usage"
+      className="flex items-center justify-center w-5 h-5 rounded-md text-text-tertiary
+                    hover:text-text-secondary transition-colors duration-150 motion-reduce:transition-none
+                    disabled:opacity-40 cursor-pointer shrink-0"
+    >
+      <RefreshCw
+        size={11}
+        className={isLoadingUsage ? 'animate-spin' : ''}
+        strokeWidth={2}
+      />
+    </button>
+  );
+
+  // A card's arrival after Hourly is switched on or off: the website's dissolve.
+  const arrive = (i: number) =>
+    !viewSwitched
+      ? {}
+      : prefersReducedMotion
+        ? { initial: { opacity: 0 }, animate: { opacity: 1 }, transition: { duration: 0.15 } }
+        : {
+            initial: DISSOLVE.from,
+            animate: { opacity: 1, y: 0, scale: 1, filter: 'blur(0px)', transitionEnd: { filter: 'none' } },
+            transition: DISSOLVE.settle(i),
+          };
+
   const PlansCard = (
     // The hover handlers that used to live here only existed to pause a
     // setInterval that auto-rotated the tier selector every 4.5s. That
     // rotation is gone (it made the panel look like it was glitching
     // mid-transition), so there is nothing left to pause.
     <div className="space-y-3">
-      {/* Header. The "Pro, Max & Ultra include Natively Pro app" note that used
-          to sit opposite this label is gone: the tab header above the whole
-          section already states it, and each qualifying tier lists "Full
-          Natively Pro app features included" in its own feature rows. */}
-      <p className="text-[10px] font-semibold text-text-tertiary uppercase tracking-widest">
-        Choose a Plan
-      </p>
+      {/* No "Choose a Plan" label above the tier bar (removed 2026-10-24 at
+          Evin's request): the tier bar says it, and inside "Change plan" the
+          accordion's own title does. */}
 
-      {/* Segmented control selector tab bar */}
-      <div
-        role="tablist"
-        aria-label="Natively API plan tier"
-        className="natively-api-selector-bar grid grid-cols-4 relative p-1 bg-black/10 dark:bg-white/5 border border-white/5 rounded-2xl overflow-hidden"
-      >
-        {/* Active sliding pill */}
-        <div
-          aria-hidden="true"
-          className="natively-api-selector-pill-track absolute top-0 bottom-0 left-0 w-1/4 p-1 transition-transform duration-[250ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
-          style={{
-            transform: `translate3d(${
-              selectedPlanId === 'natively_api_standard_monthly' ? '0%' :
-              selectedPlanId === 'natively_api_pro_monthly' ? '100%' :
-              selectedPlanId === 'natively_api_max_monthly' ? '200%' :
-              '300%'
-            }, 0, 0)`
-          }}
-        >
-          {/* No `transition-all` here: the fill/shadow crossfade is declared
-              in index.css against the exact properties that change, so a
-              tier switch never animates layout-affecting ones. The slide is
-              on the track wrapper above and is untouched. */}
-          <div className={`w-full h-full natively-api-selector-pill rounded-xl ${
-            selectedPlanId === 'natively_api_standard_monthly' ? 'natively-api-selector-pill-standard' :
-            selectedPlanId === 'natively_api_pro_monthly' ? 'natively-api-selector-pill-pro' :
-            selectedPlanId === 'natively_api_max_monthly' ? 'natively-api-selector-pill-max' :
-            'natively-api-selector-pill-ultra'
-          }`} />
-        </div>
-        {(
-          [
-            { id: 'natively_api_standard_monthly', name: 'Standard', price: '$8/mo' },
-            { id: 'natively_api_pro_monthly', name: 'Pro', price: '$15/mo' },
-            { id: 'natively_api_max_monthly', name: 'Max', price: '$25/mo' },
-            { id: 'natively_api_ultra_monthly', name: 'Ultra', price: '$35/mo' },
-          ] as const
-        ).map((tab) => {
-          const isSel = selectedPlanId === tab.id;
-          // The price is the literal above, full stop. It used to prefer a
-          // `formattedPrice` from getNativelyPricing, whose /v1/pricing route
-          // was never built on the server — three months of a call that always
-          // 404'd and a fallback that always won. /v1/plans (planCatalog) is
-          // the live source that does exist, and it agrees with these figures.
-          const displayPrice = tab.price;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              id={`natively-api-tab-${tab.id}`}
-              aria-selected={isSel}
-              aria-controls="natively-api-tabpanel"
-              tabIndex={isSel ? 0 : -1}
-              onClick={() => {
-                selectPlan(tab.id);
-              }}
-              className={`natively-api-selector-tab ${isSel ? 'active' : ''}`}
-            >
-              <span className="tab-name">{tab.name}</span>
-              <span className="tab-price">{displayPrice}</span>
-            </button>
-          );
-        })}
+      {/* Monthly / Yearly. The same two-way switch as Overlay's "What meetings
+          open" (.surface-switch in index.css): one thumb sliding under two
+          labels. Centred with no note beside it: the price card's pill says
+          "2 months free" once Yearly is picked. */}
+      {/* Titled like the "Pro packs" and "Natively Pro" rows
+          below, so each group of cards on the tab has a name. */}
+      {/* Hourly | Monthly | Yearly, as on the website's pricing page: Hourly
+          shows the two Pro packs where the plans are. The title says which. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <p className="grid text-[11px] font-medium text-text-tertiary uppercase tracking-[0.07em]">
+          {(['Natively API plans', 'Pro packs'] as const).map((label) => {
+            const on = (label === 'Pro packs') === packsView;
+            return (
+              <span
+                key={label}
+                aria-hidden={!on}
+                className="col-start-1 row-start-1"
+                style={{
+                  opacity: on ? 1 : 0,
+                  transform: on || prefersReducedMotion ? 'none' : 'translateY(4px)',
+                  filter: on || prefersReducedMotion ? 'none' : 'blur(2px)',
+                  visibility: on ? 'visible' : 'hidden',
+                  transition: prefersReducedMotion
+                    ? 'none'
+                    : `opacity 150ms ease-in-out, transform 150ms ease-in-out, filter 150ms ease-in-out, visibility 0s linear ${on ? '0s' : '150ms'}`,
+                }}
+              >
+                {label}
+              </span>
+            );
+          })}
+        </p>
+        <BillingCycleSwitch value={plansView} onChange={choosePlansView} options={PLANS_VIEWS} showNote={false} align="start" />
       </div>
 
-      {/* Selected Plan Details Container (Double-Bezel Architecture) */}
-      {(() => {
-        const planOrder = [
-          'natively_api_standard_monthly',
-          'natively_api_pro_monthly',
-          'natively_api_max_monthly',
-          'natively_api_ultra_monthly',
-        ];
-        const prevIndex = planOrder.indexOf(prevPlanId);
-        const currentIndex = planOrder.indexOf(selectedPlanId);
-        const direction = currentIndex >= prevIndex ? 1 : -1;
+      <AnimatePresence mode="popLayout" initial={false}>
+      {packsView ? (
+        <motion.div key="packs" exit={prefersReducedMotion ? { opacity: 0, transition: { duration: 0.15 } } : DISSOLVE.leave}>
+          <ProPacks currentPlan={usageData?.plan} onBuy={(url: string) => openExternal(url, 'pack')} arrive={arrive} rollFrom={priceFrom} changeNote={isSaved && usageData ? planChangeNote(usageData, 'packs') : null} />
+        </motion.div>
+      ) : (
+      <motion.div key="plans" className="space-y-3" exit={prefersReducedMotion ? { opacity: 0, transition: { duration: 0.15 } } : DISSOLVE.leave}>
 
-        const plan = PLANS.find((p) => p.id === selectedPlanId)!;
-        const limits = planCatalog?.[plan.planKey];
-        const price = plan.price;
-        const prevPrice = PLANS.find((p) => p.id === prevPlanId)?.price ?? price;
-        // A verified-live Dodo link (all four checked 2026-09-08). These were
-        // the fallback behind getNativelyPricing; with that call removed they
-        // are simply the source, and changing a checkout link is now an app
-        // release. That was already the truth — it just looked otherwise.
-        const checkoutUrl = plan.url;
-        const currentPlan = usageData?.plan?.toLowerCase();
-        const rowPlan = plan.name.toLowerCase();
-        const isActive =
-          currentPlan === rowPlan ||
-          (rowPlan === 'standard' && currentPlan === 'starter');
-
-        return (
-          <div
-            className="natively-api-details-wrapper relative w-full"
-            role="tabpanel"
-            id="natively-api-tabpanel"
-            aria-labelledby={`natively-api-tab-${plan.id}`}
-          >
-            {/* A plain surface, deliberately: no cursor spotlight, press scale or
-                hover bloom. The blueprint grid (::before) is always shown. */}
-            <div
-              className={`natively-api-detail-card h-full w-full relative overflow-hidden natively-api-detail-card-${plan.name.toLowerCase()}`}
-              data-active={isActive ? "true" : "false"}
-              // No inline `transition` here on purpose. index.css already
-              // declares `transition: transform/box-shadow/border-color 180ms`
-              // with `!important` on `.natively-api-detail-card`, and an author
-              // !important declaration outranks a style-attribute one, so any
-              // inline transition string on this element is dead weight. It
-              // silently was for a long time: a 280ms value sat here doing
-              // nothing while the 180ms from CSS is what actually ran.
-              // `background-color` is in that list (250ms smooth-out), so the
-              // tier fill cross-fades on the tab pill's clock; the text
-              // crossfade is the AnimatePresence child below, a different element.
+      {/* All four plans as website pricing tiers, the same card and anatomy
+          as the two Pro packs below, in one sideways row that scrolls and
+          advances on its own (PlanRail). The price rolls in place when
+          Monthly / Yearly changes. */}
+      <PlanRail>
+        {PLANS.map((plan) => {
+          const yearly = billingCycle === 'yearly';
+          const price = yearly ? plan.yearlyPrice : plan.price;
+          const yearlyPerMonth = yearly ? perMonthOfYearly(plan.yearlyPrice) : null;
+          // A verified-live Dodo link (all four checked 2026-09-08); changing
+          // one is an app release. Yearly links are the 2026-11-06 products
+          // (src/config/urls.ts).
+          const checkoutUrl = yearly ? plan.yearlyUrl : plan.url;
+          const currentPlan = usageData?.plan?.toLowerCase();
+          const rowPlan = plan.name.toLowerCase();
+          // The tier AND the billing: a monthly Pro key looking at Yearly Pro is
+          // being offered something it does not have. A key from a server that
+          // predates billing_period is monthly.
+          const keyCycle = usageData?.billing_period === 'yearly' ? 'yearly' : 'monthly';
+          const isActive =
+            (currentPlan === rowPlan ||
+              (rowPlan === 'standard' && currentPlan === 'starter')) &&
+            keyCycle === billingCycle;
+          const look = TIER_LOOK[plan.planKey] ?? TIER_LOOK.standard;
+          return (
+            <motion.section
+              key={plan.id}
+              role="listitem"
+              aria-label={plan.name}
+              className="api-tier api-tier-card"
+              data-tier={plan.planKey}
+              data-active={isActive ? 'true' : 'false'}
+              {...arrive(PLANS.indexOf(plan))}
             >
-              <AnimatePresence custom={direction} initial={false}>
-                <motion.div
-                  key={selectedPlanId}
-                  custom={direction}
-                  variants={cardContainerVariants}
-                  initial="enter"
-                  animate="center"
-                  exit="exit"
-                  className="w-full h-full absolute top-0 left-0 px-5 pt-4 pb-4"
-                >
-                  {/* Two columns. The reference cards are single-column because
-                      they are ~300px wide; this one is 640px, and stacking
-                      name → description → price → features → CTA vertically
-                      there both wastes the width and forces the card ~80px
-                      taller. The reference's LOOK (quiet surface, one muted
-                      corner glow, saturation only on the CTA, low-contrast
-                      supporting text) is what matters and is preserved. */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5 h-full">
-                    {/* Left: identity, price, action */}
-                    <div className="flex flex-col">
-                      <div className="flex items-center gap-1.5 h-5">
-                        {plan.badgeText && (
-                          <span className="natively-api-fill-pill inline-flex items-center px-2 py-0.5 rounded-full text-[9.5px] font-semibold uppercase tracking-wider">
-                            {plan.badgeText}
-                          </span>
-                        )}
-                      </div>
-
-                      <h4 className="natively-api-on-fill mt-2.5 text-[17px] font-bold tracking-tight leading-none">
-                        {plan.name}
-                      </h4>
-                      <p className="natively-api-on-fill-dim text-[11px] mt-1.5 leading-snug">
-                        {plan.description}
-                      </p>
-
-                      {/* The one piece of high-contrast type. No per-tier
-                          colour — that lives in the corner glow and the CTA. */}
-                      <div className="mt-3 flex items-baseline gap-1.5">
+              {/* One badge on the row: Recommended on Pro, or Your plan on the
+                  one you have. The other three tags only restated the blurb. */}
+              <TierBand
+                mesh={look.mesh}
+                pattern={look.pattern}
+                name={plan.name}
+                badge={isActive ? 'Your plan' : plan.planKey === 'pro' ? plan.badgeText : undefined}
+              />
+              <div className="api-tier-well">
+                <p className="api-tier-blurb">{plan.description}</p>
+                {/* Yearly: "$12.50 / month" and "$150 / year" take turns in
+                    one cell (yearlyFace), so the price card keeps the packs'
+                    exact layout and height (Evin, 2026-11-16). The faces
+                    swap like the section title: 4px rise, 2px blur clearing;
+                    reduced motion keeps only the fade. Each face still rolls
+                    in from the price it replaced when arriving from the
+                    Hourly packs (priceFrom) — RollingPrice falls back to a
+                    static label on its own for a cents amount like $12.50. */}
+                {yearlyPerMonth ? (
+                  <p className="api-tier-price" style={{ display: 'grid', position: 'relative' }}>
+                    <span className="sr-only">{`${yearlyPerMonth} a month, billed ${plan.yearlyPrice} a year, ${YEARLY_MONTHS_FREE} months free`}</span>
+                    {([['month', yearlyPerMonth, '/ month'], ['year', plan.yearlyPrice, '/ year']] as const).map(([face, amount, per]) => {
+                      const on = yearlyFace === face;
+                      return (
                         <span
-                          className="natively-api-on-fill text-[38px] font-bold leading-none"
-                          style={{ fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.04em' }}
+                          key={face}
+                          aria-hidden="true"
+                          data-face={face}
+                          className="col-start-1 row-start-1 flex items-baseline gap-1 min-w-0"
+                          style={{
+                            opacity: on ? 1 : 0,
+                            transform: on || prefersReducedMotion ? 'none' : 'translateY(4px)',
+                            filter: on || prefersReducedMotion ? 'none' : 'blur(2px)',
+                            transition: `opacity ${on ? 250 : 150}ms ease-in-out, transform ${on ? 250 : 150}ms ease-in-out, filter ${on ? 250 : 150}ms ease-in-out`,
+                          }}
                         >
-                          <RollingPrice price={price} from={prevPrice} />
+                          <span className="api-tier-amount"><RollingPrice price={amount} from={priceFrom[PLANS.indexOf(plan)] ?? amount} /></span>
+                          <span className="api-tier-per">{per}</span>
                         </span>
-                        <span className="natively-api-on-fill-dim text-[12px] font-medium">/ month</span>
-                      </div>
-
-                      <div className="mt-auto pt-3">
-                        {isActive ? (
-                          <div className="w-full natively-api-active-tag text-center rounded-full text-[12.5px] font-semibold select-none flex items-center justify-center">
-                            Active Plan
-                          </div>
-                        ) : (
-                          <button
-                            onClick={() => {
-                              openExternal(checkoutUrl);
-                            }}
-                            className={`natively-api-pricing-cta ${
-                              plan.name === 'Pro'
-                                ? 'natively-api-pricing-cta-pro'
-                                : plan.name === 'Max'
-                                  ? 'natively-api-pricing-cta-max'
-                                  : plan.name === 'Ultra'
-                                    ? 'natively-api-pricing-cta-ultra'
-                                    : 'natively-api-pricing-cta-neutral'
-                            }`}
-                          >
-                            Get Started with {plan.name} <ArrowUpRight size={14} strokeWidth={2.5} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Right: what you get, all in low-contrast gray */}
-                    <div className="flex flex-col min-w-0">
-                      <p className="natively-api-on-fill-dim text-[9px] font-semibold uppercase tracking-[0.14em]">
-                        What's included
-                      </p>
-                      <div className="natively-api-body-rule h-px mt-2 mb-2.5" />
-                      <ul className="space-y-2">
-                        {plan.features.map((feature, i) => {
-                          const FeatureIcon = pickFeatureIcon(feature);
+                      );
+                    })}
+                    {/* Pinned to the corner. "Save 17%" beside the monthly
+                        share, which is wide ($12.50, $29.17) and ran into the
+                        longer label; "2 months free" beside the yearly price.
+                        Each swaps with its face (Evin, 2026-12-03). */}
+                    <span className="api-tier-yearly-save" aria-hidden="true">
+                      <span style={{ display: 'grid', justifyItems: 'end' }}>
+                        {([['month', `Save ${YEARLY_SAVE_PERCENT}%`], ['year', `${YEARLY_MONTHS_FREE} months free`]] as const).map(([face, label]) => {
+                          const on = yearlyFace === face;
                           return (
-                            <li key={i} className="natively-api-on-fill-dim flex items-center gap-2 text-[11px] leading-snug">
-                              <span className="natively-api-feature-badge shrink-0 w-[18px] h-[18px] rounded-full flex items-center justify-center">
-                                <FeatureIcon size={10} strokeWidth={2.2} />
-                              </span>
-                              <span className="min-w-0">{feature}</span>
-                            </li>
+                            <span
+                              key={face}
+                              data-face={face}
+                              className="col-start-1 row-start-1"
+                              style={{
+                                opacity: on ? 1 : 0,
+                                transform: on || prefersReducedMotion ? 'none' : 'translateY(4px)',
+                                filter: on || prefersReducedMotion ? 'none' : 'blur(2px)',
+                                transition: `opacity ${on ? 250 : 150}ms ease-in-out, transform ${on ? 250 : 150}ms ease-in-out, filter ${on ? 250 : 150}ms ease-in-out`,
+                              }}
+                            >
+                              {label}
+                            </span>
                           );
                         })}
-                      </ul>
-                      <p className="natively-api-on-fill-dim mt-auto pt-3 text-[10px] leading-snug opacity-80">
-                        {plan.note}
-                      </p>
-                    </div>
-                  </div>
-                </motion.div>
-              </AnimatePresence>
-            </div>
-          </div>
-        );
-      })()}
-
+                      </span>
+                    </span>
+                  </p>
+                ) : (
+                  <p className="api-tier-price">
+                    <span className="api-tier-amount">
+                      <RollingPrice price={price} from={priceFrom[PLANS.indexOf(plan)] ?? price} />
+                    </span>
+                    <span className="api-tier-per">{yearly ? '/ year' : '/ month'}</span>
+                  </p>
+                )}
+                {isActive ? (
+                  <div className="api-tier-cta" data-state="active">Your current plan</div>
+                ) : isSaved && canUpgradeYearlyTo(usageData, plan.planKey, billingCycle) ? (
+                  // Up a yearly tier on the same subscription: the first press
+                  // shows the charge (nothing billed), the second pays it.
+                  <button
+                    type="button"
+                    className="api-tier-cta"
+                    data-yearly-upgrade={plan.planKey}
+                    disabled={yearlyUp?.plan === plan.planKey && (yearlyUp.busy || yearlyUp.done)}
+                    onClick={() => { void yearlyUpgrade(plan.planKey); }}
+                  >
+                    {(() => {
+                      const s = yearlyUp?.plan === plan.planKey ? yearlyUp : null;
+                      if (s?.done) return 'Upgrading…';
+                      if (s?.busy) return '…';
+                      if (s && typeof s.amount === 'number' && s.currency) {
+                        return s.error === 'amount_changed' ? `Now ${formatCharge(s.amount, s.currency)} · Pay` : `Pay ${formatCharge(s.amount, s.currency)} now`;
+                      }
+                      if (s?.error) return 'Try again';
+                      return `Upgrade to ${plan.name}`;
+                    })()}
+                  </button>
+                ) : isSaved && isYearlyLocked(usageData) ? (
+                  // A yearly plan is not changed before its year is up (the
+                  // note under the row says how to move).
+                  <div className="api-tier-cta" data-state="locked">When your year ends</div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openExternal(checkoutUrl);
+                    }}
+                    aria-label={`Get ${plan.name}, ${price} ${yearly ? 'a year' : 'a month'}. Opens checkout`}
+                    className="api-tier-cta"
+                  >
+                    Get {plan.name} <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <ul className="api-tier-tray">
+                {plan.features.map((feature) => (
+                  <li key={feature}>
+                    <Check size={14} strokeWidth={2} aria-hidden="true" />
+                    <span>{feature}</span>
+                  </li>
+                ))}
+                {/* The one line the other three have and Standard does not,
+                    marked as missing so the cards compare at a glance. */}
+                {!plan.includesPro && (
+                  <li data-missing="true">
+                    <X size={14} strokeWidth={2} aria-hidden="true" />
+                    <span>
+                      <span className="sr-only">Not included: </span>Natively Pro features
+                    </span>
+                  </li>
+                )}
+              </ul>
+            </motion.section>
+          );
+        })}
+      </PlanRail>
+      {/* How a plan works, said once under the row, like the packs' note. */}
+      <p className="text-[11px] text-text-tertiary px-1 -mt-1 leading-snug">
+        A plan covers AI, voice, retrieval and research, with no keys of your own. Its allowance refills every
+        month{billingCycle === 'yearly' ? ', even when billed yearly' : ''}. Pro, Max, Ultra and Unlimited include Natively Pro.
+        Unlimited is all-day meetings and AI under our fair use policy, one meeting at a time.
+        Cancel anytime.
+      </p>
+      {/* What changing plan does to THIS key (natively-api lib/planChange.js). */}
+      {isSaved && usageData && (
+        <p data-plan-change-note className="text-[11px] text-text-tertiary px-1 leading-snug">
+          {planChangeNote(usageData, 'plans', billingCycle)}
+        </p>
+      )}
+      </motion.div>
+      )}
+      </AnimatePresence>
     </div>
   );
 
@@ -1556,10 +2175,46 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
           exit={{ opacity: 0, transition: { duration: INK.out, ease: EASE_LEAVE } }}
           transition={{ duration: INK.in, ease: EASE_ENTER, delay: prefersReducedMotion ? 0 : BEAT }}
         >
+        <div className="space-y-6">
         <ActiveTrialCard
           expiresAt={trialState.expiresAt}
           onOptions={() => setShowTrialModal(true)}
         />
+          {/* The usage sits under the clock, not under the plans: the card owns
+              the trial's time and this its allowance, so the two read as one
+              (Evin, 2026-11-10: it used to come after the whole plans section). */}
+          {/* ── Usage, for a TRIAL ────────────────────────────────────
+              A trial user never reached the section below: it is gated on
+              `usageData`, which comes from /v1/usage authenticated with a real
+              key, and a trial authenticates with `x-trial-token` against the
+              sentinel `__trial__` — so the whole usage table was simply absent
+              for exactly the people with the tightest allowances and the most
+              reason to watch them. The pills on the trial card show progress
+              bars; they do not show used-against-limit numbers.
+
+              Same ResourceMeter rows as the paid table, so the two read
+              identically. "this trial", not "this month": a trial does not
+              reset, it ends — the countdown for that is on the card above. */}
+          {trialState?.active && !trialState.expired && (
+            <div>
+              <SectionLabel>Usage this trial</SectionLabel>
+              <Card>
+                <div className="px-4 py-4 space-y-4">
+                  <ResourceMeter label="AI Usage" icon={Brain} meter={trialMeter(trialState.usage.ai_tokens ?? 0, trialState.limits?.ai_tokens ?? TRIAL_FALLBACK_LIMITS.ai_tokens, 'tokens')} />
+                  <ResourceMeter label="Voice Usage" icon={Mic} meter={trialMeter(Math.round(trialState.usage.stt_seconds / 60), trialState.limits?.stt_minutes ?? TRIAL_FALLBACK_LIMITS.stt_minutes, 'minutes')} />
+                  <ResourceMeter label="Research" icon={Search} meter={trialMeter(trialState.usage.search, trialState.limits?.search_requests ?? TRIAL_FALLBACK_LIMITS.search_requests, 'requests')} />
+                  {/* Knowledge only when the server actually reported it: an
+                      absent counter is an older API, not zero usage, and
+                      ResourceMeter's own rule is to render nothing rather than a
+                      confident 0%. */}
+                  {trialState.usage.embedding_tokens !== undefined && trialState.limits?.embedding_tokens ? (
+                    <ResourceMeter label="Knowledge Usage" icon={Layers} meter={trialMeter(trialState.usage.embedding_tokens, trialState.limits.embedding_tokens, 'tokens')} />
+                  ) : null}
+                </div>
+              </Card>
+            </div>
+          )}
+        </div>
         </motion.div>
       )}
 
@@ -1597,7 +2252,7 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
                shape; the two halves of one feature no longer disagree. */
             <div>
               <SectionLabel>Free trial</SectionLabel>
-              <Card className="natively-key-card">
+              <Card>
                 <div className="px-4 py-4 space-y-3">
                   {/* The ORIGINAL shape: offer on the left, one compact action
                       on the right, a single row. It reads as an offer rather
@@ -1631,23 +2286,12 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
                           30 is a literal: the real duration is
                           TrialLimits.duration_ms, which only arrives from
                           /v1/trial/status once a trial EXISTS — there is
-                          nothing to read before you start one. Same reason the
-                          allowances come from TRIAL_FALLBACK_LIMITS. */}
+                          nothing to read before you start one. The allowance
+                          line (tokens · voice · research) was removed on
+                          request; the trial's meters still show them once
+                          a trial is running. */}
                       <p className="text-[15px] font-medium text-text-primary tracking-[-0.01em]">
                         Try the Natively API free for 30 minutes
-                      </p>
-                      {/* Allowances at the description weight the rest of this
-                          tab uses for a card's second line, not the 11px
-                          tertiary of a footnote — they are what the reader
-                          compares against the plans below. Tabular figures so
-                          the digits line up with the usage and price rows. */}
-                      <p className="text-[12px] text-text-secondary mt-1 leading-snug tabular-nums">
-                        {formatCompact(TRIAL_FALLBACK_LIMITS.ai_tokens)} AI tokens
-                        {' · '}{TRIAL_FALLBACK_LIMITS.stt_minutes} min voice
-                        {/* "research", not "searches": that is what the usage
-                            pill, the usage table and the plan copy all call
-                            this meter. One name per meter. */}
-                        {' · '}{TRIAL_FALLBACK_LIMITS.search_requests} research
                       </p>
                     </div>
 
@@ -1707,13 +2351,16 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
 
       {/* ── Natively key card — one box for either credential type ────── */}
       <div>
-        <SectionLabel
-          aside={
-            !isLoading && isSaved ? (
+        {/* No "Natively key" heading: the card's first line already says what
+            goes in the box. The Connected / Remove row stays once a key is saved. */}
+        {!isLoading && isSaved && (
+          <div className="flex items-center justify-end px-1 mb-2">
               <div className="flex items-center gap-3 shrink-0">
-                <span className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-500">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {planLabel ?? 'Connected'}
+                {/* An ended pack is still the saved key, but nothing it unlocks
+                    works: amber and "ended", not the green of a live plan. */}
+                <span className={`flex items-center gap-1.5 text-[11px] font-medium ${keyPack?.ended ? 'text-amber-500' : 'text-emerald-500'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${keyPack?.ended ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+                  {keyPack?.ended ? `${planLabel ?? 'Pack'} ended` : (planLabel ?? 'Connected')}
                 </span>
                 <button
                   onClick={handleClear}
@@ -1723,36 +2370,74 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
                   Remove
                 </button>
               </div>
-            ) : undefined
-          }
-        >
-          Natively key
-        </SectionLabel>
+          </div>
+        )}
+        {/* The pack key held beside the plan's key: the same row, its own
+            label and Remove, and one line on when it is used. */}
+        {!isLoading && isSaved && heldPack?.state.held && (() => {
+          const usage = heldPack.usage;
+          const status = usage?.ok ? packStatus(usage.pack) : null;
+          const ended = !usage?.ok || !!status?.ended;
+          const name = (usage?.ok && apiPlanLabel(usage.plan)) || 'Pack';
+          const label = ended
+            ? `${name} ended`
+            : status?.secondsLeft != null ? `${name} · ${formatMeetingTime(status.secondsLeft)} left` : name;
+          const note = ended ? null : heldPackNote(heldPack.state, { formatDate: fmtDate });
+          return (
+            <div data-held-pack className="px-1 mb-2 -mt-1">
+              <div className="flex items-center justify-end gap-3">
+                <span className={`flex items-center gap-1.5 text-[11px] font-medium ${ended ? 'text-amber-500' : heldPack.state.inUse ? 'text-emerald-500' : 'text-text-secondary'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${ended ? 'bg-amber-500' : heldPack.state.inUse ? 'bg-emerald-500' : 'bg-text-tertiary'}`} />
+                  {label}
+                </span>
+                <button
+                  onClick={removeHeldPack}
+                  className="flex items-center gap-1 text-[11px] text-text-tertiary hover:text-[var(--text-danger)] transition-colors duration-150 cursor-pointer motion-reduce:transition-none"
+                >
+                  <Trash2 size={11} strokeWidth={2} />
+                  Remove
+                </button>
+              </div>
+              {note && <p className="text-[11px] text-text-tertiary leading-snug text-right mt-0.5">{note}</p>}
+            </div>
+          );
+        })()}
 
         {/* `natively-key-card` gives the flat box the same MATERIAL as the
-            rest of this tab — layered fill, specular top hairline, 24px
-            blueprint grid, raised floor shadow — without its COLOUR. The
+            rest of this tab — layered fill, specular top hairline, raised
+            floor shadow — without its COLOUR. The
             plaque and its well are achromatic; the Activate button is the only
             saturated thing in the section, and only once it has something to
             act on. See the "tactile credential plaque" block in index.css. */}
-        <Card className="natively-key-card">
+        <Card>
           <div className="px-4 py-4 space-y-3">
             {/* Says the quiet part out loud: one box, EITHER credential. The
                 placeholder alone was carrying that, and a placeholder
-                disappears the moment you type.
-
-                The mark sits ON this line rather than in a header of its own:
-                no squircle, no tinted well, no title + sub-label block. The
-                section label above is still the heading. */}
-            <div className="flex items-center gap-2.5">
-              <span
-                aria-hidden="true"
-                className="natively-key-mark"
-                style={{ ['--natively-key-mark-src' as string]: `url(${nativelyLogo})` } as React.CSSProperties}
-              />
-              <p className="natively-key-sub text-[12px] leading-snug">
-                Activate with a Natively API key or a Natively Pro license.
-              </p>
+                disappears the moment you type. It is also the card's heading now
+                that the "Natively key" label is gone. */}
+            {/* The heading row, with "Lost your key?" at its right (only while
+                no key is saved: once one is, there is nothing to recover), and
+                the pill it reveals right under it, above the field the key goes
+                into. One block, so the card's 12px rhythm does not jump when the
+                pill mounts: the pill brings its own gap and animates it. */}
+            <div>
+              <div className="flex items-baseline justify-between gap-3">
+                <p className="natively-key-sub min-w-0 text-[12px] leading-snug">
+                  Activate with a Natively API key or a Natively Pro license.
+                </p>
+                {!isSaved && (
+                  <KeyResendLink ref={resendLinkRef} open={resendOpen} onToggle={() => setResendOpen((o) => !o)} />
+                )}
+              </div>
+              {!isSaved && (
+                <KeyResendHelp
+                  open={resendOpen}
+                  onClose={(fromKeyboard) => {
+                    setResendOpen(false);
+                    if (fromKeyboard) resendLinkRef.current?.focus();
+                  }}
+                />
+              )}
             </div>
 
             {/* The input is the subject of this card. It's now a pressed-in
@@ -1814,6 +2499,7 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
                 {proNotice}
               </motion.div>
             )}
+            {!error && proNotice && diagOffer && <DiagnosticReportActions />}
 
             {/* Save / Activate button. The disabled state used to be a
                 full-width saturated slab (`bg-legacy-action-disabled-bg`),
@@ -1932,38 +2618,6 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
           both in the same tick made this unmount instantly no matter what it was
           wrapped in. The inner guard keeps the null-safety for the case where a
           saved key simply has no valid plan. */}
-      {/* ── Usage, for a TRIAL ────────────────────────────────────
-          A trial user never reached the section below: it is gated on
-          `usageData`, which comes from /v1/usage authenticated with a real
-          key, and a trial authenticates with `x-trial-token` against the
-          sentinel `__trial__` — so the whole usage table was simply absent
-          for exactly the people with the tightest allowances and the most
-          reason to watch them. The pills on the trial card show progress
-          bars; they do not show used-against-limit numbers.
-
-          Same ResourceMeter rows as the paid table, so the two read
-          identically. "this trial", not "this month": a trial does not
-          reset, it ends — the countdown for that is on the card above. */}
-      {trialState?.active && !trialState.expired && (
-        <div>
-          <SectionLabel>Usage this trial</SectionLabel>
-          <Card>
-            <div className="px-4 py-4 space-y-4">
-              <ResourceMeter label="AI Usage" icon={Brain} meter={trialMeter(trialState.usage.ai_tokens ?? 0, trialState.limits?.ai_tokens ?? TRIAL_FALLBACK_LIMITS.ai_tokens, 'tokens')} />
-              <ResourceMeter label="Voice Usage" icon={Mic} meter={trialMeter(Math.round(trialState.usage.stt_seconds / 60), trialState.limits?.stt_minutes ?? TRIAL_FALLBACK_LIMITS.stt_minutes, 'minutes')} />
-              <ResourceMeter label="Research" icon={Search} meter={trialMeter(trialState.usage.search, trialState.limits?.search_requests ?? TRIAL_FALLBACK_LIMITS.search_requests, 'requests')} />
-              {/* Knowledge only when the server actually reported it: an
-                  absent counter is an older API, not zero usage, and
-                  ResourceMeter's own rule is to render nothing rather than a
-                  confident 0%. */}
-              {trialState.usage.embedding_tokens !== undefined && trialState.limits?.embedding_tokens ? (
-                <ResourceMeter label="Knowledge Usage" icon={Layers} meter={trialMeter(trialState.usage.embedding_tokens, trialState.limits.embedding_tokens, 'tokens')} />
-              ) : null}
-            </div>
-          </Card>
-        </div>
-      )}
-
       <AnimatePresence mode="popLayout" initial={false} onExitComplete={() => setUsageData(null)}>
       {isSaved && usageData && (
         <motion.div
@@ -1995,35 +2649,47 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
               }
           }
         >
+          {/* A pack never resets, it ends (its quota reset date is 2100): its
+              heading and date are the pack's own, the use-by date. A yearly
+              key refills monthly like any other, and says it renews yearly. */}
+          {keyIsPack ? (
+            <SectionLabel
+              aside={
+                <span className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] text-text-tertiary">
+                    {/* ends_at is the use-by date. A pack whose hours ran out
+                        ended before it, so that date is not when it ended. */}
+                    {keyPack?.ended && keyPack.endedReason !== 'window_closed'
+                      ? 'Ended'
+                      : keyPack?.endsAt
+                        ? `${keyPack.ended ? 'Ended' : 'Use by'} ${fmtDate(keyPack.endsAt)}`
+                        : 'One-time pack'}
+                  </span>
+                  {usageRefreshButton}
+                </span>
+              }
+            >
+              Pack usage
+            </SectionLabel>
+          ) : (
           <SectionLabel
             aside={
               <span className="flex items-center gap-2 shrink-0">
                 <span className="text-[11px] text-text-tertiary">
                   Resets {fmtDate(usageData.quota.resets_at)}
+                  {usageData.billing_period === 'yearly' && ' · renews yearly'}
                 </span>
-                <button
-                  onClick={() => fetchUsage({ force: true })}
-                  disabled={isLoadingUsage}
-                  title="Refresh"
-                  aria-label="Refresh usage"
-                  className="flex items-center justify-center w-5 h-5 rounded-md text-text-tertiary
-                                hover:text-text-secondary transition-colors duration-150 motion-reduce:transition-none
-                                disabled:opacity-40 cursor-pointer shrink-0"
-                >
-                  <RefreshCw
-                    size={11}
-                    className={isLoadingUsage ? 'animate-spin' : ''}
-                    strokeWidth={2}
-                  />
-                </button>
+                {usageRefreshButton}
               </span>
             }
           >
             Usage this month
           </SectionLabel>
+          )}
 
           <Card>
             <div className="px-4 py-4 space-y-4">
+              {keyIsPack && keyPack && <PackMeetingTime status={keyPack} />}
               {/* The four product categories, in the order they cost money.
                   Names are the customer's, not the implementation's: "Voice
                   Usage" rather than STT, "Research" rather than web searches.
@@ -2039,6 +2705,11 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
               <ResourceMeter label="Research" icon={Search} meter={usageData.quota.research} percentOnly />
             </div>
           </Card>
+          {/* Credit a plan change carried over, already inside the meters above. */}
+          {(() => {
+            const line = carryLine(usageData.carry, { formatNumber: formatCompact, formatDate: fmtDate });
+            return line ? <p data-carry-line className="text-[11px] text-text-tertiary px-1 mt-2 leading-snug">{line}</p> : null;
+          })()}
         </motion.div>
       )}
       </AnimatePresence>
@@ -2079,12 +2750,21 @@ export const NativelyApiSettings: React.FC<NativelyApiSettingsProps> = ({ initia
           >
             {/* hoverFill off, as on How it works below: the header answers the
                 pointer by brightening its chevron, not by filling the row. */}
+            {/* No divider under the header (2026-10-24), as How it works: the
+                tier bar follows the title directly; -mt-3 takes the body's
+                top padding down to How it works' spacing. */}
+            {/* Open for an ended pack: the overlay's "Add hours" lands here,
+                and the pack cards are the next step. Keyed so it opens when
+                the pack ends while this tab is on screen, not just on mount. */}
             <AccordionSection
+              key={keyPack?.ended ? 'pack-ended' : 'plan-live'}
+              defaultOpen={!!keyPack?.ended}
               title="Change plan"
-              className="bg-bg-item-surface rounded-2xl border-border-subtle !mb-0"
+              className="natively-key-card bg-bg-item-surface rounded-2xl border-border-subtle !mb-0"
+              divider={false}
               hoverFill={false}
             >
-              {PlansCard}
+              <div className="-mt-3">{PlansCard}</div>
             </AccordionSection>
           </motion.div>
         )}

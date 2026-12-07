@@ -117,11 +117,21 @@ describe('funnel telemetry through the real IPC handlers', { skip: HAVE_BUILD ? 
     }
   });
 
+  // A tagged checkout link goes to Dodo by way of heynatively.com/checkout,
+  // which adds the affiliate referral (checkoutLinks.mjs viaWebsiteCheckout).
+  // Returns the Dodo link it carries.
+  const dodoLink = (openedUrl) => {
+    const hop = new URL(openedUrl);
+    assert.equal(hop.origin + hop.pathname, 'https://heynatively.com/checkout');
+    const to = new URL(hop.searchParams.get('to'));
+    assert.equal(to.origin + to.pathname, PRO_LINK);
+    return to;
+  };
+
   test('a checkout link leaves tagged, and the click is recorded', async () => {
     const { result, events } = await during(() => call('open-external', PRO_LINK, { surface: 'trial_card' }));
     assert.deepEqual(result, { ok: true });
-    const url = new URL(opened.at(-1));
-    assert.equal(url.origin + url.pathname, PRO_LINK);
+    const url = dodoLink(opened.at(-1));
     assert.match(installId(), UUID);
     assert.equal(url.searchParams.get('metadata_install_id'), installId());
     assert.equal(url.searchParams.get('metadata_surface'), 'trial_card');
@@ -142,7 +152,7 @@ describe('funnel telemetry through the real IPC handlers', { skip: HAVE_BUILD ? 
     await settle();
     const a = await during(() => call('open-external', PRO_LINK));
     assert.equal(a.events[0].props.surface, 'other');
-    assert.equal(new URL(opened.at(-1)).searchParams.get('metadata_surface'), 'other');
+    assert.equal(dodoLink(opened.at(-1)).searchParams.get('metadata_surface'), 'other');
     await settle();
     const b = await during(() => call('open-external', PRO_LINK, { surface: '<script>' }));
     assert.equal(b.events[0].props.surface, 'other');
@@ -182,6 +192,17 @@ describe('funnel telemetry through the real IPC handlers', { skip: HAVE_BUILD ? 
     const paywall = await during(() => call('funnel:track', 'paywall_hit', { feature: 'modes' }));
     assert.equal(paywall.events[0].event_type, 'paywall_hit');
 
+    const plans = await during(() => call('funnel:track', 'plans_viewed', { from: 'sidebar' }));
+    assert.deepEqual(plans.events.map((e) => [e.event_type, e.props]), [['plans_viewed', { from: 'sidebar' }]]);
+
+    const visitProps = {
+      from: 'link', seconds: 42, saw_api_plans: true, saw_packs: true, saw_pro: false, saw_bottom: false,
+      plan_cards: 3, saw_max_ultra: true, saw_unlimited: false, rail_scrolled: true, cycle: 'yearly', cycle_switched: true,
+      checkouts: 1, refund_opened: false,
+    };
+    const visit = await during(() => call('funnel:track', 'plans_visit', visitProps));
+    assert.deepEqual(visit.events.map((e) => [e.event_type, e.props]), [['plans_visit', visitProps]]);
+
     for (const [name, props, error] of [
       ['checkout_opened', { product: 'api_pro', surface: 'trial_card', opened: true }, 'unknown_event'],
       ['key_entered', { kind: 'api_key', result: 'ok' }, 'unknown_event'],
@@ -190,6 +211,9 @@ describe('funnel telemetry through the real IPC handlers', { skip: HAVE_BUILD ? 
       ['trial_card', { mode: 'expired', action: 'plan_pro' }, 'bad_prop:action'],
       ['trial_card', { mode: 'expired', action: 'shown', note: 'hello there' }, 'unknown_prop:note'],
       ['paywall_hit', { feature: 'everything' }, 'bad_prop:feature'],
+      ['plans_viewed', { from: 'elsewhere' }, 'bad_prop:from'],
+      ['plans_visit', { seconds: -1 }, 'bad_prop:seconds'],
+      ['plans_visit', { saw_packs: 'yes' }, 'bad_prop:saw_packs'],
       [42, {}, 'unknown_event'],
     ]) {
       const r = await during(() => call('funnel:track', name, props));
@@ -400,7 +424,8 @@ describe('funnel telemetry hooks in main.ts', () => {
   });
 
   test('a meeting start and a meeting end are each reported once, inside a try', () => {
-    assert.match(body('startMeetingTransition'), /^\s*try \{ require\('\.\/services\/FunnelTelemetry'\)\.funnelTelemetry\.meetingStarted\(this\.intelligenceManager\.getAnswerCount\(\)\); \} catch/m);
+    // With what the meeting opened on and whether the notepad is up (2026-11-01).
+    assert.match(body('startMeetingTransition'), /^\s*try \{ require\('\.\/services\/FunnelTelemetry'\)\.funnelTelemetry\.meetingStarted\(this\.intelligenceManager\.getAnswerCount\(\), this\.meetingSurface, startPlan\.openNotes \|\| this\.notesWindowHelper\.isVisible\(\), !!resumeBase\); \} catch/m);
     assert.match(body('endMeetingTransition'), /^\s*try \{ require\('\.\/services\/FunnelTelemetry'\)\.funnelTelemetry\.meetingEnded\(this\.intelligenceManager\.getAnswerCount\(\)\); \} catch/m);
     assert.equal((main.match(/funnelTelemetry\.meetingStarted\(/g) || []).length, 1);
     // Twice: where a meeting ends, and where the app quits with one still
@@ -409,6 +434,8 @@ describe('funnel telemetry hooks in main.ts', () => {
     assert.equal((main.match(/funnelTelemetry\.meetingEnded\(/g) || []).length, 2);
     // A count only: the manager hands over a number, never the answers.
     const im = fs.readFileSync(path.join(ROOT, 'electron/IntelligenceManager.ts'), 'utf8');
-    assert.match(im, /getAnswerCount\(\): number \{\n\s+try \{ return this\.session\.getFullUsage\(\)\.length; \} catch \{ return 0; \}/);
+    // 2026-11-19: a count that only grows, so a mid-meeting reset (the overlay's
+    // reset shortcut) or the usage log's 500 cap no longer hides a meeting's answers.
+    assert.match(im, /getAnswerCount\(\): number \{\n\s+try \{ return this\.session\.getUsagePushedTotal\(\); \} catch \{ return 0; \}/);
   });
 });

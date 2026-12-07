@@ -1,5 +1,5 @@
 // SessionTracker.ts
-// Manages session state, transcript arrays, context windows, and epoch compaction.
+// Manages session state, transcript arrays, context windows, and the rolling meeting recap.
 // Extracted from IntelligenceManager to decouple state management from LLM orchestration.
 
 import { RecapLLM } from './llm';
@@ -15,7 +15,7 @@ import { replaceMermaidSource } from '../src/lib/diagram/fencedBlocks.mjs';
 // ENTIRE (trimmed, punctuation-stripped) message consists of one of these —
 // never as a substring — so honest answers like "I'm not sure of his exact
 // title, but he's on the platform team" are kept in session history instead
-// of being silently dropped from contextItems/fullTranscript/history.
+// of being silently dropped from contextItems/the transcript/history.
 // Mirrors the equivalent guard in LLMHelper.processResponse (kept as a
 // separate local copy here to avoid a cross-module import for one helper).
 const CANNED_FALLBACK_PHRASES = [
@@ -43,7 +43,16 @@ export type TranscriptOrigin = 'stt' | 'manual_chat' | 'assistant' | 'system_ins
 // Label, inside [..], of a line the user typed to the assistant in the rolling
 // context. Defined in its own module so the other formatter can share it.
 import { TYPED_TURN_LABEL } from './llm/typedTurnLabel';
+import { insertSortedByTimestamp } from './audio/sttGapRecovery';
+import { isCodingContinuation } from './llm/codingFollowup';
 export { TYPED_TURN_LABEL };
+
+// The interviewer turning to a new problem (#738). Only explicit turns: "the main
+// problem with that approach is…" is a critique, not a new problem.
+const MOVE_ON_TO_NEW_PROBLEM_RE = /\b(?:mov(?:e|ing)|go(?:ing)?|jump(?:ing)?|switch(?:ing)?|turn(?:ing)?)\s+on\s*to\s+(?:the\s+|a\s+|our\s+|your\s+)?(?:next|main|new|another|different|second|third|final|last|actual)\s+(?:problem|question|exercise|challenge|task|one)\b|\bhere(?:'s|\s+is)\s+(?:the|your|a|our)\s+(?:next|new|second|third|final|main)\s+(?:problem|question|exercise|challenge)\b|^\W*(?:(?:ok(?:ay)?|alright|all right|great|cool|good|so|now)[\s,.!]+)*(?:the\s+)?next\s+(?:problem|question|exercise|challenge)\b/i;
+// A question about the candidate, not a problem to solve: "Have you used Kafka
+// before?", "How long have you been using Python?", "Tell me about yourself."
+const CANDIDATE_QUESTION_RE = /\bhow(?:'s|\s+is|\s+was|\s+has)\s+your\s+(?:day|week|weekend|morning|afternoon|evening)\b|\b(?:have|did|do)\s+you\s+(?:ever\s+)?(?:use[ds]?|work(?:ed)?|buil[dt]|writ(?:e|ten)|wrote|done|tried|had|seen|enjoy|like)\b|\bhow\s+long\s+have\s+you\b|\btell\s+me\s+(?:about|a\s+bit\s+about)\s+(?:yourself|you|your|a\s+time)\b|\b(?:your|you\s+had)\s+(?:experience|background|weekend|last\s+(?:job|role|project|company)|previous\s+(?:job|role|project|company)|current\s+(?:job|role|project|company))\b|\bat\s+work\b|\bwalk\s+me\s+through\s+your\b/i;
 
 export interface TranscriptSegment {
     marker?: string;
@@ -181,22 +190,78 @@ export class SessionTracker {
         /** The call it is in (a meeting tab's key), for who spoke when (meetingDetection/callRoster). */
         callKey?: string;
         source?: 'manual' | 'calendar';
+        /** From the Zoom / Teams window (main: startDesktopCallSpeakers), read-only facts. */
+        callSelfName?: string;
+        callMeetingKey?: string;
+        callParticipantCount?: number;
+        /** What others shared on screen, described (services/meeting/ScreenShareContext.ts). */
+        sharedScreens?: import('./services/meeting/ScreenShareContext').SharedScreenEntry[];
     } | null = null;
 
-    // Full Session Tracking (Persisted)
-    private fullTranscript: TranscriptSegment[] = [];
+    // Full Session Tracking: every segment of the session, oldest first. The
+    // saved meeting gets all of it; the assistant reads it from
+    // assistantViewStart on (getAssistantTranscript). Until 2026-10-15 a
+    // second, compacted array fed prompts and the saved meeting alike, so a
+    // 187-minute meeting was saved with only its last 73 minutes (each
+    // compaction dropped 500 segments past 1,800).
+    private persistedTranscript: TranscriptSegment[] = [];
+    // A ceiling, not a working limit: measured ~3.5 MB per 20,000 lines, and a
+    // ten-hour meeting is ~15,000. Only a runaway source could reach it.
+    private static readonly MAX_PERSISTED_SEGMENTS = 200_000;
     private fullUsage: any[] = []; // UsageInteraction
+    /**
+     * Every usage entry ever pushed, never reset (2026-11-19). The funnel's
+     * answers-per-meeting is the difference across a meeting; fullUsage.length
+     * lost every answer before a mid-meeting reset (the overlay's reset
+     * shortcut) and stopped growing at its 500 cap.
+     */
+    private usagePushedTotal = 0;
+    // AI interactions the assistant no longer holds but the saved meeting
+    // keeps: those before a reset made during a running meeting, and those
+    // past the 500-entry cap of fullUsage (which used to drop them from the
+    // saved meeting too).
+    private usageArchive: any[] = [];
+    // In memory: the live journal rewrites the whole session every few seconds
+    // (LiveMeetingJournal), and its row grows with this archive: measured 0.4 ms
+    // a write at 3 hours, 23 ms (84 worst) with 10,000 answers. Answers past it
+    // go to usageOverflowSink, written once each, and are read back at Stop and
+    // at recovery, so none is lost (2026-10-16).
+    private static readonly MAX_ARCHIVED_USAGE = 1_000;
+    private usageOverflowSink: ((entries: any[]) => void) | null = null;
+    // Screenshot previews (base64 JPEGs) in the archive are bounded too: past
+    // this many characters the oldest archived answers keep their text and
+    // lose their previews. (fullUsage's own 500 still hold theirs.)
+    private static readonly MAX_ARCHIVED_IMAGE_CHARS = 64 * 1024 * 1024;
+    private archivedImageChars = 0;
+    // Where the assistant's view of the transcript starts in persistedTranscript:
+    // 0, or the length at a reset made during a running meeting (the assistant
+    // forgets what came before; the saved meeting does not).
+    private assistantViewStart = 0;
+    // When that view began (Date.now() of a reset made during a running
+    // meeting), or 0. Lets stores keyed by time, like the live semantic index,
+    // forget the same lines (2026-10-16: it kept answering from before a reset).
+    private assistantViewStartedAt = 0;
     private sessionStartTime: number = Date.now();
 
-    // Rolling summarization: epoch summaries preserve early context when arrays are compacted
-    private static readonly MAX_EPOCH_SUMMARIES = 5;
-    private transcriptEpochSummaries: string[] = [];
-    private isCompacting: boolean = false;
+    // Rolling recap of the meeting (2026-10-15), for "summarise the meeting so
+    // far": a typed summary request is otherwise answered from the six
+    // retrieved windows, a few minutes of a long meeting. Each block of
+    // RECAP_BLOCK_LINES spoken lines is summarised once, in the background,
+    // after any answer in flight (ForegroundGate); nothing is evicted. Replaces
+    // the compaction recap, whose output nothing read.
+    private static readonly RECAP_BLOCK_LINES = 400;
+    private static readonly MAX_RECAPS = 60;
+    private static readonly RECAP_RETRY_MS = 60_000;
+    private meetingRecaps: Array<{ fromTs: number; toTs: number; lines: number; text: string }> = [];
+    // Index in persistedTranscript up to which recaps exist (or were attempted).
+    private recapCursor = 0;
+    private isRecapping: boolean = false;
+    private recapFailedAt = 0;
 
-    // Advanced by reset() only. The compaction recap call reads it before its
-    // await and drops its result if it moved, so an ended session cannot write
-    // into the next one. clearSessionContext() keeps the transcript and does
-    // NOT advance it: a compaction in flight across a mode switch still applies.
+    // Advanced by reset() only. The recap call reads it before its await and
+    // drops its result if it moved, so an ended session cannot write into the
+    // next one. clearSessionContext() keeps the transcript and does NOT advance
+    // it: a recap in flight across a mode switch still applies.
     private sessionEpoch: number = 0;
     // Advanced by reset() AND clearSessionContext(). An answer asked before
     // either (phone-mirror, launcher or overlay chat) is still shown, but not
@@ -219,13 +284,34 @@ export class SessionTracker {
     // reset); expires on its own after a quiet half hour.
     private activeDesign = createActiveDesignState();
 
-    // Rolling buffer for multi-segment interviewer question detection
+    // The interviewer's CURRENT statement, for problems stated over several
+    // segments. It ends when the candidate replies, after a long pause, or on an
+    // ask about the problem or about the candidate — so the stored problem is the
+    // statement, not every interviewer line of the last five minutes (#739: one
+    // "Have you used Kafka before?" turned "show the solution in python" into an
+    // experience answer).
     private recentInterviewerBuffer: { text: string; timestamp: number }[] = [];
+    // The stored problem came from the statement now in the buffer: a later line
+    // of the same statement extends it; an ask does not.
+    private statementHoldsProblem = false;
+    // What the interviewer said after the stored problem, statement by statement
+    // (asks and questions about the candidate excluded). A follow-up quotes it next
+    // to the problem, so a newer problem the detector missed reaches the model as
+    // the newer one instead of being hidden behind the older (#738). The app does
+    // not guess which is current; the model reads them in order.
+    private statementsAfterProblem: { seq: number; text: string; at: number }[] = [];
+    private statementSeq = 0;
+    private static readonly SAID_AFTER_MAX_STATEMENTS = 4;
+    private static readonly SAID_AFTER_MAX_CHARS = 700;
     private static readonly INTERVIEWER_BUFFER_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+    private static readonly STATEMENT_GAP_MS = 90 * 1000;
+    // Candidate lines this short are acknowledgements ("okay", "mhm, got it"),
+    // said while the interviewer is still stating the problem.
+    private static readonly CANDIDATE_ACK_MAX_WORDS = 3;
     // Screenshot-detected question stays sticky for 3 min before transcript can override
     private static readonly SCREENSHOT_STALE_MS = 3 * 60 * 1000;
 
-    // Reference to RecapLLM for epoch summarization (injected later)
+    // Reference to RecapLLM for the rolling meeting recap (injected later)
     private recapLLM: RecapLLM | null = null;
 
     // ============================================
@@ -270,6 +356,7 @@ export class SessionTracker {
             this.detectedCodingQuestion = trimmed;
             this.codingQuestionSource = source;
             this.codingQuestionSetAt = now;
+            this.statementsAfterProblem = [];
             console.log(`[SessionTracker] Coding question stored`, { source, length: trimmed.length });
             return;
         }
@@ -279,6 +366,7 @@ export class SessionTracker {
             this.detectedCodingQuestion = trimmed;
             this.codingQuestionSource = source;
             this.codingQuestionSetAt = now;
+            this.statementsAfterProblem = [];
             console.log(`[SessionTracker] Coding question updated via screenshot`, { length: trimmed.length });
             return;
         }
@@ -292,6 +380,7 @@ export class SessionTracker {
             this.detectedCodingQuestion = trimmed;
             this.codingQuestionSource = source;
             this.codingQuestionSetAt = now;
+            this.statementsAfterProblem = [];
             console.log(`[SessionTracker] Coding question updated via transcript`, { source: this.codingQuestionSource, stale: isStale, length: trimmed.length });
         } else {
             console.log(`[SessionTracker] Transcript question ignored — screenshot question is recent (< ${SessionTracker.SCREENSHOT_STALE_MS / 1000}s)`);
@@ -302,11 +391,35 @@ export class SessionTracker {
         return { question: this.detectedCodingQuestion, source: this.codingQuestionSource, setAt: this.codingQuestionSetAt };
     }
 
+    /**
+     * The coding problem a coding continuation ("show the solution in python") is
+     * about, with what the interviewer said after it, or null when no problem is
+     * stored within maxAgeMs. `saidAfter` is newest-last and bounded; it can hold
+     * a newer problem the detector did not recognise, or talk about this one.
+     */
+    getActiveCodingProblem(maxAgeMs: number, now: number = Date.now()): { question: string; source: 'screenshot' | 'transcript'; setAt: number; saidAfter: string[] } | null {
+        const question = this.detectedCodingQuestion;
+        const source = this.codingQuestionSource;
+        const setAt = this.codingQuestionSetAt;
+        if (!question || !source || setAt === null || now - setAt > maxAgeMs) return null;
+        const saidAfter: string[] = [];
+        let chars = 0;
+        for (let i = this.statementsAfterProblem.length - 1; i >= 0; i--) {
+            const text = this.statementsAfterProblem[i].text;
+            if (saidAfter.length > 0 && chars + text.length > SessionTracker.SAID_AFTER_MAX_CHARS) break;
+            saidAfter.unshift(text.length > SessionTracker.SAID_AFTER_MAX_CHARS ? `…${text.slice(-SessionTracker.SAID_AFTER_MAX_CHARS)}` : text);
+            chars += text.length;
+        }
+        return { question, source, setAt, saidAfter };
+    }
+
     clearCodingQuestion(): void {
         this.detectedCodingQuestion = null;
         this.codingQuestionSource = null;
         this.codingQuestionSetAt = null;
         this.recentInterviewerBuffer = [];
+        this.statementHoldsProblem = false;
+        this.statementsAfterProblem = [];
     }
 
     /**
@@ -324,6 +437,8 @@ export class SessionTracker {
         this.codingQuestionSource = null;
         this.codingQuestionSetAt = null;
         this.recentInterviewerBuffer = [];
+        this.statementHoldsProblem = false;
+        this.statementsAfterProblem = [];
         this.lastAssistantMessage = null;
         this.assistantResponseHistory = [];
         this.lastInterimInterviewer = null;
@@ -335,19 +450,32 @@ export class SessionTracker {
      * Heuristic to decide if an interviewer statement looks like a coding question.
      * Requires ≥2 of the signal patterns and minimum length to avoid false positives
      * on casual conversation ("can you implement X?" → yes, "sounds good!" → no).
+     *
+     * Issue #737: a problem as an interviewer actually SAYS it ("Service A encrypts
+     * and Service B decrypts. Rotate the active key at the top of every hour.
+     * Retain at least five key versions…", "Implement an LRU cache with get and
+     * put.", "how would you go about building that?") matched at most one group.
+     * The verbs now take their spoken forms, and two groups cover what a spoken
+     * spec is made of: the thing to build and its constraints. Still two groups:
+     * "Do you write Python at work?" stays one. Questions about the candidate never
+     * reach this test (see handleTranscript).
      */
     private looksLikeCodingQuestion(text: string): boolean {
-        if (text.length < 50) return false;
+        return text.length >= 30 && SessionTracker.codingSignalCount(text) >= 2;
+    }
+
+    private static codingSignalCount(text: string): number {
         const patterns = [
-            /\b(implement|write|code|solve|design|build|create)\b/i,
+            /\b(implement(?:s|ed|ing)?|writ(?:e|es|ing)|cod(?:e|es|ing)|solv(?:e|es|ing)|design(?:s|ing)?|build(?:s|ing)?|creat(?:e|es|ing))\b/i,
             /\b(given\s+(an?|the)\s+(array|string|list|tree|graph|matrix|number|integer|node|linked list|stack|queue|heap))\b/i,
             /\b(return|find\s+(all|the|a|any)|count|check\s+if|determine|calculate|maximize|minimize|sort)\b/i,
             /\b(function|method|algorithm|data structure|class)\b/i,
             /\b(O\(n\)|time complexity|space complexity|optimal|efficient|brute force)\b/i,
-            /\b(two sum|three sum|binary search|dynamic programming|BFS|DFS|palindrome|anagram|substring|subarray|rotation)\b/i,
+            /\b(two sum|three sum|binary search|dynamic programming|BFS|DFS|palindrome|anagram|substring|subarray|rotat(?:e|es|ion))\b/i,
+            /\b(microservices?|services?|apis?|endpoints?|lru|cache|linked list|hash ?(?:map|table|set)|trie|iterator|rate limiter|parser|encrypt\w*|decrypt\w*)\b/i,
+            /\b(at (?:least|most) (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|k|n)|every (?:second|minute|hour|day|\d+)|get and put)\b/i,
         ];
-        const matchCount = patterns.filter(p => p.test(text)).length;
-        return matchCount >= 2;
+        return patterns.filter(p => p.test(text)).length;
     }
 
     // ============================================
@@ -401,15 +529,48 @@ export class SessionTracker {
 
         if (!isInternalPrompt) {
             // Add to session transcript
-            this.fullTranscript.push(segment);
-            // Compact transcript with summarization instead of losing early context
-            // Fire-and-forget: sync context; errors are caught internally
-            void this.compactTranscriptIfNeeded().catch(e =>
-                console.warn('[SessionTracker] compactTranscript error (non-fatal):', e)
+            this.keepForPersistence(segment);
+            // Fire-and-forget; errors are caught internally
+            void this.recapIfDue().catch(e =>
+                console.warn('[SessionTracker] meeting recap error (non-fatal):', e)
             );
         }
 
         return { role };
+    }
+
+    /**
+     * A line recovered after a transcription outage (audio/sttGapRecovery.ts),
+     * put back at the time it was SAID, so the saved transcript and the notes
+     * read in order. Unlike handleTranscript it triggers nothing: no answer,
+     * no coding-question detection, no refinement. The rolling context gets it
+     * too when it still falls inside the window.
+     */
+    insertRecoveredTranscript(segment: TranscriptSegment): boolean {
+        const text = (segment.text || '').trim();
+        if (!text || !segment.final) return false;
+        // Into the whole transcript, at the time it was said. A line from
+        // before a reset made during the meeting stays out of the assistant's
+        // view; one inside an already recapped block is not recapped again.
+        const at = insertSortedByTimestamp(this.persistedTranscript, { ...segment, text });
+        if (at < this.assistantViewStart) this.assistantViewStart++;
+        if (at < this.recapCursor) this.recapCursor++;
+        if (this.persistedTranscript.length > SessionTracker.MAX_PERSISTED_SEGMENTS) {
+            this.persistedTranscript.shift();
+            if (this.assistantViewStart > 0) this.assistantViewStart--;
+            if (this.recapCursor > 0) this.recapCursor--;
+        }
+        const cutoff = Date.now() - (this.contextWindowDuration * 1000);
+        if (segment.timestamp >= cutoff) {
+            insertSortedByTimestamp(this.contextItems, {
+                role: this.mapSpeakerToRole(segment.speaker),
+                text,
+                timestamp: segment.timestamp,
+                ...(segment.sttProvider ? { sttProvider: segment.sttProvider } : {}),
+                ...(segment.punctuationSource ? { punctuationSource: segment.punctuationSource } : {}),
+            });
+        }
+        return true;
     }
 
     /**
@@ -477,7 +638,7 @@ export class SessionTracker {
 
         // Prompt System v2 no-action sentinel (2026-08-01): [[NO_ACTION]] is a
         // machine signal, never a message. It must not enter contextItems,
-        // fullTranscript (and therefore epoch summaries, DB transcripts, or
+        // the transcript (and therefore meeting recaps, DB transcripts, or
         // meeting persistence), lastAssistantMessage, or response history —
         // regardless of which of the ~23 call sites forgot to gate it.
         try {
@@ -509,8 +670,8 @@ export class SessionTracker {
             timestamp: Date.now()
         });
 
-        // Also add to fullTranscript so it persists in the session history (and summaries)
-        this.fullTranscript.push({
+        // Also add to the transcript so it persists in the session history (and summaries)
+        const assistantSegment: TranscriptSegment = {
             speaker: 'assistant',
             text: cleanText,
             timestamp: Date.now(),
@@ -520,13 +681,8 @@ export class SessionTracker {
             // Meeting-memory extraction filters on origin === 'stt'.
             origin: 'assistant',
             ...((surface === 'manual_chat' || surface === 'phone_mirror') && writeDecision?.answersSpokenQuestion !== true ? { chatReply: true } : {}),
-        });
-
-        // Compact transcript with summarization instead of losing early context
-        // Fire-and-forget: sync context; errors are caught internally
-        void this.compactTranscriptIfNeeded().catch(e =>
-            console.warn('[SessionTracker] compactTranscript error (non-fatal):', e)
-        );
+        };
+        this.keepForPersistence(assistantSegment);
 
         this.lastAssistantMessage = cleanText;
         if (surface) {
@@ -576,26 +732,84 @@ export class SessionTracker {
                 this.lastInterimInterviewer = segment;
             } else {
                 this.lastInterimInterviewer = null;
-
-                // Add segment to rolling buffer and evict old entries
-                this.recentInterviewerBuffer.push({ text: segment.text, timestamp: segment.timestamp });
-                const bufferCutoff = Date.now() - SessionTracker.INTERVIEWER_BUFFER_WINDOW_MS;
-                this.recentInterviewerBuffer = this.recentInterviewerBuffer.filter(e => e.timestamp >= bufferCutoff);
-
-                // Test single segment first; if no match, test accumulated recent turns
-                // (interviewer may state a problem across multiple speech segments)
-                if (this.looksLikeCodingQuestion(segment.text)) {
-                    this.setCodingQuestion(segment.text, 'transcript');
-                } else if (this.recentInterviewerBuffer.length > 1) {
-                    const combinedText = this.recentInterviewerBuffer.map(e => e.text).join(' ');
-                    if (this.looksLikeCodingQuestion(combinedText)) {
-                        this.setCodingQuestion(combinedText, 'transcript');
-                    }
-                }
+                this.trackInterviewerStatement(segment);
             }
+        } else if (segment.final && segment.speaker === 'user'
+            && segment.text.trim().split(/\s+/).length > SessionTracker.CANDIDATE_ACK_MAX_WORDS) {
+            // The candidate replied: the interviewer's statement is over.
+            this.endInterviewerStatement();
         }
 
         return this.addTranscript(segment);
+    }
+
+    private endInterviewerStatement(): void {
+        this.recentInterviewerBuffer = [];
+        this.statementHoldsProblem = false;
+        this.statementSeq++;
+    }
+
+    /** Detect a coding problem in the interviewer's current statement (one final segment). */
+    private trackInterviewerStatement(segment: TranscriptSegment): void {
+        const text = segment.text.trim();
+        if (!text) return;
+
+        // "Let us move on to the main problem." The old problem is done with, even
+        // when the new one is stated in words the detector misses (#738: a warm-up
+        // stayed "active" and "show the solution in python" was rewritten onto it).
+        if (MOVE_ON_TO_NEW_PROBLEM_RE.test(text)) {
+            if (this.detectedCodingQuestion !== null) {
+                console.log('[SessionTracker] Coding question cleared: the interviewer moved on', { source: this.codingQuestionSource });
+            }
+            this.detectedCodingQuestion = null;
+            this.codingQuestionSource = null;
+            this.codingQuestionSetAt = null;
+            this.statementsAfterProblem = [];
+            this.endInterviewerStatement();
+        }
+
+        const last = this.recentInterviewerBuffer[this.recentInterviewerBuffer.length - 1];
+        if (last && segment.timestamp - last.timestamp > SessionTracker.STATEMENT_GAP_MS) this.endInterviewerStatement();
+        const bufferCutoff = Date.now() - SessionTracker.INTERVIEWER_BUFFER_WINDOW_MS;
+        this.recentInterviewerBuffer = this.recentInterviewerBuffer.filter(e => e.timestamp >= bufferCutoff);
+
+        // A question about the candidate is never part of a problem, and ends it.
+        if (CANDIDATE_QUESTION_RE.test(text)) {
+            this.endInterviewerStatement();
+            return;
+        }
+        // An ask about the problem ("show the solution in python") ends it too. It
+        // may be a whole new problem itself ("Now write a function that reverses a
+        // linked list in place."), or complete one nothing has been stored for yet
+        // ("Given an array of integers." + "Can you solve it in O(n)?"), but it
+        // never extends one already stored.
+        if (isCodingContinuation(text)) {
+            if (this.looksLikeCodingQuestion(text)) {
+                this.setCodingQuestion(text, 'transcript');
+            } else if (!this.statementHoldsProblem && this.recentInterviewerBuffer.length > 0) {
+                const combined = [...this.recentInterviewerBuffer.map(e => e.text), text].join(' ');
+                if (this.looksLikeCodingQuestion(combined)) this.setCodingQuestion(combined, 'transcript');
+            }
+            this.endInterviewerStatement();
+            return;
+        }
+
+        this.recentInterviewerBuffer.push({ text, timestamp: segment.timestamp });
+        // The whole statement is stored: its opening lines ("Service A encrypts and
+        // Service B decrypts.") are part of the problem even when a later line is
+        // the one that passes.
+        const combined = this.recentInterviewerBuffer.map(e => e.text).join(' ');
+        if (this.looksLikeCodingQuestion(text) || (this.recentInterviewerBuffer.length > 1 && this.looksLikeCodingQuestion(combined))) {
+            this.setCodingQuestion(combined, 'transcript');
+            this.statementHoldsProblem = this.codingQuestionSource === 'transcript' && this.detectedCodingQuestion === combined;
+        } else if (!this.statementHoldsProblem && combined.split(/\s+/).length >= 4) {
+            // Not a problem the detector recognises: kept as said after the stored
+            // one ("Okay." and other one-word lines are not worth quoting).
+            const last = this.statementsAfterProblem[this.statementsAfterProblem.length - 1];
+            if (last && last.seq === this.statementSeq) last.text = combined;
+            else this.statementsAfterProblem.push({ seq: this.statementSeq, text: combined, at: Date.now() });
+            if (this.statementsAfterProblem.length > SessionTracker.SAID_AFTER_MAX_STATEMENTS) this.statementsAfterProblem.shift();
+        }
     }
 
     // ============================================
@@ -613,8 +827,8 @@ export class SessionTracker {
     /**
      * DURABLE context window (Intelligence OS, 2026-06-12). Unlike `getContext()`,
      * which reads `contextItems` — hard-evicted to `contextWindowDuration` (180s) on
-     * EVERY final segment by `evictOldEntries()` — this reads `fullTranscript`, the
-     * session's persisted store that survives the 180s eviction. It exists to make
+     * EVERY final segment by `evictOldEntries()` — this reads the session's
+     * persisted store that survives the 180s eviction. It exists to make
      * genuinely long-range recall possible: a project named at minute 1 is still
      * present at minute 62.
      *
@@ -623,24 +837,38 @@ export class SessionTracker {
      * window. But `contextItems` can never hold more than ~180s, so that path
      * silently saw at most the last two minutes — the long-range entity it was built
      * to recall had already been evicted. Pointing it at the durable store fixes the
-     * bug for the common case (a multi-minute session under the compaction threshold).
+     * bug for the common case.
      *
-     * BOUND: after a >1800-segment session `compactTranscriptIfNeeded` summarizes and
-     * evicts the OLDEST 500 raw segments into an epoch summary, so this returns only
-     * the raw segments STILL RESIDENT — a minute-1 entity in a *very* long session can
-     * still age out of the raw store into a summary. That's a far higher bar than the
-     * 180s `contextItems` eviction this fixes; for the full summary-prefixed view see
-     * `getFullSessionContext()`.
+     * Reads the whole transcript since the last reset (2026-10-15: it read a
+     * compacted copy, so past 1,800 lines compaction took the oldest 500 out of
+     * this window as well). Bounded by `lastSeconds` and by the last reset.
      *
      * @param lastSeconds Window size in seconds (default 7200 = 2h). `Infinity`
-     *   returns the entire resident transcript.
+     *   returns every line since the last reset.
      */
+    private static readonly DURABLE_SCAN_OLDER_RUN = 200;
+
     getDurableContext(lastSeconds: number = 7200): ContextItem[] {
         const cutoff = Number.isFinite(lastSeconds)
             ? Date.now() - (lastSeconds * 1000)
             : -Infinity;
         const out: ContextItem[] = [];
-        for (const seg of this.fullTranscript) {
+        // Found from the end: lines arrive roughly in time order, so the window starts where a
+        // run of lines older than the cutoff begins (a run, not the first one,
+        // because providers' timestamps can be slightly out of order). This
+        // keeps each call proportional to the window, not to the meeting.
+        const lines = this.persistedTranscript;
+        let from = lines.length;
+        for (let i = lines.length - 1, olderRun = 0; i >= this.assistantViewStart; i--) {
+            if (lines[i].timestamp < cutoff) {
+                if (++olderRun >= SessionTracker.DURABLE_SCAN_OLDER_RUN) break;
+            } else {
+                olderRun = 0;
+                from = i;
+            }
+        }
+        for (let i = from; i < lines.length; i++) {
+            const seg = lines[i];
             if (seg.timestamp < cutoff) continue;
             const text = (seg.text || '').trim();
             if (!text) continue;
@@ -726,9 +954,12 @@ export class SessionTracker {
      * is asked for: "draw what we discussed" was handed at most three minutes
      * of a meeting however long the window it asked for. Speech only — the
      * assistant's own suggestions are not something anyone described.
+     * `includeTyped` keeps the user's typed lines, labelled as typed: Recap,
+     * Brainstorm and Code hint got them from the rolling window, and with
+     * Chat history off nothing else carries them (PR #809 review).
      */
-    getFormattedSpeech(lastSeconds: number = 600): string {
-        return this.formatContextItems(this.getDurableContext(lastSeconds).filter((item) => item.role !== 'assistant' && !item.typed));
+    getFormattedSpeech(lastSeconds: number = 600, opts: { includeTyped?: boolean } = {}): string {
+        return this.formatContextItems(this.getDurableContext(lastSeconds).filter((item) => item.role !== 'assistant' && (opts.includeTyped || !item.typed)));
     }
 
     /**
@@ -769,7 +1000,7 @@ export class SessionTracker {
      * Get full session context from accumulated transcript (User + Interviewer + Assistant)
      */
     getFullSessionContext(): string {
-        const recentTranscript = this.fullTranscript.map(segment => {
+        const recentTranscript = this.getAssistantTranscript().slice(this.recapCursor > this.assistantViewStart ? this.recapCursor - this.assistantViewStart : 0).map(segment => {
             const role = this.mapSpeakerToRole(segment.speaker);
             const label = role === 'interviewer' ? 'INTERVIEWER' :
                 role === 'user' ? 'ME' :
@@ -778,8 +1009,8 @@ export class SessionTracker {
         }).join('\n');
 
         // Prepend epoch summaries for full session context preservation
-        if (this.transcriptEpochSummaries.length > 0) {
-            const epochContext = this.transcriptEpochSummaries.join('\n---\n');
+        if (this.meetingRecaps.length > 0) {
+            const epochContext = this.meetingRecaps.map(r => r.text).join('\n---\n');
             return `[SESSION HISTORY - EARLIER DISCUSSION]\n${epochContext}\n\n[RECENT TRANSCRIPT]\n${recentTranscript}`;
         }
 
@@ -790,12 +1021,103 @@ export class SessionTracker {
     // Session Data Accessors (for MeetingPersistence)
     // ============================================
 
+    /** Every line since the last reset (the same as getAssistantTranscript()). */
     getFullTranscript(): TranscriptSegment[] {
-        return this.fullTranscript;
+        return this.getAssistantTranscript();
+    }
+
+    /** Every segment of the session, oldest first, for saving the meeting. */
+    getPersistableTranscript(): TranscriptSegment[] {
+        return this.persistedTranscript;
+    }
+
+    private keepForPersistence(segment: TranscriptSegment): void {
+        this.persistedTranscript.push(segment);
+        if (this.persistedTranscript.length > SessionTracker.MAX_PERSISTED_SEGMENTS) {
+            console.warn('[SessionTracker] persisted transcript hit its ceiling; dropping the oldest line');
+            this.persistedTranscript.shift();
+            if (this.assistantViewStart > 0) this.assistantViewStart--;
+            if (this.recapCursor > 0) this.recapCursor--;
+        }
+    }
+
+    /**
+     * The meeting starts now. The start time was otherwise left at the last
+     * reset() (the previous meeting's stop, or app launch), so a meeting's
+     * saved start and duration included the idle time before it.
+     */
+    markMeetingStart(at: number = Date.now()): void {
+        this.sessionStartTime = at;
     }
 
     getFullUsage(): any[] {
         return this.fullUsage;
+    }
+
+    /** How many usage entries were ever recorded in this process. Only grows: no reset or cap lowers it. */
+    getUsagePushedTotal(): number {
+        return this.usagePushedTotal;
+    }
+
+    /** Receives the oldest archived interactions as they leave memory (the running meeting writes them to disk). */
+    setUsageOverflowSink(sink: ((entries: any[]) => void) | null): void {
+        this.usageOverflowSink = sink;
+    }
+
+    /** Every AI interaction of the meeting still in memory, for saving it (includes those before a mid-meeting reset). */
+    getPersistableUsage(): any[] {
+        return this.usageArchive.length > 0 ? [...this.usageArchive, ...this.fullUsage] : this.fullUsage;
+    }
+
+    private archiveUsage(entries: any[]): void {
+        if (entries.length === 0) return;
+        const imageChars = (e: any): number => (Array.isArray(e?.images) ? e.images.reduce((n: number, img: unknown) => n + (typeof img === 'string' ? img.length : 0), 0) : 0);
+        this.usageArchive.push(...entries);
+        for (const e of entries) this.archivedImageChars += imageChars(e);
+        if (this.usageArchive.length > SessionTracker.MAX_ARCHIVED_USAGE) {
+            const dropped = this.usageArchive.slice(0, this.usageArchive.length - SessionTracker.MAX_ARCHIVED_USAGE);
+            for (const e of dropped) this.archivedImageChars -= imageChars(e);
+            // Their text goes to disk; screenshot previews of answers this old do not.
+            try { this.usageOverflowSink?.(dropped.map((e) => (Array.isArray(e?.images) ? (({ images: _i, ...rest }) => rest)(e) : e))); }
+            catch (err) { console.warn('[SessionTracker] usage overflow sink failed (non-fatal):', err); }
+            this.usageArchive = this.usageArchive.slice(-SessionTracker.MAX_ARCHIVED_USAGE);
+        }
+        // A copy without previews replaces the entry: the original object may
+        // still be held by whoever logged it.
+        for (let i = 0; i < this.usageArchive.length && this.archivedImageChars > SessionTracker.MAX_ARCHIVED_IMAGE_CHARS; i++) {
+            const chars = imageChars(this.usageArchive[i]);
+            if (chars === 0) continue;
+            const { images: _images, ...rest } = this.usageArchive[i];
+            this.usageArchive[i] = rest;
+            this.archivedImageChars -= chars;
+        }
+    }
+
+    /** Date.now() of the last reset made during a running meeting, else 0. */
+    getAssistantViewStartedAt(): number {
+        return this.assistantViewStartedAt;
+    }
+
+    /**
+     * The transcript the assistant reads for recall and retrieval: every line
+     * since the last reset. `maxLines` keeps the newest that many, for readers
+     * whose cost grows with the line count.
+     */
+
+    getAssistantTranscript(maxLines: number = Infinity): TranscriptSegment[] {
+        const from = Math.max(this.assistantViewStart, this.persistedTranscript.length - maxLines);
+        return from <= 0 ? this.persistedTranscript : this.persistedTranscript.slice(from);
+    }
+
+    // The keyword (BM25) index over the live transcript is rebuilt for every
+    // question: measured ~34 ms at 5,000 lines, ~93 ms at 15,000. The newest
+    // 6,000 lines (some 3.5 hours of speech) keep that cost off the first word
+    // of an answer; the embedded (JIT) index covers the whole meeting.
+    private static readonly RETRIEVAL_MAX_LINES = 6000;
+
+    /** The transcript retrieval reads for a question (see RETRIEVAL_MAX_LINES). */
+    getRetrievalTranscript(): TranscriptSegment[] {
+        return this.getAssistantTranscript(SessionTracker.RETRIEVAL_MAX_LINES);
     }
 
     getRecentManualTurn(maxAgeMs: number = 5 * 60 * 1000): { question: string; answer: string; timestamp: number } | null {
@@ -840,6 +1162,8 @@ export class SessionTracker {
      */
     capUsageArray(): void {
         if (this.fullUsage.length > 500) {
+            // Out of the assistant's memory, still in the saved meeting.
+            this.archiveUsage(this.fullUsage.slice(0, this.fullUsage.length - 500));
             this.fullUsage = this.fullUsage.slice(-500);
         }
     }
@@ -915,14 +1239,18 @@ export class SessionTracker {
             this.lastAssistantMessageBySurface[key] = swap(this.lastAssistantMessageBySurface[key]) as string;
         }
         // Only the most recent entries: a repair belongs to an answer just shown.
-        for (const entry of this.fullUsage.slice(-6)) {
-            if (entry && typeof entry.answer === 'string') entry.answer = swap(entry.answer);
+        // The saved record's tail, not the assistant's: after a reset made during
+        // a meeting the assistant's lists are empty, the answer is still saved.
+        for (const entry of this.getPersistableUsage().slice(-6)) {
+            if (!entry || typeof entry.answer !== 'string') continue;
+            entry.answer = swap(entry.answer);
         }
         for (const item of this.contextItems.slice(-6)) {
             if (item.role === 'assistant') item.text = swap(item.text) as string;
         }
-        for (const seg of this.fullTranscript.slice(-12)) {
-            if (seg.speaker === 'assistant') seg.text = swap(seg.text) as string;
+        for (const seg of this.persistedTranscript.slice(-12)) {
+            if (seg.speaker !== 'assistant') continue;
+            seg.text = swap(seg.text) as string;
         }
         for (const h of this.assistantResponseHistory.slice(-4)) {
             h.text = swap(h.text) as string;
@@ -989,6 +1317,7 @@ export class SessionTracker {
             entry.answer = this.lastRepairedAnswer.after;
         }
         this.fullUsage.push(entry);
+        this.usagePushedTotal += 1;
         this.capUsageArray();
         if (Array.isArray(imagePaths) && imagePaths.length > 0) {
             makeUsagePreviews(imagePaths)
@@ -1017,12 +1346,30 @@ export class SessionTracker {
     // Reset
     // ============================================
 
-    reset(): void {
+    /**
+     * `keepMeetingRecord`: the reset shortcut during a running meeting clears
+     * what the assistant remembers, not the meeting's saved transcript or its
+     * start (it used to wipe both, so the saved meeting lost everything said
+     * before the reset).
+     */
+    reset(opts: { keepMeetingRecord?: boolean } = {}): void {
         this.contextItems = [];
-        this.fullTranscript = [];
+        if (!opts.keepMeetingRecord) {
+            this.persistedTranscript = [];
+            this.sessionStartTime = Date.now();
+            this.usageArchive = [];
+            this.archivedImageChars = 0;
+            this.assistantViewStart = 0;
+            this.assistantViewStartedAt = 0;
+        } else {
+            this.archiveUsage(this.fullUsage);
+            this.assistantViewStart = this.persistedTranscript.length;
+            this.assistantViewStartedAt = Date.now();
+        }
         this.fullUsage = [];
-        this.transcriptEpochSummaries = [];
-        this.sessionStartTime = Date.now();
+        this.meetingRecaps = [];
+        this.recapCursor = this.assistantViewStart;
+        this.recapFailedAt = 0;
         this.lastAssistantMessage = null;
         this.assistantResponseHistory = [];
         this.lastInterimInterviewer = null;
@@ -1030,6 +1377,8 @@ export class SessionTracker {
         this.codingQuestionSource = null;
         this.codingQuestionSetAt = null;
         this.recentInterviewerBuffer = [];
+        this.statementHoldsProblem = false;
+        this.statementsAfterProblem = [];
         this.activeDesign.clear();
         this.pendingDiagramRepairs = [];
         this.lastRepairedAnswer = null;
@@ -1058,67 +1407,61 @@ export class SessionTracker {
     }
 
     /**
-     * Compact transcript buffer by summarizing oldest entries into an epoch summary.
-     * Called instead of raw slice() to preserve early meeting context.
+     * Summarise the next block of the meeting once it has RECAP_BLOCK_LINES
+     * spoken lines (see meetingRecaps). One call at a time; a failed one is
+     * retried after RECAP_RETRY_MS, never on every new line.
      */
-    private async compactTranscriptIfNeeded(): Promise<void> {
-        if (this.fullTranscript.length <= 1800 || this.isCompacting) return;
+    private async recapIfDue(): Promise<void> {
+        if (!this.recapLLM || this.isRecapping) return;
+        if (this.recapFailedAt && Date.now() - this.recapFailedAt < SessionTracker.RECAP_RETRY_MS) return;
+        const from = Math.max(this.recapCursor, this.assistantViewStart);
+        const block: TranscriptSegment[] = [];
+        let to = from;
+        for (; to < this.persistedTranscript.length && block.length < SessionTracker.RECAP_BLOCK_LINES; to++) {
+            const seg = this.persistedTranscript[to];
+            if (this.mapSpeakerToRole(seg.speaker) !== 'assistant' && seg.origin !== 'manual_chat' && (seg.text || '').trim()) block.push(seg);
+        }
+        if (block.length < SessionTracker.RECAP_BLOCK_LINES) return;
 
-        this.isCompacting = true;
-        // A meeting stop resets the session while the recap call below is still
-        // pending. Its summary and the 500-entry eviction belong to the session
-        // that ended, not the one that replaced it.
+        this.isRecapping = true;
         const epoch = this.sessionEpoch;
         try {
-            // Take the oldest 500 entries to summarize
-            const summarizeCount = 500;
-            const oldEntries = this.fullTranscript.slice(0, summarizeCount);
-            const summaryInput = oldEntries.map(seg => {
-                const role = this.mapSpeakerToRole(seg.speaker);
-                const label = role === 'interviewer' ? 'INTERVIEWER' :
-                    role === 'user' ? 'ME' : 'ASSISTANT';
-                return `[${label}]: ${seg.text}`;
-            }).join('\n');
-
-            // Fire-and-forget LLM summarization (non-blocking)
-            if (this.recapLLM) {
-                try {
-                    const epochSummary = await this.recapLLM.generate(
-                        `Summarize this conversation segment into 3-5 concise bullet points preserving key topics, decisions, and questions:\n\n${summaryInput}`
-                    );
-                    if (this.sessionEpoch !== epoch) return;
-                    if (epochSummary && epochSummary.trim().length > 0) {
-                        this.transcriptEpochSummaries.push(epochSummary.trim());
-                        console.log(`[SessionTracker] Epoch summary created (${this.transcriptEpochSummaries.length} total)`);
-                    } else {
-                        // Empty LLM response — store a basic marker so context is not lost
-                        const marker = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
-                        this.transcriptEpochSummaries.push(marker);
-                    }
-                } catch (e) {
-                    if (this.sessionEpoch !== epoch) return;
-                    // If summarization fails, store a simple marker
-                    const fallback = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
-                    this.transcriptEpochSummaries.push(fallback);
-                    console.warn('[SessionTracker] Epoch summarization failed, using fallback marker');
-                }
-            } else {
-                // BUG-03 fix: recapLLM not yet available — always push a plain marker so early
-                // context is not silently discarded with no record in transcriptEpochSummaries.
-                const marker = `[Earlier discussion (no LLM): ${oldEntries.length} segments summarized without transcript snippets.]`;
-                this.transcriptEpochSummaries.push(marker);
-                console.warn('[SessionTracker] recapLLM not available — storing plain epoch marker');
+            // Background work: never ahead of an answer being generated.
+            const { ForegroundGate } = require('./services/ForegroundGate') as typeof import('./services/ForegroundGate');
+            await ForegroundGate.waitUntilIdle();
+            if (this.sessionEpoch !== epoch) return;
+            const input = block.map((seg) => `[${this.mapSpeakerToRole(seg.speaker) === 'user' ? 'ME' : 'THEM'}]: ${seg.text}`).join('\n');
+            let text = '';
+            try {
+                text = (await this.recapLLM.generate(
+                    `Summarize this part of a meeting as 3 to 6 short bullet points. Keep every decision, owner, number, date and deadline exactly as said. No preamble.\n\n${input}`
+                )).trim();
+            } catch (e: any) {
+                if (this.sessionEpoch !== epoch) return;
+                this.recapFailedAt = Date.now();
+                console.warn('[SessionTracker] Meeting recap failed; retrying later:', e?.message || e);
+                return;
             }
-
-            // Cap epoch summaries to prevent LLM context window overflow
-            if (this.transcriptEpochSummaries.length > SessionTracker.MAX_EPOCH_SUMMARIES) {
-                this.transcriptEpochSummaries = this.transcriptEpochSummaries.slice(-SessionTracker.MAX_EPOCH_SUMMARIES);
-            }
-
-            // Evict ONLY the exact 500 oldest entries that we just summarized
-            this.fullTranscript = this.fullTranscript.slice(summarizeCount);
+            if (this.sessionEpoch !== epoch) return;
+            if (!text) { this.recapFailedAt = Date.now(); return; }
+            this.recapFailedAt = 0;
+            this.meetingRecaps.push({ fromTs: block[0].timestamp, toTs: block[block.length - 1].timestamp, lines: block.length, text });
+            if (this.meetingRecaps.length > SessionTracker.MAX_RECAPS) this.meetingRecaps.shift();
+            this.recapCursor = to;
+            console.log(`[SessionTracker] Meeting recap ${this.meetingRecaps.length} written (${block.length} lines)`);
         } finally {
-            this.isCompacting = false;
+            this.isRecapping = false;
         }
+        // A backlog (recapLLM set late, or a burst of lines) continues block by block.
+        void this.recapIfDue().catch(() => { /* logged inside */ });
+    }
+
+    /**
+     * The meeting so far as recaps, oldest first, covering everything up to the
+     * last block summarised (lines after it are in the live transcript). Empty
+     * until the first block of RECAP_BLOCK_LINES spoken lines is summarised.
+     */
+    getMeetingRecaps(): ReadonlyArray<{ fromTs: number; toTs: number; lines: number; text: string }> {
+        return this.meetingRecaps;
     }
 }

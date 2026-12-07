@@ -15,6 +15,7 @@
 //   2. Prior assistant output is a REFERENT, never evidence. It can tell you what
 //      "it" refers to; it can never support a factual claim.
 
+import { createHash } from 'node:crypto';
 import type { EvidenceScope, PriorTurnDecision, SourceType } from '../contracts/types';
 import { scopeKey } from '../contracts/types';
 import { isRetrievalFixEnabled } from '../contracts/retrieval-flags';
@@ -49,6 +50,59 @@ export interface HistoryTurn {
    * question as "User:" would put the interviewer's words in the user's mouth.
    */
   from?: 'meeting';
+  /**
+   * What `screen` was read from: the screenshots and browser page the turn
+   * attached (see screenSourceKey). Code hint, Brainstorm and What to answer
+   * pressed on one queued screenshot or one captured page each record it, so
+   * the history carries its text once and points the other turns at it.
+   */
+  screenSource?: string;
+}
+
+/**
+ * Optimized copies of screenshots: copy path → the screenshot it was made from.
+ * On globalThis, like the conversation store: esbuild inlines this module per
+ * entry bundle, and the copy is noted in one and read in another.
+ */
+const SCREENSHOT_COPIES_KEY = '__nativelyScreenshotCopiesV1__';
+const MAX_SCREENSHOT_COPIES = 256;
+function screenshotCopies(): Map<string, string> {
+  const g = globalThis as unknown as Record<string, unknown>;
+  let m = g[SCREENSHOT_COPIES_KEY] as Map<string, string> | undefined;
+  if (!m) { m = new Map(); g[SCREENSHOT_COPIES_KEY] = m; }
+  return m;
+}
+
+/**
+ * Notes that `copy` is a re-encoded copy of the screenshot at `source`. Code
+ * hint and Brainstorm are handed copies, written outside the user-data folder
+ * (which screen understanding refuses to read), while What to answer and typed
+ * chat get the queued file itself.
+ */
+export function noteScreenshotCopy(copy: string, source: string): void {
+  if (!copy || !source || copy === source) return;
+  const copies = screenshotCopies();
+  copies.delete(copy);
+  copies.set(copy, source);
+  if (copies.size > MAX_SCREENSHOT_COPIES) copies.delete(copies.keys().next().value as string);
+}
+
+/** The screenshot a path was copied from (see noteScreenshotCopy), or the path itself. */
+export function screenshotSourceOf(p: string): string {
+  return screenshotCopies().get(p) ?? p;
+}
+
+/**
+ * Names what a turn's screen text was read from, without storing it: the
+ * screenshot paths (queued screenshots get fresh UUID names, so the same paths
+ * mean the same picture; a copy counts as its source) and the captured page's
+ * text. Undefined for neither.
+ */
+export function screenSourceKey(from: { imagePaths?: readonly string[]; page?: string }): string | undefined {
+  const paths = (from.imagePaths ?? []).filter((p) => typeof p === 'string' && p.length > 0).map(screenshotSourceOf);
+  const page = String(from.page ?? '').trim();
+  if (!paths.length && !page) return undefined;
+  return createHash('sha1').update([...[...paths].sort(), page ? `page:${page}` : ''].join('\n')).digest('hex').slice(0, 16);
 }
 
 export interface ConversationState {
@@ -191,6 +245,7 @@ export const MAX_TURN_QUESTION_CHARS = 1200;
 /** Append a completed exchange, oldest-evicted. Pure; never mutates `turns`. */
 export function appendTurn(
   turns: readonly HistoryTurn[], q: string, a: string, screen?: string, from?: HistoryTurn['from'],
+  screenSource?: string,
 ): HistoryTurn[] {
   const rawQuestion = String(q ?? '');
   // Marked when cut, so a truncated message never reads as the whole of it.
@@ -203,7 +258,9 @@ export function appendTurn(
   const shot = rawShot.length > MAX_TURN_SCREEN_CHARS
     ? rawShot.slice(0, MAX_TURN_SCREEN_CHARS) + SCREEN_TRUNCATION_MARKER
     : rawShot;
-  return [...turns, { q: question, a: answer, ...(shot ? { screen: shot } : {}), ...(from ? { from } : {}) }]
+  return [...turns, {
+    q: question, a: answer, ...(shot ? { screen: shot } : {}), ...(from ? { from } : {}), ...(shot && screenSource ? { screenSource } : {}),
+  }]
     .slice(-MAX_HISTORY_TURNS);
 }
 
@@ -436,9 +493,25 @@ export function conversationKey(scope: EvidenceScope): string {
   return scopeKey({ ...scope, meetingId: undefined });
 }
 
-/** Whether `scope` continues the conversation `state` was recorded in. */
+/**
+ * Whether `scope` continues the conversation `state` was recorded in.
+ *
+ * A state with NO identity at all was seeded by recordAnswerSummary: a hotkey
+ * press (Cmd+1 on a screenshot, Code hint, Brainstorm) that never goes through
+ * orchestrate() opened the conversation. It was stored under this very session
+ * id, so under a real one it IS this conversation. Treating it as foreign reset
+ * the ring on the next typed message (measured 2026-10-29, e2e through the
+ * compiled handler): Cmd+1 on a screenshot, then "what port does that use?",
+ * and the ring held only the typed turn, the screenshot gone for good. Under
+ * the shared bucket the session id names no conversation, so a seed there
+ * still resets, as any scope drift does.
+ */
 export function isSameConversation(state: ConversationState, scope: EvidenceScope): boolean {
   if (state.scopeId === scopeKey(scope)) return true;
+  if (state.scopeId === undefined && state.conversationId === undefined) {
+    const session = String(scope.sessionId ?? '').trim();
+    return Boolean(session) && session !== SHARED_SESSION_BUCKET;
+  }
   return state.conversationId !== undefined && state.conversationId === conversationKey(scope);
 }
 
@@ -586,6 +659,17 @@ const NONPERSON_PRONOUN_RE = /\b(it|its|that|this|those|these|they|them|the (?:s
 const NONREFERENTIAL_POSSESSIVE_RE = /\b(?:its|their)\s+own\b/gi;
 
 /**
+ * "this meeting", "this call", "this week": a demonstrative naming the CURRENT
+ * conversation or time, which never points at the previous topic (2026-10-15).
+ * Typed "Summarize the key decisions from this meeting so far" (9 words, so a
+ * short turn) matched NONPERSON_PRONOUN_RE on "this" and was rewritten to
+ * "... (referring to: SRE)", the last question heard, which steered retrieval
+ * and the answer to that one topic. Only `this` / `these`: "that project" and
+ * "that meeting" can name something said earlier, and still resolve.
+ */
+const CURRENT_CONTEXT_DEMONSTRATIVE_RE = /\b(?:this|these)\s+(?:meeting|call|conversation|discussion|session|transcript|interview|lecture|class|chat|thread|week|month|quarter|year|morning|afternoon)s?\b/gi;
+
+/**
  * A pronoun licenses state resolution only in a SHORT turn (2026-08-02).
  *
  * A genuine follow-up is short because its subject lives elsewhere — the same
@@ -606,7 +690,7 @@ const PRONOUN_RESOLUTION_MAX_WORDS = 12;
  *  rephrase/refinement request, a continuation fragment. */
 function isReferentialTurn(question: string): boolean {
   const q = String(question ?? '').trim();
-  const qForPronouns = q.replace(NONREFERENTIAL_POSSESSIVE_RE, ' ');
+  const qForPronouns = q.replace(NONREFERENTIAL_POSSESSIVE_RE, ' ').replace(CURRENT_CONTEXT_DEMONSTRATIVE_RE, ' ');
   const shortTurn = q.split(/\s+/).filter(Boolean).length <= PRONOUN_RESOLUTION_MAX_WORDS;
   return (shortTurn && (PERSONAL_PRONOUN_RE.test(qForPronouns) || NONPERSON_PRONOUN_RE.test(qForPronouns)))
     || isBareFollowUp(q) || isResponseRequest(q) || isRefinementFollowUp(q) || isContinuationFragment(q);
@@ -751,7 +835,57 @@ export interface ResolvedReference {
     | 'SCOPE_CHANGED'
     // 2026-09-11: "repeat the number" resolved to the most recent answer in the
     // ring that actually carries one, not to the immediately previous answer.
-    | 'VALUE_RECALL_FROM_HISTORY';
+    | 'VALUE_RECALL_FROM_HISTORY'
+    // F-CTX-05 (2026-11-13): the previous question named nothing ("the second
+    // one on your resume", "a project you're proud of"); its ANSWER did.
+    | 'RESOLVED_FROM_PREVIOUS_ANSWER';
+}
+
+/** Words an answer commonly opens with that are capitalised only because they start it. */
+const ANSWER_OPENERS = new Set(['the', 'a', 'an', 'sure', 'yes', 'yeah', 'no', 'well', 'okay', 'ok', 'right', 'honestly',
+  'absolutely', 'great', 'good', 'we', 'it', 'its', 'my', 'our', 'at', 'in', 'on', 'for', 'when', 'while', 'after',
+  'before', 'during', 'there', 'here', 'one', 'first', 'second', 'third', 'both', 'each', 'every', 'they', 'he', 'she',
+  'you', 'i', 'i\'d', 'i\'m', 'that', 'this', 'these', 'those', 'definitely', 'certainly', 'actually', 'basically',
+  'mostly', 'mainly', 'primarily', 'thanks', 'thank', 'hi', 'hello', 'over', 'from', 'with', 'by', 'as', 'to', 'if']);
+
+/**
+ * The entity the previous ANSWER named first, when the previous QUESTION named
+ * none of its own (F-CTX-05, 2026-11-13).
+ *
+ * P2-s05: "Okay. What about the second one on your resume?" → "The second is
+ * Atlas Search, a Python relevance pipeline." → "And how did you test it?" went
+ * out as a follow-up to the QUESTION, which names nothing; only the answer says
+ * which project "the second one" is, and the evidence held both. The answer is
+ * still never evidence: this is a POINTER, used to say what the follow-up is
+ * about and to steer retrieval at it; facts about it come from the evidence.
+ *
+ * Conservative on purpose — a wrong referent redirects retrieval:
+ *  - only when the previous question had no entity of its own (a question that
+ *    named "Kafka" keeps Kafka, whatever the answer mentioned first);
+ *  - only the answer recorded for THAT question (the ring entry whose question
+ *    matches previousQuestion), never an older or a mis-paired one;
+ *  - only the first sentence, and only a capitalised name or identifier.
+ */
+export function previousAnswerReferent(state: ConversationState | null): string | undefined {
+  const pq = state?.previousQuestion?.trim();
+  if (!state || !pq) return undefined;
+  if (extractEntities(pq).length > 0) return undefined;
+  const norm = (t: string) => t.replace(/…$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const want = norm(pq);
+  let answer: string | undefined;
+  for (let i = (state.turns?.length ?? 0) - 1; i >= 0; i--) {
+    const tq = norm(state.turns[i].q);
+    if (tq && (tq === want || (state.turns[i].q.endsWith('…') && want.startsWith(tq)))) { answer = state.turns[i].a; break; }
+  }
+  if (!answer?.trim()) return undefined;
+  const first = answer.trim().split(/(?<=[.!?;])\s+/)[0] ?? '';
+  for (const m of first.matchAll(/\b([A-Z][A-Za-z0-9]{2,}(?:\s+[A-Z][A-Za-z0-9]{2,})?|[a-z]+[A-Z]\w+)\b/g)) {
+    const token = m[1];
+    const head = token.split(/\s+/)[0].toLowerCase();
+    if (STOP.has(head) || SENTENCE_STARTERS.has(head) || ANSWER_OPENERS.has(head)) continue;
+    return token;
+  }
+  return undefined;
 }
 
 // "can you repeat the number" / "what was the percentage again" / "remind me
@@ -832,7 +966,7 @@ export function resolveReference(
   // never refer outside the sentence (see NONREFERENTIAL_POSSESSIVE_RE). `q`
   // itself is untouched — this must not alter the question that gets resolved,
   // word-counted, or handed to retrieval.
-  const qForPronouns = q.replace(NONREFERENTIAL_POSSESSIVE_RE, ' ');
+  const qForPronouns = q.replace(NONREFERENTIAL_POSSESSIVE_RE, ' ').replace(CURRENT_CONTEXT_DEMONSTRATIVE_RE, ' ');
 
   const pronounAnywhere = PERSONAL_PRONOUN_RE.test(qForPronouns) || NONPERSON_PRONOUN_RE.test(qForPronouns);
   const shortTurn = q.split(/\s+/).filter(Boolean).length <= PRONOUN_RESOLUTION_MAX_WORDS;
@@ -911,6 +1045,20 @@ export function resolveReference(
   // current question always takes precedence over inherited state.
   if (!pronoun && !rephrase && extractEntities(q).length > 0) {
     return { resolved: q, usedState: false, reason: 'CURRENT_QUESTION_CONTAINS_EXPLICIT_ENTITY' };
+  }
+
+  // The previous ANSWER named what this follow-up is about when the previous
+  // question named nothing (F-CTX-05). Not for a personal pronoun (people bind
+  // to the person slot only) and not for a rephrase request, which is about
+  // how to say the previous answer, not about a thing it named.
+  if (!personal && !rephrase && (pronoun || bare || fragment)) {
+    const fromAnswer = previousAnswerReferent(state);
+    if (fromAnswer) {
+      return {
+        resolved: `${q} (referring to: ${fromAnswer}, named in the previous answer)`,
+        usedState: true, referent: fromAnswer, reason: 'RESOLVED_FROM_PREVIOUS_ANSWER',
+      };
+    }
   }
 
   // Personal pronouns resolve ONLY to a person; everything else resolves to
